@@ -190,7 +190,7 @@ mod wasapi {
     use windows::Win32::System::Com::{
         BLOB, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemAlloc, CoUninitialize, IAgileObject, IAgileObject_Impl,
     };
-    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::Win32::System::Variant::VT_BLOB;
     use windows::core::{Interface, Ref, implement};
 
@@ -198,10 +198,9 @@ mod wasapi {
     use crate::MediaError;
     use crate::audio::dsp::RATE;
 
-    /// Signals an event when `ActivateAudioInterfaceAsync` has finished.
-    // Activation calls back on another thread; the handler must be agile.
+    /// The callback can run on another thread, even after the caller times out.
     #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
-    struct Completion(HANDLE);
+    struct Completion(std::sync::mpsc::Sender<()>);
 
     impl IAgileObject_Impl for Completion_Impl {}
 
@@ -210,8 +209,8 @@ mod wasapi {
             &self,
             _operation: Ref<IActivateAudioInterfaceAsyncOperation>,
         ) -> windows::core::Result<()> {
-            // SAFETY: the event outlives the activation (activate() waits on it).
-            unsafe { SetEvent(self.0) }
+            let _ = self.0.send(());
+            Ok(())
         }
     }
 
@@ -264,9 +263,8 @@ mod wasapi {
                 }),
             },
         };
-        // SAFETY: plain event creation; closed by `Event`'s Drop.
-        let done = Event(unsafe { CreateEventW(None, true, false, None)? });
-        let handler: IActivateAudioInterfaceCompletionHandler = Completion(done.0).into();
+        let (tx, done) = std::sync::mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = Completion(tx).into();
         // SAFETY: `blob` outlives the call; its data is COM-allocated (see above).
         let operation = unsafe {
             ActivateAudioInterfaceAsync(
@@ -276,8 +274,7 @@ mod wasapi {
                 &handler,
             )?
         };
-        // SAFETY: waiting on our own event.
-        if unsafe { WaitForSingleObject(done.0, 5000) } != WAIT_OBJECT_0 {
+        if done.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
             return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
         }
         let mut hr = windows::core::HRESULT(0);

@@ -417,10 +417,11 @@ fn VoiceMembers(channel: ChannelId, can_move: bool) -> Element {
             for (i, p) in people.into_iter().enumerate() {
                 {
                     let VoicePerson { id, name, muted, deafened, sharing, speaking } = p;
+                    let key = id.map(|id| id.to_string()).unwrap_or_else(|| format!("guest-{i}"));
                     let draggable = id.is_some_and(|u| can_move || Some(u) == me);
                     rsx! {
                         div {
-                            key: "{i}",
+                            key: "{key}",
                             class: "voice-member",
                             // Left click: the profile.
                             onclick: move |_| {

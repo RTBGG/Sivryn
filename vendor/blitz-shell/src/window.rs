@@ -61,7 +61,9 @@ pub struct View<Rend: WindowRenderer> {
     pub keyboard_modifiers: Modifiers,
     pub buttons: MouseEventButtons,
     pub mouse_pos: (f32, f32),
+    pointer_inside: bool,
     pub animation_timer: Option<Instant>,
+    layout_pending: std::cell::Cell<bool>,
     pub is_visible: bool,
     /// Sivryn patch: animated wheel scrolling and middle-click autoscroll.
     smooth_scroll: crate::scrolling::Smooth,
@@ -112,6 +114,7 @@ impl<Rend: WindowRenderer> View<Rend> {
             renderer: config.renderer,
             waker: None,
             animation_timer: None,
+            layout_pending: std::cell::Cell::new(true),
             keyboard_modifiers: Default::default(),
             event_loop_proxy: proxy.clone(),
             window: winit_window.clone(),
@@ -119,7 +122,9 @@ impl<Rend: WindowRenderer> View<Rend> {
             theme_override: None,
             buttons: MouseEventButtons::None,
             mouse_pos: Default::default(),
-            is_visible: winit_window.is_visible().unwrap_or(true),
+            pointer_inside: false,
+            // Occlusion and tray visibility are independent on Windows.
+            is_visible: true,
             smooth_scroll: Default::default(),
             autoscroll: None,
             #[cfg(feature = "accessibility")]
@@ -201,7 +206,7 @@ impl<Rend: WindowRenderer> View<Rend> {
 
     pub fn poll(&mut self) -> bool {
         if crate::canvas_frames::take_pending() {
-            self.request_redraw();
+            self.request_repaint();
         }
         // Sivryn patch: Copy, Cut or Paste from the app's context menu.
         if let Some((node, edit)) = blitz_dom::input_editing::take_request() {
@@ -246,6 +251,13 @@ impl<Rend: WindowRenderer> View<Rend> {
     }
 
     pub fn request_redraw(&self) {
+        // A DOM change, resize or resource load wins when winit coalesces
+        // requests for layout and paint in the same frame.
+        self.layout_pending.set(true);
+        self.request_repaint();
+    }
+
+    fn request_repaint(&self) {
         if self.renderer.is_active() {
             self.window.request_redraw();
         }
@@ -306,9 +318,15 @@ impl<Rend: WindowRenderer> View<Rend> {
     }
 
     pub fn redraw(&mut self) {
+        let wheel_was_active = self.smooth_scroll.is_active();
         let scrolling = self.apply_scrolling();
         let animation_time = self.current_animation_time();
-        self.doc.resolve(animation_time);
+        let moving = self.doc.rows_are_moving();
+        if self.layout_pending.replace(false) {
+            self.doc.resolve(animation_time);
+        } else {
+            self.doc.resolve_animation_frame(animation_time);
+        }
         let (width, height) = self.doc.viewport().window_size;
         // Sivryn patch: a minimized window is 0×0 and its surface can't be
         // drawn to (wgpu panicked with "failed to get surface texture: Outdated").
@@ -319,8 +337,14 @@ impl<Rend: WindowRenderer> View<Rend> {
         self.renderer
             .render(|scene| paint_scene(scene, &self.doc, scale, width, height));
 
-        if self.is_visible && (self.doc.is_animating() || scrolling) {
-            self.request_redraw();
+        let rows_changed = moving != self.doc.rows_are_moving() || (wheel_was_active && !scrolling);
+        if rows_changed && self.pointer_inside && self.buttons == MouseEventButtons::None {
+            self.doc.refresh_row_hover(self.mouse_pos.0, self.mouse_pos.1);
+        }
+        let presented = self.current_animation_time();
+        self.doc.frame_presented(animation_time, presented);
+        if (self.doc.is_animating() || scrolling) && self.is_visible && self.window.is_visible().unwrap_or(true) {
+            self.request_repaint();
         }
     }
 
@@ -346,6 +370,16 @@ impl<Rend: WindowRenderer> View<Rend> {
     }
 
     pub fn handle_winit_event(&mut self, event: WindowEvent) {
+        if matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false)) {
+            self.pointer_inside = false;
+        }
+        // Sivryn patch: dismiss text tooltips when the pointer leaves or
+        // the content underneath it may change without a mouse move.
+        if matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false)
+            | WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. }
+            | WindowEvent::KeyboardInput { .. } | WindowEvent::Resized(_)) {
+            blitz_dom::hover::clear();
+        }
         match event {
             // Window lifecycle events
             WindowEvent::Destroyed => {}
@@ -376,6 +410,7 @@ impl<Rend: WindowRenderer> View<Rend> {
             WindowEvent::ThemeChanged(theme) => {
                 let color_scheme = theme_to_color_scheme(self.theme_override.unwrap_or(theme));
                 self.doc.viewport_mut().color_scheme = color_scheme;
+                self.request_redraw();
             }
 
             // Text / keyboard events
@@ -448,6 +483,7 @@ impl<Rend: WindowRenderer> View<Rend> {
             WindowEvent::CursorEntered { /*device_id*/.. } => {}
             WindowEvent::CursorLeft { /*device_id*/.. } => {}
             WindowEvent::CursorMoved { position, .. } => {
+                self.pointer_inside = true;
                 let winit::dpi::LogicalPosition::<f32> { x, y } = position.to_logical(self.window.scale_factor());
                 self.mouse_pos = (x, y);
                 // Sivryn patch: zooming keeps the content under the mouse in place.
@@ -455,7 +491,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                 // Sivryn patch: scroll bars (blitz-dom's scrollbar.rs).
                 let (consumed, repaint) = self.doc.scrollbar_move(x, y);
                 if repaint {
-                    self.request_redraw();
+                    self.request_repaint();
                 }
                 if consumed {
                     return;
@@ -481,7 +517,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                         let node = self.doc.get_hover_node_id();
                         self.autoscroll = Some(crate::scrolling::Autoscroll::new(self.mouse_pos, node));
                         self.window.set_cursor(winit::window::CursorIcon::AllScroll);
-                        self.request_redraw();
+                        self.request_repaint();
                     }
                     ElementState::Released => {
                         if self.autoscroll.as_ref().is_some_and(|a| a.ends_on_release(self.mouse_pos)) {
@@ -513,7 +549,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                         ElementState::Released => self.doc.scrollbar_release(),
                     };
                     if handled {
-                        self.request_redraw();
+                        self.request_repaint();
                         return;
                     }
                 }
@@ -561,7 +597,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                         let node = self.doc.get_hover_node_id();
                         let notch = crate::scrolling::NOTCH;
                         self.smooth_scroll.add(node, x as f64 * notch, y as f64 * notch);
-                        self.request_redraw();
+                        self.request_repaint();
                     }
                     // Touchpads already deliver smooth pixel deltas.
                     winit::event::MouseScrollDelta::PixelDelta(offsets) => {
@@ -571,7 +607,7 @@ impl<Rend: WindowRenderer> View<Rend> {
                             self.doc.scroll_viewport_by_has_changed(offsets.x, offsets.y)
                         };
                         if has_changed {
-                            self.request_redraw();
+                            self.request_repaint();
                         }
                     }
                 }

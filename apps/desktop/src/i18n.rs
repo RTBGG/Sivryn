@@ -465,6 +465,7 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("dm.search_friends", "Freunde suchen", "Search friends"),
     // Emoji
     ("emoji.none", "Keine Emojis gefunden.", "No emoji found."),
+    ("emoji.reaction_by", "Reaktion von", "reaction by"),
     ("emoji.search", "Emoji suchen (Englisch)", "Search emoji"),
     ("emoji.title", "Emoji einfügen", "Insert emoji"),
     // Friends

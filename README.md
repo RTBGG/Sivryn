@@ -32,6 +32,9 @@ server under your own domain with a single `docker compose up`.
   notifications (all messages or only mentions, per server). Friends, direct messages and group chats with voice, video and screen
   sharing. Replies, edits, reactions, emoji, @mentions of people and #channels, link previews and files (images, GIFs, videos with
   an inline player), all end-to-end encrypted.
+- **Emoji shortcuts.** Type `:smile:` for 😄 or start with `:sm` to see suggestions. Use
+  the arrow keys and Tab or Enter to pick one, or click it. Escape dismisses the list.
+  Hover over an emoji to see its shortcut. Reactions also show who reacted.
 - **Easy to self-host:** Docker Compose with automatic HTTPS via Caddy, PostgreSQL and LiveKit.
   Media runs on two ports.
 - **Native desktop client** built with Dioxus Native: a GPU-rendered UI with no webview,
@@ -54,6 +57,10 @@ Open the desktop app, enter `https://your.domain` and register. The first accoun
 instance admin. Registration defaults to invite-only: new people register with a server invite
 (from "Invite friends", they join that server right away) or an instance invite. Change
 `SIVRYN_REGISTRATION` in `deploy/.env` to `open` or `closed` as you like.
+
+New installations using `setup.sh` start with PostgreSQL 19. Both Compose files fall back
+to 18 when `SIVRYN_POSTGRES_VERSION` is unset, so existing volumes keep their database
+version. Back up and migrate the database before changing the major version.
 
 The domain itself shows a small page with a download of the newest desktop client (looked up
 on GitHub; `SIVRYN_DOWNLOAD_REPO` names another repository, empty hides the button). Invites
@@ -82,6 +89,7 @@ to Coolify's proxy, lets Coolify generate all secrets and needs no repository fi
 4. Deploy, then register in the desktop app with `https://chat.example.com`.
 
 Registration mode and screen share limits are listed under the resource's environment variables.
+For a fresh database, set `SIVRYN_POSTGRES_VERSION=19` before the first deployment.
 
 ### Screen share quality
 
@@ -114,6 +122,9 @@ To try something with two users on one PC, start more clients with `SIVRYN_PROFI
 each profile has its own settings and accounts (`%APPDATA%\Sivryn-<name>`) and runs next to
 the usual client. The desktop's chat tests (`apps/desktop/src/chat.rs`) run against a server
 given in `SIVRYN_TEST_INSTANCE` (registration open), e.g. `http://127.0.0.1:8080`.
+On a test instance with LiveKit configured, also set `SIVRYN_TEST_LIVEKIT=1` to check
+that two clients see voice channel joins and departures without publishing any media.
+The native UI tests run without a window and exercise the composer, hover targets and animations.
 
 The first build of `sivryn-media` and `sivryn-desktop` downloads a prebuilt libwebrtc
 (about 200 MB). On Windows you need the MSVC build tools. `.cargo/config.toml` enables the

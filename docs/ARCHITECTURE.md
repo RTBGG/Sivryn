@@ -47,7 +47,7 @@ puts screen sharing quality first, then easy self-hosting, then everything else.
 | Edits, reactions, replies | **MLS messages of their own kind** (`edit`, `reaction`, pointing at a message) | The server never sees what was changed or which emoji was used | Clients fold them into the message; history pages contain them too |
 | Link previews | **Built by the sender** (like Signal) | Receivers never contact the linked site, the server never sees the URL; preview images are uploaded encrypted | The sender's IP is visible to the linked site; can be turned off |
 | Video playback | **Media Foundation source reader** | Decodes H.264/HEVC/VP9/AV1 with the GPU where available, no extra codecs shipped | Windows only; formats depend on installed codecs |
-| Emoji | **Twemoji font bundled** | Same look everywhere, works in Blitz's text renderer | +1.5 MB in the binary |
+| Emoji | **Bundled Twemoji font and Unicode shortcodes** | One lookup for input, picker search and hover. Blitz reports the text cluster under the pointer so joined emoji stay selectable | The picker covers the bundled font. Newer emoji may need a fallback font |
 | Text selection | **Blitz patch** | Select within one message, double/triple click, Ctrl+C | Selection can't span several messages |
 | Friends and DMs | **Request + accept; DMs from friends and (optionally) server members** | Familiar, and blocking or turning off server DMs stops unwanted messages | Groups are capped at 10 members |
 

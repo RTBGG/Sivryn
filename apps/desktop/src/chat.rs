@@ -453,7 +453,7 @@ pub async fn catch_up(s: &Session, channel: ChannelId) -> Result<Vec<Record>, St
 /// Against a running server: `SIVRYN_TEST_INSTANCE=http://127.0.0.1:18080`
 /// (registration open). Skipped without it.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use sivryn_client_core::ApiClient;
     use sivryn_client_core::protocol::api::RegisterRequest;
     use sivryn_client_core::protocol::model::ChannelKind;
@@ -461,9 +461,9 @@ mod tests {
     use super::*;
     use crate::store::{AccountId, Store};
 
-    async fn session(instance: &str, name: &str) -> Session {
+    pub(crate) async fn session(instance: &str, name: &str) -> Session {
         let mut api = ApiClient::new(instance).unwrap();
-        let username = format!("{name}{}", &uuid_suffix());
+        let username = format!("{name}{}", uuid_suffix());
         let req = RegisterRequest { username, password: "history-test-password".into(), invite_code: None };
         let user = api.register(&req).await.unwrap();
         let store = Store::in_memory(AccountId { instance: instance.into(), user_id: user.id });
@@ -480,6 +480,58 @@ mod tests {
             .filter(|r| r.kind == MessageKind::Message)
             .map(|r| r.content.as_ref().map(|c| c.body.clone()))
             .collect()
+    }
+
+    /// Two real LiveKit clients, without publishing any device tracks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn voice_join_and_leave_reach_the_other_client() {
+        use sivryn_media::{AudioConfig, AudioEngine, CallEvent, VoiceCall};
+        use std::time::Duration;
+
+        if std::env::var("SIVRYN_TEST_LIVEKIT").as_deref() != Ok("1") {
+            return;
+        }
+        let instance = std::env::var("SIVRYN_TEST_INSTANCE").unwrap();
+        sivryn_client_core::install_crypto_provider();
+        let alice = session(&instance, "alice").await;
+        let bob = session(&instance, "bob").await;
+        let g = alice.api.create_guild("Call", "Text", "Voice").await.unwrap();
+        let channel = g.channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+        let code = alice.api.create_invite(g.guild.id).await.unwrap();
+        bob.api.accept_invite(&code).await.unwrap();
+
+        let connect = async |s: &Session| {
+            let join = s.api.join_voice(channel).await.unwrap();
+            let key = if join.e2ee {
+                assert!(ensure_group(s, channel).await.unwrap());
+                Some(s.mls.borrow().media_key(channel).unwrap())
+            } else {
+                None
+            };
+            let engine = AudioEngine::new(AudioConfig { sounds: false, ..Default::default() });
+            VoiceCall::join(&join, key, engine).await.unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (first, mut events) = connect(&alice).await;
+            let (second, _) = connect(&bob).await;
+            let expected = bob.user.id.to_string();
+            loop {
+                if let CallEvent::ParticipantJoined { identity, .. } = events.recv().await.unwrap() {
+                    assert_eq!(identity, expected);
+                    break;
+                }
+            }
+            second.leave().await;
+            loop {
+                if let CallEvent::ParticipantLeft { identity } = events.recv().await.unwrap() {
+                    assert_eq!(identity, expected);
+                    break;
+                }
+            }
+            first.leave().await;
+        })
+        .await
+        .expect("LiveKit join and leave events");
     }
 
     #[tokio::test(flavor = "current_thread")]

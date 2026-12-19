@@ -784,6 +784,7 @@ fn MenuRow(item: MenuItem, open: bool) -> Element {
                     div {
                         key: "{emoji}",
                         class: "menu-reaction emoji",
+                        "data-tooltip": crate::emoji::label(emoji),
                         onclick: move |_| run(state, MenuAction::QuickReact(channel, message, emoji.to_string())),
                         "{emoji}"
                     }

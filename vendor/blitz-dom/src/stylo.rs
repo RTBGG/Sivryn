@@ -23,7 +23,7 @@ use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::color::AbsoluteColor;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
-use style::properties::{Importance, PropertyDeclaration};
+use style::properties::{Importance, LonghandId, PropertyDeclaration, PropertyDeclarationId};
 use style::rule_tree::CascadeLevel;
 use style::selector_parser::PseudoElement;
 use style::selector_parser::RestyleDamage;
@@ -53,6 +53,60 @@ use style_dom::ElementState;
 use style::values::computed::text::TextAlign as StyloTextAlign;
 
 impl crate::document::BaseDocument {
+    // Sivryn patch: scrolling, fresh canvas frames and fades only change what
+    // the painter reads. Pointer events can still leave pending CSS snapshots.
+    // Sample at the start of each active animation to include its properties
+    // even on the last tick, when its current value may already be gone.
+    pub fn resolve_animation_frame(&mut self, now: f64) {
+        use style::properties::animated_properties::AnimationValue;
+        if self.snapshots.is_empty() && !self.is_animating() {
+            return;
+        }
+        let paint_only = self.snapshots.is_empty()
+            && self.animations.sets.read().values().filter(|s| s.needs_animation_ticks()).all(|set| {
+                let only_colors = set.transitions.iter().all(|t| matches!(
+                    t.property_animation.property_id(),
+                    PropertyDeclarationId::Longhand(LonghandId::BackgroundColor | LonghandId::Opacity)
+                ));
+                let only_opacity = match set.animations.as_slice() {
+                    [] => true,
+                    [animation] => set.get_value_map_for_active_animations(animation.started_at)
+                        .is_some_and(|map| map.len() == 1 && matches!(map.values().next(), Some(AnimationValue::Opacity(_)))),
+                    _ => false,
+                };
+                only_colors && only_opacity
+            });
+        if paint_only {
+            if self.has_active_animations {
+                self.resolve_stylist(now);
+            }
+            crate::stick_bottom::tick(self, now);
+        } else {
+            self.resolve(now);
+        }
+    }
+
+    // The initial layout can take most of a short animation in a long chat.
+    // Count from presentation of the first frame, without restarting old ones.
+    pub fn frame_presented(&mut self, frame_start: f64, presented: f64) {
+        self.sticky.frame_presented(frame_start, presented);
+        if !self.has_active_animations {
+            return;
+        }
+        for set in self.animations.sets.write().values_mut() {
+            for animation in &mut set.animations {
+                if animation.state == AnimationState::Pending && animation.started_at == frame_start {
+                    animation.started_at = presented;
+                }
+            }
+            for transition in &mut set.transitions {
+                if transition.state == AnimationState::Pending && transition.start_time == frame_start {
+                    transition.start_time = presented;
+                }
+            }
+        }
+    }
+
     pub fn resolve_stylist(&mut self, now: f64) {
         style::thread_state::enter(ThreadState::LAYOUT);
 
@@ -73,7 +127,13 @@ impl crate::document::BaseDocument {
 
         // Mark actively animating nodes as dirty
         let mut sets = self.animations.sets.write();
+        // Sivryn patch: ignore dropped layout nodes and leave finished
+        // animations at rest, especially in long-running chat windows.
+        sets.retain(|key, _| self.nodes.contains(key.node.id()));
         for (key, set) in sets.iter_mut() {
+            if !set.needs_animation_ticks() {
+                continue;
+            }
             let node_id = key.node.id();
             self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
 
@@ -94,6 +154,10 @@ impl crate::document::BaseDocument {
                 }
                 if transition.state == AnimationState::Running && transition.has_ended(now) {
                     transition.state = AnimationState::Finished;
+                    if transition.property_animation.property_id() == PropertyDeclarationId::Longhand(LonghandId::Opacity)
+                    {
+                        crate::animation_end::notify(&self.nodes[node_id]);
+                    }
                 }
             }
         }

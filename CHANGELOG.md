@@ -3,6 +3,33 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.23
+
+### Emoji and reactions
+
+- Type `:smile:` for 😄 or start with `:sm` to see suggestions. Use the arrow keys
+  and Tab or Enter to choose one. Escape closes the list.
+- Hover over an emoji to see its shortcode. Reactions also show who reacted.
+- Reactions fade in and out, counts animate and the remaining emoji slide into place.
+  Messages move smoothly when the reaction bar appears, wraps or disappears.
+
+### Desktop
+
+- New messages fade in and deleted messages fade out. The surrounding messages
+  slide into place, even when several arrive in quick succession.
+- Scrolling and video frames reuse the chat layout. Unchanged messages keep their
+  text layout when other parts of the window change.
+- Fixed a crash when the pointer moved just after a message was deleted.
+- Call participants and other controls have short entrance animations.
+
+### Self-hosting
+
+- The new chat features need no server update.
+- Updated dependencies and the LiveKit image to v1.14. New installations using
+  `setup.sh` use PostgreSQL 19. Existing Compose installations without
+  `SIVRYN_POSTGRES_VERSION` stay on PostgreSQL 18. Back up and migrate the database
+  before changing its major version.
+
 ## v0.1.0-alpha.22
 
 ### Calls

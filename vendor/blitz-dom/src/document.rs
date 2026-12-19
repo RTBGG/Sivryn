@@ -141,6 +141,7 @@ pub struct BaseDocument {
 
     /// Whether there are active CSS animations/transitions (so we should re-render every frame)
     pub(crate) has_active_animations: bool,
+    pub(crate) sticky: crate::stick_bottom::State,
     /// Whether there is a <canvas> element in the DOM (so we should re-render every frame)
     #[allow(dead_code)]
     pub(crate) has_canvas: bool,
@@ -280,6 +281,7 @@ impl BaseDocument {
             active_node_id: None,
             mousedown_node_id: None,
             has_active_animations: false,
+            sticky: Default::default(),
             has_canvas: false,
             changed_nodes: HashSet::new(),
             deferred_construction_nodes: Vec::new(),
@@ -534,6 +536,9 @@ impl BaseDocument {
     /// on the invalid key.
     pub(crate) fn forget_removed_nodes(&mut self) {
         let nodes = &self.nodes;
+        if self.hover_node_id.is_some_and(|id| !nodes.contains(id)) {
+            crate::hover::clear();
+        }
         for id in [
             &mut self.hover_node_id,
             &mut self.active_node_id,
@@ -782,6 +787,12 @@ impl BaseDocument {
 
     pub fn snapshot_node(&mut self, node_id: usize) {
         let node = &mut self.nodes[node_id];
+        // Sivryn patch: Dioxus sets classes and tooltip attributes while
+        // mounting whole subtrees. There is no previous style to invalidate
+        // yet, and Stylo's descendant invalidation requires one.
+        if node.primary_styles().is_none() {
+            return;
+        }
         let opaque_node_id = TNode::opaque(&&*node);
         node.has_snapshot = true;
         node.snapshot_handled
@@ -884,12 +895,12 @@ impl BaseDocument {
         timer.record_time("layout");
 
         // Sivryn patch: keep pinned scroll containers at the bottom.
-        crate::stick_bottom::apply(self);
+        crate::stick_bottom::apply(self, current_time_for_animations);
         // Sivryn patch: zoomed content keeps its middle in place.
         crate::zoom_anchor::apply(self);
 
-        // Clear all damage
-        #[cfg(feature = "incremental")]
+        // Sivryn patch: even without global incremental layout, row reuse
+        // needs to distinguish new mutations from the previous style pass.
         {
             for (_, node) in self.nodes.iter_mut() {
                 node.clear_damage_mut();
@@ -998,9 +1009,10 @@ impl BaseDocument {
     }
 
     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
-        let hit = self.hit(x, y);
-        let hover_node_id = hit.map(|hit| hit.node_id);
+        self.set_hover_node(self.hit(x, y).map(|hit| hit.node_id))
+    }
 
+    pub(crate) fn set_hover_node(&mut self, hover_node_id: Option<usize>) -> bool {
         // Return early if the new node is the same as the already-hovered node
         if hover_node_id == self.hover_node_id {
             return false;
@@ -1082,7 +1094,7 @@ impl BaseDocument {
     /// sources request a repaint when they have a new frame
     /// (`blitz_shell::canvas_frames`).
     pub fn is_animating(&self) -> bool {
-        self.has_active_animations
+        self.has_active_animations || self.sticky.is_moving()
     }
 
     /// Update the device and reset the stylist to process the new size
@@ -1107,6 +1119,10 @@ impl BaseDocument {
         resolve_layout_children_recursive(self, self.root_node().id);
 
         fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: usize) {
+            if crate::stick_bottom::can_reuse_row(doc, &doc.nodes[node_id]) {
+                doc.nodes[node_id].flags.insert(crate::node::NodeFlags::REUSE_ROW);
+                return;
+            }
             let mut damage = doc.nodes[node_id].damage().unwrap_or(ALL_DAMAGE);
             let _flags = doc.nodes[node_id].flags;
 

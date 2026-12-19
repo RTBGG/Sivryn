@@ -162,8 +162,11 @@ impl DocumentMutator<'_> {
         if changed {
             text.content.clear();
             text.content.push_str(value);
-            node.insert_damage(ALL_DAMAGE);
+            // Text nodes have no Stylo damage of their own.
             let parent = node.parent;
+            if let Some(id) = parent {
+                self.doc.nodes[id].insert_damage(ALL_DAMAGE);
+            }
             self.maybe_record_node(parent);
         }
     }
@@ -172,6 +175,9 @@ impl DocumentMutator<'_> {
         match self.doc.nodes[node_id].text_data_mut() {
             Some(data) => {
                 data.content += text;
+                if let Some(id) = self.doc.nodes[node_id].parent {
+                    self.doc.nodes[id].insert_damage(ALL_DAMAGE);
+                }
                 Ok(())
             }
             None => Err(AppendTextErr::NotTextNode),
@@ -373,6 +379,7 @@ impl DocumentMutator<'_> {
 
     pub fn remove_and_drop_all_children(&mut self, node_id: usize) {
         let parent = &mut self.doc.nodes[node_id];
+        parent.insert_damage(ALL_DAMAGE);
         let parent_is_in_doc = parent.flags.is_in_document();
 
         // TODO: make this fine grained / conditional based on ElementSelectorFlags
@@ -484,6 +491,7 @@ impl DocumentMutator<'_> {
 
     pub fn reparent_children(&mut self, old_parent_id: usize, new_parent_id: usize) {
         let child_ids = std::mem::take(&mut self.doc.nodes[old_parent_id].children);
+        self.doc.nodes[old_parent_id].insert_damage(ALL_DAMAGE);
         self.maybe_record_node(old_parent_id);
         self.append_children(new_parent_id, &child_ids);
     }
@@ -599,7 +607,12 @@ impl<'doc> DocumentMutator<'doc> {
 
     fn process_removed_subtree(&mut self, node_id: usize) {
         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
+            // Sivryn patch: a menu or message may disappear mid-animation.
+            // A new node can reuse this slab key before the next style pass.
+            let key = style::animation::AnimationSetKey::new_for_non_pseudo(style::dom::OpaqueNode(node_id));
+            doc.animations.sets.write().remove(&key);
             let node = &mut doc.nodes[node_id];
+            node.motion_offset = Default::default();
             node.flags.set(NodeFlags::IS_IN_DOCUMENT, false);
 
             // If the node has an "id" attribute remove it from the ID map.

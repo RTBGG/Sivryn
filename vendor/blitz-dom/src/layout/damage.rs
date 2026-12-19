@@ -259,6 +259,10 @@ impl BaseDocument {
 
     /// Walk the whole tree, converting styles to layout
     pub fn flush_styles_to_layout(&mut self, node_id: usize) {
+        if self.nodes[node_id].flags.contains(NodeFlags::REUSE_ROW) {
+            self.nodes[node_id].flags.remove(NodeFlags::REUSE_ROW);
+            return;
+        }
         let doc_id = self.id();
 
         let display = {

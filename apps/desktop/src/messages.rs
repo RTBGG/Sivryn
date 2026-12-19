@@ -7,6 +7,13 @@
 
 use sivryn_client_core::protocol::model::{MessageContent, MessageKind};
 use sivryn_client_core::protocol::{MessageId, UserId};
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Delivery {
+    History,
+    Live,
+}
 
 /// One decrypted record from the server.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +31,10 @@ pub struct Record {
 /// A message as shown in the chat, with edits and reactions applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatMessage {
+    /// Local arrival time for live messages only. Never persisted or sent.
+    pub arrived: Option<Instant>,
+    /// The server confirmed deletion. Only the fading row remains on screen.
+    pub leaving: bool,
     pub id: MessageId,
     pub author: UserId,
     pub created_at: i64,
@@ -40,6 +51,8 @@ impl ChatMessage {
 
     fn from_record(r: &Record) -> Self {
         Self {
+            arrived: None,
+            leaving: false,
             id: r.id,
             author: r.author,
             created_at: r.created_at,
@@ -105,15 +118,17 @@ pub fn fold(records: &[Record]) -> Vec<ChatMessage> {
 
 /// Adds new records to an already folded chat (from the gateway or a
 /// catch-up), skipping duplicates.
-pub fn merge(list: &mut Vec<ChatMessage>, records: impl IntoIterator<Item = Record>) {
+pub fn merge(list: &mut Vec<ChatMessage>, records: impl IntoIterator<Item = Record>, delivery: Delivery) {
     for record in records {
         match record.kind {
             MessageKind::Message => match list.iter().position(|m| m.id == record.id) {
                 // A second copy can't be decrypted again; keep the readable one.
-                Some(i) if list[i].content.is_none() => list[i] = ChatMessage::from_record(&record),
+                Some(i) if list[i].content.is_none() => list[i].content = record.content,
                 Some(_) => {}
                 None => {
-                    list.push(ChatMessage::from_record(&record));
+                    let mut msg = ChatMessage::from_record(&record);
+                    msg.arrived = (delivery == Delivery::Live).then(Instant::now);
+                    list.push(msg);
                     list.sort_by_key(|m| (m.created_at, m.id.0));
                 }
             },
@@ -185,9 +200,23 @@ mod tests {
         let m = msg(alice, 1, "x");
         let mut chat = fold(std::slice::from_ref(&m));
         let unreadable = Record { content: None, ..m.clone() };
-        merge(&mut chat, [unreadable, react(alice, m.id, "❤️", false)]);
+        merge(&mut chat, [unreadable, react(alice, m.id, "❤️", false)], Delivery::Live);
         assert_eq!(chat.len(), 1);
         assert_eq!(chat[0].body(), Some("x"));
         assert_eq!(chat[0].reactions.len(), 1);
+        assert!(chat[0].arrived.is_none());
+    }
+
+    #[test]
+    fn only_a_new_live_message_gets_an_arrival() {
+        let author = UserId::new();
+        let mut chat = Vec::new();
+        merge(&mut chat, [msg(author, 1, "history")], Delivery::History);
+        let live = msg(author, 2, "live");
+        merge(&mut chat, [live.clone()], Delivery::Live);
+        let arrival = chat[1].arrived.unwrap();
+        merge(&mut chat, [live], Delivery::Live);
+        assert!(chat[0].arrived.is_none());
+        assert_eq!(chat[1].arrived, Some(arrival));
     }
 }

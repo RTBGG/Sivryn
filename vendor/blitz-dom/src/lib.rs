@@ -65,6 +65,8 @@ pub mod scrollbar;
 pub mod zoom_anchor;
 pub mod text_selection;
 pub mod input_editing;
+pub mod hover;
+pub mod animation_end;
 pub mod net;
 pub mod util;
 

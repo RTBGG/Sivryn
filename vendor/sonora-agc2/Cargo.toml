@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.91"
 name = "sonora-agc2"
-version = "0.2.0"
+version = "0.3.0"
 build = false
 autolib = false
 autobins = false
@@ -42,13 +42,13 @@ version = "1"
 features = ["derive"]
 
 [dependencies.sonora-common-audio]
-version = "0.2.0"
+version = "0.3.0"
 
 [dependencies.sonora-fft]
-version = "0.2.0"
+version = "0.3.0"
 
 [dependencies.sonora-simd]
-version = "0.2.0"
+version = "0.3.0"
 
 [dependencies.tracing]
 version = "0.1"

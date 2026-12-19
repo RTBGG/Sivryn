@@ -8,6 +8,64 @@ use super::icons::{Icon, Svg};
 use crate::emoji::{self, GROUPS};
 use crate::i18n::t;
 
+#[derive(Clone, PartialEq)]
+pub(super) struct Tooltip {
+    label: String,
+    position: String,
+}
+
+/// One overlay above all scroll containers. The renderer reports the actual
+/// text cluster, so this also works in drafts, excerpts, names and profiles.
+pub(super) fn use_tooltip() -> Signal<Option<Tooltip>> {
+    let mut tip = use_signal(|| None);
+    use_hook(move || {
+        let (tx, mut rx) = tokio::sync::watch::channel(None::<Tooltip>);
+        blitz_dom::hover::set_handler(move |hit| {
+            let next = hit.and_then(|hit| {
+                let label = match hit.target {
+                    blitz_dom::hover::Target::Tooltip(label) => label.to_owned(),
+                    blitz_dom::hover::Target::Text { text, byte } => format!(":{}:", emoji::hovered_code(text, byte)?),
+                };
+                // Open towards the roomier side, clear of the entire line or button.
+                let x = if hit.x < hit.width / 2.0 {
+                    format!("left: {}px", hit.x.round())
+                } else {
+                    format!("right: {}px", (hit.width - hit.x).round())
+                };
+                let y = if hit.top + hit.bottom < hit.height {
+                    format!("top: {}px", hit.bottom.round() + 5.0)
+                } else {
+                    format!("bottom: {}px", (hit.height - hit.top).round() + 5.0)
+                };
+                Some(Tooltip { label, position: format!("{x}; {y};") })
+            });
+            tx.send_if_modified(|current| {
+                if *current == next {
+                    return false;
+                }
+                *current = next;
+                true
+            });
+        });
+        dioxus_native::prelude::dioxus_core::spawn_forever(async move {
+            while rx.changed().await.is_ok() {
+                if rx.borrow_and_update().is_some() && tip.peek().is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                tip.set(rx.borrow_and_update().clone());
+            }
+        });
+    });
+    tip
+}
+
+#[component]
+pub(super) fn EmojiTooltip(tip: Signal<Option<Tooltip>>) -> Element {
+    let tip = tip.read();
+    let Some(tip) = tip.as_ref() else { return rsx! {} };
+    rsx! { div { class: "emoji-tooltip", style: "{tip.position}", "{tip.label}" } }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PickerTarget {
     /// React to a message.
@@ -70,7 +128,9 @@ pub fn EmojiPicker() -> Element {
             if q.trim().is_empty() {
                 div { class: "emoji-quick",
                     for e in emoji::QUICK {
-                        div { key: "{e}", class: "emoji-cell emoji", onclick: move |_| choose(state, target, e), "{e}" }
+                        div { key: "{e}", class: "emoji-cell emoji", "data-tooltip": emoji::label(e),
+                            onclick: move |_| choose(state, target, e), "{e}"
+                        }
                     }
                 }
             }
@@ -82,7 +142,7 @@ pub fn EmojiPicker() -> Element {
                     div {
                         key: "{e.emoji}",
                         class: "emoji-cell emoji",
-                        title: "{e.name}",
+                        "data-tooltip": emoji::label(e.emoji),
                         onclick: move |_| choose(state, target, e.emoji),
                         "{e.emoji}"
                     }
@@ -92,6 +152,7 @@ pub fn EmojiPicker() -> Element {
                 for (g, icon) in GROUPS {
                     div {
                         key: "{g}",
+                        "data-tooltip": emoji::label(icon),
                         class: if *group.read() == g && q.trim().is_empty() { "emoji-group active emoji" } else { "emoji-group emoji" },
                         onclick: move |_| {
                             query.set(String::new());

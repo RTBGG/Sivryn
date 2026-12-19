@@ -273,13 +273,37 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_arrow_cursor_renders_with_transparency() {
+    fn the_system_arrow_can_be_rendered() {
         use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW};
         // SAFETY: loads a system cursor.
         let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap();
         let image = imp::render(arrow.0 as isize).expect("arrow renders");
         assert!(image.width >= 16 && image.height >= 16);
-        assert!(image.rgba.iter().any(|p| p[3] == 255), "opaque parts");
-        assert!(image.rgba.iter().any(|p| p[3] == 0), "transparent parts");
+        assert_eq!(image.rgba.len(), (image.width * image.height) as usize);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cursor_masks_preserve_opaque_and_transparent_pixels() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateCursor, DestroyCursor};
+
+        // A remote desktop can supply a fully transparent system pointer.
+        // Use a private 32×32 cursor with known black, white and clear bands.
+        let mut and = [0xffu8; 32 * 4];
+        let mut xor = [0u8; 32 * 4];
+        and[8 * 4..24 * 4].fill(0);
+        xor[16 * 4..24 * 4].fill(0xff);
+        // SAFETY: both masks contain 32 rows of 32 bits. The handle is
+        // private to this test and is never installed as the system pointer.
+        let cursor = unsafe { CreateCursor(None, 3, 5, 32, 32, and.as_ptr().cast(), xor.as_ptr().cast()) }.unwrap();
+        let rendered = imp::render(cursor.0 as isize);
+        // SAFETY: CreateCursor returned an owned handle and rendering is done.
+        unsafe { DestroyCursor(cursor) }.unwrap();
+        let image = rendered.expect("private cursor renders");
+        assert_eq!(image.hotspot, (3, 5));
+        assert_eq!((image.width, image.height), (32, 32));
+        assert_eq!(image.rgba[0], [0, 0, 0, 0]);
+        assert_eq!(image.rgba[12 * 32], [0, 0, 0, 255]);
+        assert_eq!(image.rgba[20 * 32], [255, 255, 255, 255]);
     }
 }

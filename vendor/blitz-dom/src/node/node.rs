@@ -47,6 +47,8 @@ bitflags! {
         /// Sivryn patch: the node has been in the document at some point.
         /// Template nodes never are.
         const WAS_IN_DOCUMENT = 0b00001000;
+        /// Reuse an unchanged chat row in this layout pass.
+        const REUSE_ROW = 0b00010000;
     }
 }
 
@@ -116,6 +118,9 @@ pub struct Node {
     pub unrounded_layout: Layout,
     pub final_layout: Layout,
     pub scroll_offset: crate::Point<f64>,
+    /// Sivryn patch: paint and hit testing share this offset. The layout and
+    /// scroll range always describe the final, stationary positions.
+    pub motion_offset: taffy::Point<f32>,
 }
 
 unsafe impl Send for Node {}
@@ -157,6 +162,7 @@ impl Node {
             unrounded_layout: Layout::new(),
             final_layout: Layout::new(),
             scroll_offset: crate::Point::ZERO,
+            motion_offset: Default::default(),
         }
     }
 
@@ -717,12 +723,27 @@ impl Node {
     /// TODO: z-index
     /// (If multiple children are positioned at the position then a random one will be recursed into)
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
+        self.hit_with_text(x, y).map(|(hit, _)| hit)
+    }
+
+    // Sivryn patch: pointer events can arrive after a DOM mutation but before
+    // the next layout. Both paint order and text brushes still hold old IDs.
+    // A detached node may still exist, and a reused slot has no layout yet.
+    fn hit_descendant(&self, id: usize) -> Option<&Node> {
+        let node = self.tree().get(id)?;
+        node.layout_parent.get()?;
+        (node.flags.is_in_document() || node.is_anonymous()).then_some(node)
+    }
+
+    // Sivryn patch: keep the exact text cluster for hover, even in anonymous
+    // flex children. There's no need to split a selectable paragraph into spans.
+    pub(crate) fn hit_with_text(&self, x: f32, y: f32) -> Option<(HitResult, Option<crate::hover::TextHit<'_>>)> {
         // Sivryn patch: test the node's own box *before* applying its scroll
         // offset. Upstream added the offset first, so a point above or beside
         // a scrolled container (e.g. a chat log scrolled to the bottom) fell
         // into its scrolled content and the click went to a hidden child.
-        let box_x = x - self.final_layout.location.x;
-        let box_y = y - self.final_layout.location.y;
+        let box_x = x - self.final_layout.location.x - self.motion_offset.x;
+        let box_y = y - self.final_layout.location.y - self.motion_offset.y;
         let size = self.final_layout.size;
         let matches_self = !(box_x < 0.0 || box_x > size.width || box_y < 0.0 || box_y > size.height);
 
@@ -732,9 +753,12 @@ impl Node {
         // Sivryn patch: other boxes are always searched. Taffy's content size starts at the
         // box's origin, so content above or left of it (a pop-up placed with a negative `top`)
         // was never hit and clicks went through it.
-        let clips = self.primary_styles().is_some_and(|s| {
-            !matches!(s.clone_overflow_x(), style::values::computed::Overflow::Visible)
-                || !matches!(s.clone_overflow_y(), style::values::computed::Overflow::Visible)
+        // A tooltip can cover the next emoji or button. Respect pointer-events
+        // on this box while still allowing interactive children to be hit.
+        let (clips, pass_through) = self.primary_styles().map_or((false, false), |s| {
+            let clips = !matches!(s.clone_overflow_x(), style::values::computed::Overflow::Visible)
+                || !matches!(s.clone_overflow_y(), style::values::computed::Overflow::Visible);
+            (clips, matches!(s.clone_pointer_events(), style::computed_values::pointer_events::T::None))
         });
         if !matches_self && clips {
             return None;
@@ -755,11 +779,11 @@ impl Node {
             .iter()
             .flatten()
             .rev()
-            .find_map(|&i| self.with(i).hit(x, y))
+            .find_map(|&i| self.hit_descendant(i)?.hit_with_text(x, y))
             .or_else(|| {
-                if self.flags.is_inline_root() {
-                    let element_data = &self.element_data().unwrap();
-                    let layout = &element_data.inline_layout_data.as_ref().unwrap().layout;
+                if !pass_through && self.flags.is_inline_root() {
+                    let data = self.element_data()?.inline_layout_data.as_ref()?;
+                    let layout = &data.layout;
                     let scale = layout.scale();
 
                     // Sivryn patch: `Cluster::from_point` snaps to the nearest
@@ -771,26 +795,45 @@ impl Node {
                         py >= m.min_coord && py <= m.max_coord && px >= m.offset && px <= m.offset + m.advance
                     });
                     Cluster::from_point(layout, px, py).filter(|_| on_text).and_then(|(cluster, _)| {
-                        let style_index = cluster.glyphs().next()?.style_index();
-                        let node_id = layout.styles()[style_index].brush.id;
-                        Some(HitResult { node_id, x, y })
+                        // Ligature continuations (flags, joined emoji) have a style
+                        // and an advance but no glyph of their own.
+                        let node_id = cluster.first_style().brush.id;
+                        if node_id != self.id {
+                            self.hit_descendant(node_id)?;
+                        }
+                        let line = cluster.line();
+                        let metrics = line.metrics();
+                        let text = crate::hover::TextHit {
+                            text: data.text.as_str(),
+                            byte: cluster.text_range().start,
+                            above: (py - metrics.min_coord) / scale,
+                            below: (metrics.max_coord - py) / scale,
+                        };
+                        Some((HitResult { node_id, x, y }, Some(text)))
                     })
                 } else {
                     None
                 }
             })
-            .or(Some(HitResult {
-                node_id: self.id,
-                x,
-                y,
+            .or_else(|| (matches_self && !pass_through).then_some((HitResult { node_id: self.id, x, y }, None)))
+            .map(|(mut hit, text)| {
+                // Sivryn patch: flex text sits in an anonymous layout box. The
+                // box is recreated during hover restyles, so target its owner.
+                if self.is_anonymous() && hit.node_id == self.id {
+                    if let Some(parent) = self.layout_parent.get() {
+                        hit.node_id = parent;
+                        hit.x = box_x + self.final_layout.location.x;
+                        hit.y = box_y + self.final_layout.location.y;
+                    }
+                }
+                (hit, text)
             })
-            .filter(|_| matches_self))
     }
 
     /// Computes the Document-relative coordinates of the Node
     pub fn absolute_position(&self, x: f32, y: f32) -> taffy::Point<f32> {
-        let x = x + self.final_layout.location.x - self.scroll_offset.x as f32;
-        let y = y + self.final_layout.location.y - self.scroll_offset.y as f32;
+        let x = x + self.final_layout.location.x + self.motion_offset.x - self.scroll_offset.x as f32;
+        let y = y + self.final_layout.location.y + self.motion_offset.y - self.scroll_offset.y as f32;
 
         // Recurse up the layout hierarchy
         self.layout_parent

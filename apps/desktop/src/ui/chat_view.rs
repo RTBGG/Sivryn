@@ -5,15 +5,18 @@ use dioxus_native::prelude::dioxus_core::spawn_forever;
 use dioxus_native::prelude::*;
 use sivryn_client_core::protocol::model::{ChannelKind, MessageContent, MessageKind};
 use sivryn_client_core::protocol::{ChannelId, MessageId, UserId};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use super::icons::{Icon, Svg};
 use super::media::{AttachmentView, EmbedView};
 use super::widgets::{Avatar, IconButton};
 use super::{AppState, Modal, call, emoji_picker, members, menu};
 use crate::chat;
+use crate::emoji;
 use crate::files::{self, PendingFile};
 use crate::i18n::t;
-use crate::messages::{ChatMessage, fold};
+use crate::messages::{ChatMessage, Delivery, fold};
 use crate::preview::{self, Segment};
 
 /// Messages from the same author within this window share one header.
@@ -24,6 +27,7 @@ const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 #[component]
 pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
     let mut state = use_context::<AppState>();
+    let opened = use_hook(std::time::Instant::now);
 
     // Show the stored history right away, then join the channel's MLS group
     // and fetch anything newer.
@@ -43,7 +47,7 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
                 Err(e) => return state.report(Err(e)),
             }
             match chat::catch_up(&s, channel).await {
-                Ok(new) => state.on_new_records(&s, channel, new),
+                Ok(new) => state.on_new_records(&s, channel, new, Delivery::History),
                 Err(e) => state.report(Err(e)),
             }
         });
@@ -118,29 +122,33 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
             }
             div { class: "chat-body",
                 div { class: "chat-column",
-                    div { class: "messages", "data-stick-bottom": "{channel}",
-                        // Pushes a short history to the bottom, next to the message box.
-                        div { class: "messages-spacer" }
-                        if list.is_empty() {
-                            ChannelIntro { kind, name: name.clone(), partner: dm_partner }
-                        }
-                        for (i, msg) in list.iter().enumerate() {
-                            Fragment { key: "{msg.id}",
-                                if starts_day(list, i) {
-                                    div { class: "day-divider",
-                                        div { class: "day-line" }
-                                        span { "{day_label(msg.created_at)}" }
-                                        div { class: "day-line" }
+                    div { class: "message-viewport",
+                        div { class: "messages", "data-stick-bottom": "{channel}",
+                            // Pushes a short history to the bottom, next to the message box.
+                            div { class: "messages-spacer" }
+                            if list.is_empty() {
+                                ChannelIntro { kind, name: name.clone(), partner: dm_partner }
+                            }
+                            for (i, msg) in list.iter().enumerate() {
+                                Fragment { key: "{msg.id}",
+                                    if starts_day(list, i) {
+                                        div { class: "day-divider", "data-row-key": "day-{day_label(msg.created_at)}",
+                                            div { class: "day-line" }
+                                            span { "{day_label(msg.created_at)}" }
+                                            div { class: "day-line" }
+                                        }
+                                    }
+                                    MessageView {
+                                        channel,
+                                        msg: msg.clone(),
+                                        reply: reply_preview(state, list, msg),
+                                        grouped: !compact && continues_group(list, i),
+                                        arriving: msg.arrived.is_some_and(|at| at >= opened),
+                                        compact,
                                     }
                                 }
-                                MessageView {
-                                    channel,
-                                    msg: msg.clone(),
-                                    reply: reply_preview(state, list, msg),
-                                    grouped: !compact && continues_group(list, i),
-                                    compact,
-                                }
                             }
+                            div { class: "messages-end" }
                         }
                     }
                     if ready {
@@ -233,6 +241,7 @@ fn MessageView(
     msg: ChatMessage,
     reply: Option<(Option<UserId>, String)>,
     grouped: bool,
+    arriving: bool,
     compact: bool,
 ) -> Element {
     let state = use_context::<AppState>();
@@ -270,12 +279,21 @@ fn MessageView(
         state.modal.set(Some(Modal::Profile(author_id)));
     };
 
+    let grouped = grouped && reply.is_none();
     let class = match (compact, grouped) {
         (true, _) => "msg compact",
         (false, true) => "msg grouped",
         (false, false) => "msg",
     };
     let highlight = if editing || replying { " highlight" } else { "" };
+    let motion = if msg.leaving {
+        " leaving"
+    } else if arriving {
+        " arriving"
+    } else {
+        ""
+    };
+    let end_key = msg.leaving.then(|| id.to_string());
 
     let body = rsx! { MessageBody { channel, msg: msg.clone() } };
     let actions = rsx! {
@@ -311,7 +329,7 @@ fn MessageView(
 
     if compact {
         return rsx! {
-            div { class: "msg-wrap",
+            div { class: "msg-wrap{motion}", "data-row-key": "{id}", "data-animation-end": end_key,
                 {reply_line}
                 div { class: "{class}{highlight}", onmousedown: context,
                     span { class: "msg-time", "{time}" }
@@ -322,25 +340,24 @@ fn MessageView(
             }
         };
     }
-    if grouped && reply_line.is_none() {
-        return rsx! {
-            div { class: "{class}{highlight}", onmousedown: context,
-                span { class: "msg-gutter", "{time}" }
-                div { class: "msg-content", {body} }
-                {actions}
-            }
-        };
-    }
+    // Keep the row and body mounted when a deletion moves the group header.
+    // Replacing the whole row would replay its entrance animation.
     rsx! {
-        div { class: "msg{highlight}", onmousedown: context,
-            div { class: "msg-avatar", onclick: open_profile, onmousedown: user_menu,
-                Avatar { name: author.clone(), id: Some(msg.author), size: 38 }
+        div { class: "{class}{highlight}{motion}", "data-row-key": "{id}", "data-animation-end": end_key, onmousedown: context,
+            if grouped {
+                span { class: "msg-gutter", "{time}" }
+            } else {
+                div { class: "msg-avatar", onclick: open_profile, onmousedown: user_menu,
+                    Avatar { name: author.clone(), id: Some(msg.author), size: 38 }
+                }
             }
             div { class: "msg-content",
                 {reply_line}
-                div { class: "msg-head",
-                    span { class: "msg-author", style: "{author_style}", onclick: open_profile, onmousedown: user_menu, "{author}" }
-                    span { class: "msg-time", "{time}" }
+                if !grouped {
+                    div { class: "msg-head",
+                        span { class: "msg-author", style: "{author_style}", onclick: open_profile, onmousedown: user_menu, "{author}" }
+                        span { class: "msg-time", "{time}" }
+                    }
                 }
                 {body}
             }
@@ -349,10 +366,111 @@ fn MessageView(
     }
 }
 
+struct ReactionBadge {
+    emoji: String,
+    users: Vec<UserId>,
+    motion: BadgeMotion,
+}
+
+enum BadgeMotion {
+    Still,
+    Added,
+    Count,
+    Restored,
+    Removing(String),
+}
+
+impl ReactionBadge {
+    fn render(&self, state: AppState, channel: ChannelId, id: MessageId, me: Option<UserId>) -> Element {
+        let mine = if me.is_some_and(|user| self.users.contains(&user)) { " mine" } else { "" };
+        let (motion, end_key) = match &self.motion {
+            BadgeMotion::Still => ("", None),
+            BadgeMotion::Added => (" added", None),
+            BadgeMotion::Count => (" counted", None),
+            BadgeMotion::Restored => (" restored", None),
+            BadgeMotion::Removing(key) => (" removing", Some(key.clone())),
+        };
+        let names = self.users.iter().map(|u| state.username(*u)).collect::<Vec<_>>();
+        let tip = reaction_tip(&self.emoji, &names);
+        let emoji = self.emoji.clone();
+        rsx! {
+            div {
+                class: "reaction{mine}{motion}",
+                "data-badge-key": "{self.emoji}",
+                "data-animation-end": end_key,
+                "data-tooltip": "{tip}",
+                onclick: move |_| toggle_reaction(state, channel, id, emoji.clone()),
+                span { class: "emoji", "{self.emoji}" }
+                span { class: "reaction-count", "{self.users.len()}" }
+            }
+        }
+    }
+}
+
+// Keep disappearing badges in the view only. The message model must already
+// reflect the removal so another click can add the same emoji again.
+fn use_reaction_badges(reactions: &[(String, Vec<UserId>)]) -> Rc<RefCell<Vec<ReactionBadge>>> {
+    let badges = use_hook(|| {
+        Rc::new(RefCell::new(
+            reactions
+                .iter()
+                .map(|(emoji, users)| ReactionBadge {
+                    emoji: emoji.clone(),
+                    users: users.clone(),
+                    motion: BadgeMotion::Still,
+                })
+                .collect::<Vec<_>>(),
+        ))
+    });
+    let mut visible = badges.borrow_mut();
+    for badge in visible.iter_mut() {
+        if let Some((_, users)) = reactions.iter().find(|(e, _)| e == &badge.emoji) {
+            if matches!(badge.motion, BadgeMotion::Removing(_)) {
+                badge.motion = BadgeMotion::Restored;
+            } else if badge.users.len() != users.len() {
+                badge.motion = BadgeMotion::Count;
+            }
+            if badge.users != *users {
+                badge.users.clone_from(users);
+            }
+        } else if !matches!(badge.motion, BadgeMotion::Removing(_)) {
+            // A new token for each exit keeps an old completion from removing
+            // a badge that was re-added and removed again in the meantime.
+            let key = format!("reaction-{}", MessageId::new());
+            badge.motion = BadgeMotion::Removing(key.clone());
+            let (done, finished) = tokio::sync::oneshot::channel();
+            let subscription = blitz_dom::animation_end::subscribe(key.clone(), move || {
+                let _ = done.send(());
+            });
+            let badges = badges.clone();
+            let refresh = dioxus_native::prelude::dioxus_core::schedule_update();
+            spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), finished).await;
+                drop(subscription);
+                let mut badges = badges.borrow_mut();
+                if let Some(i) = badges.iter().position(|b| matches!(&b.motion, BadgeMotion::Removing(k) if k == &key))
+                {
+                    badges.remove(i);
+                    refresh();
+                }
+            });
+        }
+    }
+    for (emoji, users) in reactions {
+        if !visible.iter().any(|b| b.emoji == *emoji) {
+            visible.push(ReactionBadge { emoji: emoji.clone(), users: users.clone(), motion: BadgeMotion::Added });
+        }
+    }
+    drop(visible);
+    badges
+}
+
 /// Text with clickable links, attachments, previews and reactions.
 #[component]
 fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
     let state = use_context::<AppState>();
+    let badges = use_reaction_badges(&msg.reactions);
+    let badges = badges.borrow();
     let Some(content) = msg.content.clone() else {
         return rsx! { div { class: "msg-body locked", {t("chat.locked")} } };
     };
@@ -400,29 +518,18 @@ fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
         for (i, embed) in content.embeds.iter().enumerate() {
             EmbedView { key: "{i}", embed: embed.clone() }
         }
-        if !msg.reactions.is_empty() {
-            div { class: "reactions",
-                for (emoji, users) in msg.reactions.iter().filter(|(_, u)| !u.is_empty()) {
-                    {
-                        let mine = me.is_some_and(|me| users.contains(&me));
-                        let names: Vec<String> = users.iter().map(|u| state.username(*u)).collect();
-                        let emoji = emoji.clone();
-                        let e2 = emoji.clone();
-                        let id = msg.id;
-                        rsx! {
-                            div {
-                                key: "{emoji}",
-                                class: if mine { "reaction mine" } else { "reaction" },
-                                title: "{names.join(\", \")}",
-                                onclick: move |_| toggle_reaction(state, channel, id, e2.clone()),
-                                span { class: "emoji", "{emoji}" }
-                                span { class: "reaction-count", "{users.len()}" }
-                            }
-                        }
+        if !badges.is_empty() {
+            div { class: "reactions", "data-reactions": "{msg.id}",
+                for badge in badges.iter() {
+                    // Keep the key on the loop child so a sibling sliding left
+                    // keeps its own node and does not replay the entrance.
+                    Fragment { key: "{badge.emoji}-{badge.users.len()}",
+                        {badge.render(state, channel, msg.id, me)}
                     }
                 }
                 div {
                     class: "reaction add",
+                    "data-badge-key": "add",
                     title: t("menu.add_reaction"),
                     onclick: move |_| emoji_picker::open_for_reaction(state, channel, msg.id),
                     Svg { icon: Icon::Smile, size: 15 }
@@ -432,12 +539,16 @@ fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
     }
 }
 
+fn reaction_tip(glyph: &str, names: &[String]) -> String {
+    format!("{} {} {}", emoji::label(glyph), t("emoji.reaction_by"), names.join(", "))
+}
+
 /// Only emoji (and spaces): shown larger, like elsewhere.
 fn is_emoji_only(body: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
     let trimmed = body.trim();
     !trimmed.is_empty()
-        && trimmed.chars().count() <= 24
-        && trimmed.chars().all(|c| c.is_whitespace() || (!c.is_ascii() && !c.is_alphanumeric()))
+        && trimmed.graphemes(true).enumerate().all(|(i, g)| i < 24 && (g.trim().is_empty() || emojis::get(g).is_some()))
 }
 
 fn reply_to(mut state: AppState, channel: ChannelId, message: MessageId) {
@@ -491,7 +602,7 @@ pub fn toggle_reaction(state: AppState, channel: ChannelId, message: MessageId, 
         .is_some_and(|m| m.reactions.iter().any(|(e, users)| *e == emoji && users.contains(&me)));
     spawn_forever(async move {
         match chat::react(&s, channel, message, &emoji, remove).await {
-            Ok(record) => state.on_new_records(&s, channel, vec![record]),
+            Ok(record) => state.on_new_records(&s, channel, vec![record], Delivery::Live),
             Err(e) => state.report(Err(e)),
         }
     });
@@ -503,11 +614,7 @@ pub fn delete(mut state: AppState, channel: ChannelId, message: MessageId) {
     state.modal.set(None);
     spawn_forever(async move {
         match chat::delete(&s, channel, message).await {
-            Ok(()) => {
-                if let Some(list) = state.messages.write().get_mut(&channel) {
-                    list.retain(|m| m.id != message);
-                }
-            }
+            Ok(()) => state.on_message_deleted(channel, message),
             Err(e) => state.report(Err(e)),
         }
     });
@@ -574,7 +681,7 @@ fn send(mut state: AppState, channel: ChannelId) {
     if c.sending {
         return;
     }
-    let body = crate::mentions::encode(c.draft.trim(), &c.mentions);
+    let body = emoji::expand(&crate::mentions::encode(c.draft.trim(), &c.mentions));
     let previews = state.settings.peek().link_previews;
 
     if let Some(target) = c.editing {
@@ -604,7 +711,7 @@ fn send(mut state: AppState, channel: ChannelId) {
                 }
             }
             match chat::send(&s, channel, content, MessageKind::Edit, Some(target)).await {
-                Ok(record) => state.on_new_records(&s, channel, vec![record]),
+                Ok(record) => state.on_new_records(&s, channel, vec![record], Delivery::Live),
                 Err(e) => state.report(Err(e)),
             }
         });
@@ -651,7 +758,7 @@ fn send(mut state: AppState, channel: ChannelId) {
         let result = chat::send(&s, channel, content, MessageKind::Message, None).await;
         finish(result.is_ok());
         match result {
-            Ok(record) => state.on_new_records(&s, channel, vec![record]),
+            Ok(record) => state.on_new_records(&s, channel, vec![record], Delivery::Live),
             Err(e) => state.report(Err(e)),
         }
     });
@@ -660,7 +767,14 @@ fn send(mut state: AppState, channel: ChannelId) {
 /// The last message I can edit, for the Up key.
 fn last_own_message(state: AppState, channel: ChannelId) -> Option<MessageId> {
     let me = state.me()?;
-    state.messages.peek().get(&channel)?.iter().rev().find(|m| m.author == me && m.content.is_some()).map(|m| m.id)
+    state
+        .messages
+        .peek()
+        .get(&channel)?
+        .iter()
+        .rev()
+        .find(|m| !m.leaving && m.author == me && m.content.is_some())
+        .map(|m| m.id)
 }
 
 /// The `id` of a channel's message box.
@@ -674,21 +788,36 @@ pub fn focus_composer(channel: ChannelId) {
     blitz_shell::canvas_frames::request_frame();
 }
 
-/// A suggestion while typing `@` or `#`.
+/// A suggestion while typing `@`, `#` or `:`.
 #[derive(Clone, PartialEq)]
 struct Suggestion {
-    /// What goes into the message box, e.g. `@Ann` or `#general`.
     label: String,
-    token: crate::mentions::Token,
-    /// Account name (people) or nothing.
     detail: String,
-    user: Option<UserId>,
-    voice: bool,
+    kind: SuggestionKind,
 }
 
-/// People (for `@`) or channels (for `#`) matching what was typed.
-fn suggestions(state: AppState, channel: ChannelId, trigger: char, typed: &str) -> Vec<Suggestion> {
+#[derive(Clone, Copy, PartialEq)]
+enum SuggestionKind {
+    Mention(crate::mentions::Token, bool),
+    Emoji(&'static str),
+}
+
+fn suggestions(state: AppState, channel: ChannelId, draft: &str) -> Vec<Suggestion> {
     use crate::mentions::Token;
+    if let Some((typed, _)) = emoji::query(draft) {
+        return emoji::search(typed)
+            .into_iter()
+            .take(6)
+            .filter_map(|entry| {
+                Some(Suggestion {
+                    label: format!(":{}:", emoji::shortcode(entry.emoji)?),
+                    detail: String::new(),
+                    kind: SuggestionKind::Emoji(entry.emoji),
+                })
+            })
+            .collect();
+    }
+    let Some((trigger, typed, _)) = crate::mentions::query(draft) else { return Vec::new() };
     let typed = typed.to_lowercase();
     let guild = state.guild_of(channel);
     let matches = |name: &str, extra: &str| {
@@ -713,10 +842,8 @@ fn suggestions(state: AppState, channel: ChannelId, trigger: char, typed: &str) 
             if matches(&name, &username) {
                 out.push(Suggestion {
                     label: format!("@{name}"),
-                    token: Token::User(id),
+                    kind: SuggestionKind::Mention(Token::User(id), false),
                     detail: format!("@{username}"),
-                    user: Some(id),
-                    voice: false,
                 });
             }
         }
@@ -729,10 +856,8 @@ fn suggestions(state: AppState, channel: ChannelId, trigger: char, typed: &str) 
             if matches(&c.name, "") {
                 out.push(Suggestion {
                     label: format!("#{}", c.name),
-                    token: Token::Channel(c.id),
+                    kind: SuggestionKind::Mention(Token::Channel(c.id), c.kind == ChannelKind::Voice),
                     detail: String::new(),
-                    user: None,
-                    voice: c.kind == ChannelKind::Voice,
                 });
             }
         }
@@ -745,27 +870,35 @@ fn suggestions(state: AppState, channel: ChannelId, trigger: char, typed: &str) 
 fn pick_suggestion(mut state: AppState, channel: ChannelId, suggestion: &Suggestion) {
     let mut all = state.composer.write();
     let c = all.entry(channel).or_default();
-    let Some((_, _, start)) = crate::mentions::query(&c.draft) else { return };
-    c.draft.truncate(start);
-    c.draft.push_str(&suggestion.label);
-    c.draft.push(' ');
-    if !c.mentions.iter().any(|m| m.label == suggestion.label) {
-        c.mentions.push(crate::mentions::Picked { label: suggestion.label.clone(), token: suggestion.token });
+    match suggestion.kind {
+        SuggestionKind::Emoji(glyph) => {
+            let Some((_, start)) = emoji::query(&c.draft) else { return };
+            c.draft.replace_range(start.., glyph);
+        }
+        SuggestionKind::Mention(token, _) => {
+            let Some((_, _, start)) = crate::mentions::query(&c.draft) else { return };
+            c.draft.truncate(start);
+            c.draft.push_str(&suggestion.label);
+            c.draft.push(' ');
+            if !c.mentions.iter().any(|m| m.label == suggestion.label) {
+                c.mentions.push(crate::mentions::Picked { label: suggestion.label.clone(), token });
+            }
+        }
     }
+    focus_composer(channel);
 }
 
 #[component]
 fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element {
     let mut state = use_context::<AppState>();
     let composer = state.composer.read().get(&channel).cloned().unwrap_or_default();
-    // Suggestions while typing `@` or `#` (Escape hides them for this text).
+    // Escape dismisses suggestions until the draft changes.
     let mut selected = use_signal(|| 0usize);
     let mut dismissed = use_signal(|| None::<String>);
-    let found = match crate::mentions::query(&composer.draft) {
-        Some((trigger, typed, _)) if dismissed.read().as_deref() != Some(composer.draft.as_str()) => {
-            suggestions(state, channel, trigger, typed)
-        }
-        _ => Vec::new(),
+    let found = if dismissed.read().as_deref() == Some(composer.draft.as_str()) {
+        Vec::new()
+    } else {
+        suggestions(state, channel, &composer.draft)
     };
     let popup = !found.is_empty();
     let current = (*selected.read()).min(found.len().saturating_sub(1));
@@ -855,11 +988,14 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                                     selected.set(0);
                                 }
                             },
-                            match sug.user {
-                                Some(id) => rsx! { Avatar { name: sug.label[1..].to_string(), id: Some(id), size: 24 } },
-                                None => rsx! {
+                            match sug.kind {
+                                SuggestionKind::Emoji(glyph) => rsx! { span { class: "mention-icon emoji", "{glyph}" } },
+                                SuggestionKind::Mention(crate::mentions::Token::User(id), _) => rsx! {
+                                    Avatar { name: sug.label[1..].to_string(), id: Some(id), size: 24 }
+                                },
+                                SuggestionKind::Mention(_, voice) => rsx! {
                                     span { class: "mention-icon",
-                                        if sug.voice { Svg { icon: Icon::Volume, size: 16 } } else { Svg { icon: Icon::Hash, size: 16 } }
+                                        if voice { Svg { icon: Icon::Volume, size: 16 } } else { Svg { icon: Icon::Hash, size: 16 } }
                                     }
                                 },
                             }
@@ -893,18 +1029,24 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                         value: "{composer.draft}",
                         placeholder: "{placeholder}",
                         oninput: move |e| {
-                            state.composer.write().entry(channel).or_default().draft = e.value();
+                            let text = e.value();
+                            // Replacing a textarea value moves the caret to the end in Blitz.
+                            // Leave mid-text edits alone until sending.
+                            let draft = if text.ends_with(':') { emoji::expand(&text) } else { text };
+                            state.composer.write().entry(channel).or_default().draft = draft;
                             selected.set(0);
                         },
                         onkeydown: move |e| match e.key() {
                             // With suggestions open, the keys move through and pick them.
                             Key::ArrowDown if !found_for_keys.is_empty() => {
+                                e.prevent_default();
                                 selected.set((current + 1) % found_for_keys.len());
                             }
                             Key::ArrowUp if !found_for_keys.is_empty() => {
+                                e.prevent_default();
                                 selected.set((current + found_for_keys.len() - 1) % found_for_keys.len());
                             }
-                            Key::Enter | Key::Tab if !found_for_keys.is_empty() => {
+                            Key::Enter | Key::Tab if !found_for_keys.is_empty() && !e.modifiers().shift() => {
                                 e.prevent_default();
                                 if let Some(sug) = found_for_keys.get(current) {
                                     pick_suggestion(state, channel, sug);
@@ -1002,12 +1144,427 @@ fn day_label(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_emoji_only;
+    use super::*;
+
+    #[test]
+    fn reaction_labels_include_the_shortcode_and_every_name() {
+        let by = t("emoji.reaction_by");
+        assert_eq!(reaction_tip("😄", &["Ada".into(), "Kim".into()]), format!(":smile: {by} Ada, Kim"));
+    }
+
+    fn test_chat() -> (dioxus_native::DioxusDocument, AppState, ChannelId) {
+        use dioxus_native::DioxusDocument;
+        use sivryn_client_core::protocol::{api::DmChannel, model::Channel};
+
+        fn chat() -> Element {
+            let mut state = super::super::use_app_state(crate::settings::Settings::default);
+            use_context_provider(|| state);
+            let channel = use_hook(move || {
+                let id = ChannelId::new();
+                state.channel.set(Some(id));
+                state.dms.write().push(DmChannel {
+                    channel: Channel {
+                        id,
+                        guild_id: None,
+                        name: "test".into(),
+                        kind: ChannelKind::Dm,
+                        position: 0,
+                        e2ee: true,
+                        category_id: None,
+                        overwrites: vec![],
+                    },
+                    members: Vec::new(),
+                });
+                id
+            });
+            rsx! {
+                style { {super::super::STYLE} }
+                div { class: "root theme-dark", ChatView { channel } }
+            }
+        }
+
+        let mut doc = DioxusDocument::new(VirtualDom::new(chat), Default::default());
+        doc.initial_build();
+        doc.viewport_mut().window_size = (1024, 720);
+        let state = doc.vdom.in_scope(ScopeId::APP, consume_context::<AppState>);
+        let channel = state.channel.peek().unwrap();
+        (doc, state, channel)
+    }
+
+    #[tokio::test]
+    async fn reaction_strip_moves_the_history_and_waits_for_the_last_fade() {
+        use crate::messages::Record;
+        use blitz_dom::Document;
+        use dioxus_native::DioxusDocument;
+        use sivryn_client_core::protocol::model::Reaction;
+
+        let (mut doc, mut state, channel) = test_chat();
+        let author = UserId::new();
+        let records = [0, 1, 2].map(|created_at| Record {
+            id: MessageId::new(),
+            author,
+            created_at,
+            kind: MessageKind::Message,
+            target: None,
+            content: Some(MessageContent { body: "Test".into(), ..Default::default() }),
+        });
+        state.messages.write().insert(channel, fold(&records));
+        let resolve = |doc: &mut DioxusDocument, now| {
+            while doc.poll(None) {}
+            doc.resolve(now);
+        };
+        let mut react = |doc: &mut DioxusDocument, now, who, glyph: &str, remove| {
+            let reaction = Reaction { emoji: glyph.into(), remove };
+            state.messages.write().get_mut(&channel).unwrap()[1].apply(&Record {
+                id: MessageId::new(),
+                author: who,
+                created_at: 4,
+                kind: MessageKind::Reaction,
+                target: Some(records[1].id),
+                content: Some(MessageContent { reaction: Some(reaction), ..Default::default() }),
+            });
+            resolve(doc, now);
+        };
+        let positions = |doc: &DioxusDocument| {
+            let ids = doc.query_selector_all(".msg-body").unwrap();
+            [0, 1, 2].map(|i| doc.get_node(ids[i]).unwrap().absolute_position(0.0, 0.0).y)
+        };
+        let badge = |doc: &DioxusDocument| doc.query_selector(".reaction:not(.add)").unwrap().unwrap();
+        let opacity =
+            |doc: &DioxusDocument| doc.get_node(badge(doc)).unwrap().primary_styles().unwrap().get_effects().opacity;
+        resolve(&mut doc, 0.0);
+        let rest = positions(&doc);
+        react(&mut doc, 1.0, author, "😄", false);
+        assert_eq!(positions(&doc), rest);
+        assert_eq!(opacity(&doc), 0.0);
+        doc.frame_presented(1.0, 1.12);
+        doc.resolve_animation_frame(1.17);
+        let mid = positions(&doc);
+        assert!(opacity(&doc) > 0.0 && opacity(&doc) < 1.0);
+        doc.resolve_animation_frame(1.4);
+        let raised = positions(&doc);
+        for i in [0, 1] {
+            assert!(raised[i] < mid[i] && mid[i] < rest[i]);
+        }
+        assert_eq!(rest[2], raised[2]);
+        assert_eq!(rest[2], mid[2]);
+        let other = UserId::new();
+        react(&mut doc, 2.0, other, "😄", false);
+        assert!(doc.get_node(badge(&doc)).unwrap().text_content().contains('2'));
+        doc.resolve_animation_frame(2.2);
+        react(&mut doc, 2.3, other, "😄", true);
+        assert!(doc.get_node(badge(&doc)).unwrap().text_content().contains('1'));
+        assert!(doc.is_animating());
+        doc.resolve_animation_frame(2.5);
+        assert_eq!(positions(&doc), raised);
+
+        react(&mut doc, 3.0, author, "🔥", false);
+        doc.resolve_animation_frame(3.2);
+        let fire = doc.query_selector_all(".reaction").unwrap()[1];
+        let x = |doc: &DioxusDocument| doc.get_node(fire).unwrap().absolute_position(0.0, 0.0).x;
+        let right = x(&doc);
+        react(&mut doc, 3.3, author, "😄", true);
+        doc.resolve_animation_frame(3.36);
+        assert!(opacity(&doc) > 0.0 && opacity(&doc) < 1.0);
+        doc.resolve_animation_frame(3.5);
+        resolve(&mut doc, 3.51);
+        assert_eq!(badge(&doc), fire);
+        assert_eq!(opacity(&doc), 1.0);
+        assert_eq!(x(&doc), right);
+        doc.resolve_animation_frame(3.55);
+        let between = x(&doc);
+        doc.resolve_animation_frame(3.7);
+        assert!(x(&doc) < between && between < right);
+        assert_eq!(positions(&doc), raised);
+
+        // Interrupt an exit. Its stale notification must not close the new badge.
+        react(&mut doc, 4.0, author, "🔥", true);
+        doc.resolve_animation_frame(4.05);
+        let fading = opacity(&doc);
+        react(&mut doc, 4.05, author, "🔥", false);
+        assert!((opacity(&doc) - fading).abs() < 0.01, "reversal from {fading} to {}", opacity(&doc));
+        doc.resolve_animation_frame(4.3);
+        resolve(&mut doc, 4.4);
+        assert_eq!(opacity(&doc), 1.0);
+        react(&mut doc, 5.0, author, "🔥", true);
+        doc.resolve_animation_frame(5.2);
+        resolve(&mut doc, 5.21);
+        assert!(doc.query_selector(".reactions").unwrap().is_none());
+        assert_eq!(positions(&doc), raised);
+        doc.resolve_animation_frame(5.26);
+        assert!((raised[1]..rest[1]).contains(&positions(&doc)[1]));
+        doc.resolve_animation_frame(5.5);
+        assert_eq!(positions(&doc), rest);
+        assert!(!doc.is_animating());
+    }
+
+    #[tokio::test]
+    async fn live_chat_fades_from_the_first_presented_frame_until_confirmed_removal() {
+        use crate::messages::{Record, merge};
+        use blitz_dom::Document;
+        use dioxus_native::DioxusDocument;
+
+        let (mut doc, mut state, channel) = test_chat();
+        let author = UserId::new();
+        let record = |created_at| Record {
+            id: MessageId::new(),
+            author,
+            created_at,
+            kind: MessageKind::Message,
+            target: None,
+            content: Some(MessageContent { body: "Test 😄".into(), ..Default::default() }),
+        };
+        let opacity =
+            |doc: &DioxusDocument, id| doc.get_node(id).unwrap().primary_styles().unwrap().get_effects().opacity;
+        state.messages.write().insert(channel, fold(&[record(0)]));
+        while doc.poll(None) {}
+        doc.resolve(0.0);
+        assert!(doc.query_selector(".arriving").unwrap().is_none());
+
+        for (i, selector) in [".msg.grouped.arriving", ".msg.arriving", ".msg-wrap.arriving"].iter().enumerate() {
+            let now = 1.0 + 2.0 * i as f64;
+            let sent = record(if i == 0 { 1 } else { GROUP_WINDOW_MS });
+            let id = sent.id;
+            state.settings.write().appearance.compact = i == 2;
+            while doc.poll(None) {}
+            doc.resolve(now - 0.1);
+            let previous_y = |doc: &DioxusDocument| {
+                let prev = doc.query_selector(".msg").unwrap().unwrap();
+                doc.get_node(prev).unwrap().absolute_position(0.0, 0.0).y
+            };
+            let resting = previous_y(&doc);
+            merge(state.messages.write().get_mut(&channel).unwrap(), [sent], Delivery::Live);
+            while doc.poll(None) {}
+            doc.resolve(now);
+            let row = doc.query_selector(selector).unwrap().expect(selector);
+            assert_eq!(opacity(&doc, row), 0.0);
+            assert!((previous_y(&doc) - resting).abs() <= 1.0);
+            // A long initial layout must not consume the actual fade.
+            doc.frame_presented(now, now + 0.15);
+            doc.resolve_animation_frame(now + 0.2);
+            assert!((0.05..0.8).contains(&opacity(&doc, row)));
+            assert!(previous_y(&doc) < resting);
+            if i != 1 {
+                doc.resolve_animation_frame(now + 0.4);
+                assert_eq!(opacity(&doc, row), 1.0);
+            }
+            // Interrupt an entrance halfway. The exit must start from the
+            // opacity actually presented, without a flash at full brightness.
+            let before = opacity(&doc, row);
+            let delete_at = if i == 1 { now + 0.21 } else { now + 0.45 };
+            doc.vdom.in_scope(ScopeId::APP, || state.on_message_deleted(channel, id));
+            while doc.poll(None) {}
+            doc.resolve(delete_at);
+            assert_eq!(doc.query_selector(".leaving").unwrap(), Some(row));
+            let start = opacity(&doc, row);
+            assert!((before - start).abs() < 0.01, "{selector} changed from {before} to {start}");
+            doc.frame_presented(delete_at, delete_at + 0.12);
+            let mut last = start;
+            for step in 0..=8 {
+                doc.resolve_animation_frame(delete_at + 0.12 + 0.01 * step as f64);
+                let alpha = opacity(&doc, row);
+                assert!(alpha <= last, "{selector} flashed from {last} to {alpha}");
+                last = alpha;
+            }
+            let fraction = last / start;
+            assert!((0.35..0.65).contains(&fraction), "{selector} fraction {fraction}");
+            doc.vdom.in_scope(ScopeId::APP, || state.on_message_deleted(channel, id));
+            while doc.poll(None) {}
+            assert_eq!(state.messages.peek()[&channel].len(), 2);
+            doc.resolve_animation_frame(delete_at + 0.3);
+            assert_eq!(opacity(&doc, row), 0.0);
+            let raised = previous_y(&doc);
+            while doc.poll(None) {}
+            doc.resolve(now + 0.8);
+            assert_eq!(state.messages.peek()[&channel].len(), 1);
+            assert!(doc.query_selector(".leaving").unwrap().is_none());
+            assert!((previous_y(&doc) - raised).abs() <= 1.0);
+            assert!(doc.is_animating());
+            doc.resolve_animation_frame(now + 0.85);
+            assert!(previous_y(&doc) > raised && previous_y(&doc) < resting);
+            doc.resolve_animation_frame(now + 0.99);
+            assert_eq!(previous_y(&doc), resting);
+            assert!(!doc.is_animating());
+        }
+
+        // Deleting a group's first message adds a header to the next one.
+        // Its text should stay visible without jumping down by the header height.
+        state.settings.write().appearance.compact = false;
+        let first = state.messages.peek()[&channel][0].id;
+        merge(state.messages.write().get_mut(&channel).unwrap(), [record(1)], Delivery::Live);
+        while doc.poll(None) {}
+        doc.resolve(7.0);
+        doc.resolve_animation_frame(7.3);
+        let last_text_y = |doc: &DioxusDocument| {
+            let id = *doc.query_selector_all(".msg-body").unwrap().last().unwrap();
+            doc.get_node(id).unwrap().absolute_position(0.0, 0.0).y
+        };
+        let text_y = last_text_y(&doc);
+        doc.vdom.in_scope(ScopeId::APP, || state.on_message_deleted(channel, first));
+        while doc.poll(None) {}
+        doc.resolve(7.4);
+        doc.resolve_animation_frame(7.6);
+        while doc.poll(None) {}
+        doc.resolve(7.7);
+        assert_eq!(state.messages.peek()[&channel].len(), 1);
+        let remaining = doc.query_selector(".msg").unwrap().unwrap();
+        assert_eq!(opacity(&doc, remaining), 1.0);
+        assert!((last_text_y(&doc) - text_y).abs() <= 1.0);
+        doc.resolve_animation_frame(7.9);
+        assert!(!doc.is_animating());
+    }
+
+    /// Also exercise the actual submit and confirmed delete paths against a test instance.
+    #[tokio::test]
+    async fn own_send_and_delete_in_native_chat() {
+        use blitz_dom::Document;
+        use dioxus_native::DioxusDocument;
+        use tokio::time::{Duration, sleep, timeout};
+
+        let Ok(instance) = std::env::var("SIVRYN_TEST_INSTANCE") else { return };
+        let session = chat::tests::session(&instance, "motion").await;
+        let guild = session.api.create_guild("Test", "Chat", "Voice").await.unwrap();
+        let channel = guild.channels.iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+        fn view() -> Element {
+            let state = super::super::use_app_state(crate::settings::Settings::default);
+            use_context_provider(|| state);
+            let channel = *state.channel.read();
+            rsx! {
+                style { {super::super::STYLE} }
+                if let Some(channel) = channel { ChatView { channel } }
+            }
+        }
+        let mut doc = DioxusDocument::new(VirtualDom::new(view), Default::default());
+        doc.initial_build();
+        doc.viewport_mut().window_size = (1024, 720);
+        let mut state = doc.vdom.in_scope(ScopeId::APP, consume_context::<AppState>);
+        state.session.set(Some(session.clone()));
+        state.guilds.set(vec![guild]);
+        state.settings.write().member_list = false;
+        state.channel.set(Some(channel));
+        timeout(Duration::from_secs(10), async {
+            while !state.groups_ready.peek().contains(&channel) {
+                while doc.poll(None) {}
+                sleep(Duration::from_millis(5)).await;
+            }
+            doc.resolve(0.0);
+            state.composer.write().entry(channel).or_default().draft = "Test :smile:".into();
+            doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+            while doc.query_selector(".msg.arriving").unwrap().is_none() {
+                while doc.poll(None) {}
+                sleep(Duration::from_millis(5)).await;
+            }
+            doc.resolve(1.0);
+            let row = doc.query_selector(".msg.arriving").unwrap().unwrap();
+            assert!(doc.get_node(row).unwrap().text_content().contains("Test 😄"));
+            let id = state.messages.peek()[&channel][0].id;
+            assert_eq!(last_own_message(state, channel), Some(id));
+            doc.resolve_animation_frame(1.3);
+            doc.vdom.in_scope(ScopeId::APP, || delete(state, channel, id));
+            while doc.query_selector(".msg.leaving").unwrap().is_none() {
+                while doc.poll(None) {}
+                sleep(Duration::from_millis(5)).await;
+            }
+            doc.resolve(2.0);
+            assert!(session.store.record(id).unwrap().is_none());
+            assert_eq!(last_own_message(state, channel), None);
+            doc.resolve_animation_frame(2.08);
+            assert!((0.2..0.8).contains(&doc.get_node(row).unwrap().primary_styles().unwrap().get_effects().opacity));
+            doc.resolve_animation_frame(2.2);
+            while doc.poll(None) {}
+            doc.resolve(2.3);
+            assert!(doc.query_selector(".msg").unwrap().is_none());
+        })
+        .await
+        .expect("send and delete in the chat view");
+    }
+
+    #[tokio::test]
+    async fn native_composer_expands_and_completes_emoji() {
+        use blitz_dom::Document;
+        use blitz_traits::events::{BlitzKeyEvent, BlitzMouseButtonEvent, KeyState, UiEvent};
+        use dioxus_native::DioxusDocument;
+
+        fn composer() -> Element {
+            let mut state = super::super::use_app_state(crate::settings::Settings::default);
+            use_context_provider(|| state);
+            let tip = emoji_picker::use_tooltip();
+            let channel = use_hook(ChannelId::new);
+            let msg = use_hook(move || {
+                let author = UserId::new();
+                state.users.write().insert(author, "Ada".into());
+                ChatMessage {
+                    id: MessageId::new(),
+                    arrived: None,
+                    leaving: false,
+                    author,
+                    created_at: 0,
+                    edited: false,
+                    content: Some(MessageContent { body: "😄".into(), ..Default::default() }),
+                    reactions: vec![("😄".into(), vec![author])],
+                }
+            });
+            rsx! {
+                style { {super::super::STYLE} }
+                MessageBody { channel, msg }
+                ComposerView { channel, name: "test".to_string(), kind: ChannelKind::Text }
+                emoji_picker::EmojiTooltip { tip }
+            }
+        }
+
+        super::super::register_fonts();
+        let mut doc = DioxusDocument::new(VirtualDom::new(composer), Default::default());
+        doc.initial_build();
+        doc.viewport_mut().window_size = (1024, 720);
+        doc.resolve(0.0);
+        let id = doc.query_selector("textarea").unwrap().unwrap();
+        doc.set_focus_to(id);
+        let mut press = |key| {
+            doc.handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
+                key,
+                code: Default::default(),
+                modifiers: Default::default(),
+                location: Default::default(),
+                state: KeyState::Pressed,
+                text: None,
+                is_auto_repeating: false,
+                is_composing: false,
+            }));
+            while doc.poll(None) {}
+            doc.resolve(0.01);
+        };
+        for ch in ":smile: :heart".chars() {
+            press(Key::Character(ch.to_string()));
+        }
+        press(Key::Tab);
+        let input = doc.get_node(id).unwrap().element_data().unwrap().text_input_data().unwrap();
+        assert_eq!(input.editor.raw_text(), "😄 ❤️");
+        assert_eq!(doc.query_selector(".mention-popup").unwrap(), None);
+        for (selector, label) in [(".msg-body", ":smile:"), (".reaction", ":smile: Reaktion von Ada")] {
+            let target = doc.query_selector(selector).unwrap().unwrap();
+            let pos = doc.get_node(target).unwrap().absolute_position(5.0, 10.0);
+            doc.handle_ui_event(UiEvent::MouseMove(BlitzMouseButtonEvent {
+                x: pos.x,
+                y: pos.y,
+                button: Default::default(),
+                buttons: Default::default(),
+                mods: Default::default(),
+            }));
+            while doc.poll(None) {}
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            while doc.poll(None) {}
+            doc.resolve(0.25);
+            let tooltip = doc.query_selector(".emoji-tooltip").unwrap().expect(selector);
+            assert_eq!(doc.get_node(tooltip).unwrap().text_content(), label);
+        }
+    }
 
     #[test]
     fn emoji_only_messages() {
         assert!(is_emoji_only("👍"));
         assert!(is_emoji_only(" 🎉 🔥 "));
+        assert!(is_emoji_only("1️⃣ 👨‍👩‍👧‍👦"));
+        assert!(!is_emoji_only("…"));
         assert!(!is_emoji_only("ok 👍"));
         assert!(!is_emoji_only("äöü"));
         assert!(!is_emoji_only(""));

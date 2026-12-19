@@ -51,7 +51,9 @@ pub struct BlitzDomPainter<'dom> {
 impl BlitzDomPainter<'_> {
     fn node_position(&self, node: usize, location: Point) -> (Layout, Point) {
         let layout = self.layout(node);
-        let pos = location + Vec2::new(layout.location.x as f64, layout.location.y as f64);
+        // Sivryn patch: translate the whole row, including text and nested media.
+        let offset = self.dom.as_ref().tree()[node].motion_offset;
+        let pos = location + Vec2::new((layout.location.x + offset.x) as f64, (layout.location.y + offset.y) as f64);
         (layout, pos)
     }
 

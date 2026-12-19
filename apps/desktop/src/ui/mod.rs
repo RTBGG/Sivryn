@@ -26,7 +26,7 @@ use crate::chat;
 use crate::files::PendingFile;
 use crate::hotkeys::{HotkeyEvent, Hotkeys};
 use crate::i18n::{self, t};
-use crate::messages::{ChatMessage, Record, merge};
+use crate::messages::{ChatMessage, Delivery, Record, merge};
 use crate::session::Session;
 use crate::settings::{Settings, Theme};
 
@@ -60,6 +60,9 @@ pub use menu::{ContextMenu, MenuItem};
 const STYLE: &str = include_str!("style.css");
 const INTER: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
 const TWEMOJI: &[u8] = include_bytes!("../../assets/fonts/TwemojiMozilla.ttf");
+// Small color subset for symbols Inter also contains. Putting the full
+// emoji font first would replace normal digits, # and * with keycap glyphs.
+const SYMBOLS: &[u8] = include_bytes!("../../assets/fonts/SivrynSymbols.ttf");
 
 /// Makes the bundled fonts available to the UI. Blitz ignores `@font-face`
 /// in inline styles, so they are registered directly; CSS refers to them by
@@ -67,6 +70,7 @@ const TWEMOJI: &[u8] = include_bytes!("../../assets/fonts/TwemojiMozilla.ttf");
 pub fn register_fonts() {
     blitz_dom::bundled_fonts::register(INTER);
     blitz_dom::bundled_fonts::register(TWEMOJI);
+    blitz_dom::bundled_fonts::register(SYMBOLS);
 }
 
 /// Someone in the call, as the UI shows them.
@@ -750,7 +754,7 @@ impl AppState {
         for channel in channels {
             self.groups_ready.write().insert(channel);
             let new = chat::catch_up(s, channel).await?;
-            self.on_new_records(s, channel, new);
+            self.on_new_records(s, channel, new, Delivery::History);
             // People who joined (or got access) while this device was away
             // wait for a member to add them.
             if let Err(e) = chat::sync_members(s, channel).await {
@@ -760,14 +764,14 @@ impl AppState {
         Ok(())
     }
 
-    fn on_new_records(mut self, s: &Session, channel: ChannelId, records: Vec<Record>) {
+    fn on_new_records(mut self, s: &Session, channel: ChannelId, records: Vec<Record>, delivery: Delivery) {
         if records.is_empty() {
             return;
         }
         let from_others = records.iter().filter(|r| r.author != s.user.id && r.kind == MessageKind::Message).count();
         let newest = records.iter().filter(|r| r.kind == MessageKind::Message).map(|r| r.id).max();
         if let Some(list) = self.messages.write().get_mut(&channel) {
-            merge(list, records);
+            merge(list, records, delivery);
         }
         let viewing = *self.channel.peek() == Some(channel) && crate::window::is_focused();
         if viewing {
@@ -778,6 +782,36 @@ impl AppState {
         } else if from_others > 0 {
             *self.unread.write().entry(channel).or_default() += from_others as u32;
         }
+    }
+
+    /// Both the HTTP response and the gateway confirm our own deletes. The
+    /// first confirmation starts a single exit, the other must not cut it short.
+    fn on_message_deleted(mut self, channel: ChannelId, message: MessageId) {
+        // Avoid dirtying the chat again on the duplicate confirmation.
+        let index =
+            self.messages.peek().get(&channel).and_then(|list| list.iter().position(|m| m.id == message && !m.leaving));
+        let Some(index) = index else { return };
+        let mut messages = self.messages.write();
+        let Some(list) = messages.get_mut(&channel) else { return };
+        if *self.channel.peek() != Some(channel) {
+            list.remove(index);
+            return;
+        }
+        list[index].leaving = true;
+        drop(messages);
+
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let subscription = blitz_dom::animation_end::subscribe(message.to_string(), move || {
+            let _ = done.send(());
+        });
+        spawn_forever(async move {
+            // A minimized window or a channel switch can stop rendering the row.
+            let _ = tokio::time::timeout(Duration::from_secs(1), finished).await;
+            drop(subscription);
+            if let Some(list) = self.messages.write().get_mut(&channel) {
+                list.retain(|m| m.id != message || !m.leaving);
+            }
+        });
     }
 
     /// Shows a Windows notification for a new message, unless it shouldn't.
@@ -887,7 +921,7 @@ impl AppState {
                 // New history keys: the older messages they unlock.
                 if message.kind == MessageKind::HistoryKeys && s.history_unlocked.borrow().contains(&channel) {
                     match chat::backfill(s, channel).await {
-                        Ok(unlocked) => self.on_new_records(s, channel, unlocked),
+                        Ok(unlocked) => self.on_new_records(s, channel, unlocked, Delivery::History),
                         Err(e) => tracing::warn!(error = %e, "could not load earlier messages"),
                     }
                 }
@@ -896,7 +930,7 @@ impl AppState {
                 for record in &records {
                     self.maybe_notify(s, channel, record);
                 }
-                self.on_new_records(s, channel, records);
+                self.on_new_records(s, channel, records, Delivery::Live);
                 if from_other && !viewing && self.settings.peek().notifications.message_sound {
                     use_services_engine().play(Sound::Message);
                 }
@@ -909,9 +943,7 @@ impl AppState {
             }
             Event::MessageDelete { channel_id, message_id } => {
                 let _ = s.store.delete(message_id);
-                if let Some(list) = self.messages.write().get_mut(&channel_id) {
-                    list.retain(|m| m.id != message_id);
-                }
+                self.on_message_deleted(channel_id, message_id);
             }
             Event::MlsCommit { channel_id, commit, .. } => {
                 if let Some(epoch) = chat::apply_commit(s, channel_id, &commit) {
@@ -923,7 +955,7 @@ impl AppState {
                     for channel in joined {
                         self.groups_ready.write().insert(channel);
                         match chat::catch_up(s, channel).await {
-                            Ok(new) => self.on_new_records(s, channel, new),
+                            Ok(new) => self.on_new_records(s, channel, new, Delivery::History),
                             Err(e) => self.report(Err(e)),
                         }
                     }
@@ -1241,15 +1273,14 @@ fn system_prefers_light() -> bool {
     false
 }
 
-#[component]
-pub fn App() -> Element {
+fn use_app_state(load: fn() -> Settings) -> AppState {
     // Owned by the root scope: long-running tasks (gateway, calls) run there
     // via `spawn_forever` and use this state.
-    let state = use_hook(|| {
+    use_hook(move || {
         fn root<T: 'static>(value: T) -> Signal<T> {
             Signal::new_in_scope(value, ScopeId::ROOT)
         }
-        let settings = Settings::load();
+        let settings = load();
         AppState {
             session: root(None),
             restoring: root(settings.auto_login.is_some()),
@@ -1296,8 +1327,14 @@ pub fn App() -> Element {
             gateway: root(None),
             invite: root(None),
         }
-    });
+    })
+}
+
+#[component]
+pub fn App() -> Element {
+    let state = use_app_state(Settings::load);
     use_context_provider(|| state);
+    let emoji_tip = emoji_picker::use_tooltip();
 
     let services = use_hook(|| {
         let settings = state.settings.peek().clone();
@@ -1505,6 +1542,7 @@ pub fn App() -> Element {
                 menu::ContextMenuView {}
             }
             Toasts {}
+            emoji_picker::EmojiTooltip { tip: emoji_tip }
             CaretBlink {}
         }
     }

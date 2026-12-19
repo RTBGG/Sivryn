@@ -58,6 +58,47 @@
 
 * { box-sizing: border-box; }
 
+/* Short, one-shot entrances. Relative offsets move the entire native subtree
+   together without changing the space reserved by the chat or call grid. */
+@keyframes arrive {
+  from { opacity: 0.18; top: 6px; }
+  to { opacity: 1; top: 0; }
+}
+@keyframes reveal {
+  from { opacity: 0.15; }
+  to { opacity: 1; }
+}
+/* Opacity alone lets the native renderer reuse the entire chat layout. */
+@keyframes message-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.msg.arriving, .msg-wrap.arriving {
+  animation: message-in 215ms cubic-bezier(0.25, 0.1, 0.3, 1);
+}
+.msg.leaving, .msg-wrap.leaving {
+  transition: opacity 165ms ease-in-out;
+  opacity: 0;
+}
+.leaving, .leaving * { pointer-events: none; }
+.toast, .composer-bar, .pending-file {
+  position: relative;
+  animation: arrive 145ms ease-out;
+}
+.tile:not(.large), .voice-members > .voice-member:not(.incoming), .join-present > .avatar {
+  position: relative;
+  animation: arrive 175ms ease-out;
+}
+.tile.large, .incoming-call, .dialog, .voice-chat-panel, .controls {
+  animation: reveal 145ms ease-out;
+}
+.context-menu, .mention-popup, .emoji-picker, .emoji-tooltip, .speaking-ring, .reaction.counted .reaction-count {
+  animation: reveal 105ms ease-out;
+}
+.icon-button, .composer-button, .send-button, .msg-action, .emoji-cell, .menu-reaction, .reaction {
+  transition: background-color 90ms ease-out;
+}
+
 body {
   margin: 0;
   font-family: "Inter", "Twemoji Mozilla", "Segoe UI", system-ui, sans-serif;
@@ -531,9 +572,13 @@ h1, h2, h3 { margin: 0; }
 /* --- Chat ------------------------------------------------------------------- */
 
 .chat { display: flex; flex-direction: column; flex-grow: 1; min-height: 0; }
-.messages { display: flex; flex-direction: column; flex-grow: 1; min-height: 0; padding: 12px 20px 8px; overflow-y: auto; }
+/* Size the viewport first. Only the final column width matters to the history. */
+.message-viewport { position: relative; flex-grow: 1; min-height: 0; }
+.message-viewport > .messages { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+.messages { display: flex; flex-direction: column; flex-grow: 1; min-height: 0; padding: 12px 20px 0; overflow-y: auto; }
 .messages > * { flex-shrink: 0; }
 .messages > .messages-spacer { flex-grow: 1; }
+.messages-end { height: 8px; }
 .channel-intro { padding: 24px 0 16px; }
 .intro-icon {
   display: flex;
@@ -565,7 +610,7 @@ h1, h2, h3 { margin: 0; }
 .msg.compact { gap: 8px; margin-top: 0; align-items: baseline; }
 .msg.compact .msg-time { min-width: 38px; }
 
-.composer-wrap { padding: 4px 20px 20px; }
+.composer-wrap { position: relative; padding: 4px 20px 20px; }
 .composer {
   display: flex;
   align-items: center;
@@ -1091,7 +1136,8 @@ h1, h2, h3 { margin: 0; }
   background: var(--bg-1);
   box-shadow: 0 4px 12px #00000033;
 }
-.msg:hover .msg-actions { display: flex; }
+.msg:not(.leaving):hover .msg-actions { display: flex; }
+.msg-wrap.leaving .msg-actions { display: none; }
 .msg-action { display: flex; padding: 5px; border-radius: 6px; color: var(--text-2); cursor: pointer; }
 .msg-action:hover { background: var(--bg-hover); color: var(--text); }
 .msg-reply { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; color: var(--text-3); font-size: 0.8rem; }
@@ -1104,8 +1150,8 @@ h1, h2, h3 { margin: 0; }
 .link:hover { text-decoration: underline; }
 .msg-edited { color: var(--text-3); font-size: 0.7rem; }
 .msg-body.jumbo { font-size: 2.6rem; line-height: 1.25; }
-.emoji, .msg-body { font-family: "Inter", "Twemoji Mozilla", "Segoe UI", sans-serif; }
-.emoji { font-family: "Twemoji Mozilla", "Inter", sans-serif; }
+.msg-body, .composer textarea { font-family: "Sivryn Symbols", "Inter", "Twemoji Mozilla", "Segoe UI", sans-serif; }
+.emoji, .msg-body.jumbo { font-family: "Twemoji Mozilla", "Inter", sans-serif; }
 .attachments { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 6px; }
 .reactions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .reaction {
@@ -1124,8 +1170,12 @@ h1, h2, h3 { margin: 0; }
 }
 .reaction:hover { border-color: var(--border-strong); }
 .reaction.mine { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
-.reaction.add { display: none; color: var(--text-3); }
-.msg:hover .reaction.add { display: flex; }
+.reaction.add { opacity: 0; pointer-events: none; color: var(--text-3); }
+.msg:hover .reaction.add { opacity: 1; pointer-events: auto; }
+.reaction.added { animation: message-in 165ms ease-in-out; }
+.reaction.removing, .reaction.restored { transition: opacity 115ms ease-out, background-color 90ms ease-out; }
+.reaction.removing { opacity: 0; }
+.reaction.removing, .reaction.removing *, .reaction.add * { pointer-events: none; }
 .reaction .emoji { font-size: 1rem; }
 
 .composer { padding-left: 6px; }
@@ -1682,6 +1732,23 @@ h1, h2, h3 { margin: 0; }
 /* --- Tooltips (Blitz shows no native title tooltips) -------------------------- */
 
 .has-tip { position: relative; }
+.emoji-tooltip {
+  position: absolute;
+  pointer-events: none;
+  z-index: 90;
+  max-width: 42vw;
+  max-height: 36vh;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-0);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
 .tip {
   display: none;
   position: absolute;
@@ -1851,7 +1918,7 @@ h1, h2, h3 { margin: 0; }
 }
 /* No line under the chat header: the call header's line ends where the chat begins. */
 .chat.side .topbar { padding-left: 14px; border-bottom: none; }
-.chat.side .messages { padding: 12px 12px 8px; }
+.chat.side .messages { padding: 12px 12px 0; }
 .check-row { display: flex; align-items: center; gap: 10px; margin: 14px 0 4px; color: var(--text-2); cursor: pointer; }
 .checkbox {
   display: flex;
@@ -2075,8 +2142,12 @@ h1, h2, h3 { margin: 0; }
 /* --- Mentions ----------------------------------------------------------------------- */
 
 .mention { font-weight: 600; }
-/* In the flow above the message box (Blitz paints later siblings over absolute boxes). */
+/* Overlay the chat so narrowing or dismissing the list never shifts history. */
 .mention-popup {
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  bottom: 100%;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -2098,6 +2169,7 @@ h1, h2, h3 { margin: 0; }
 }
 .mention-option.active { background: var(--bg-active); color: var(--text); }
 .mention-icon { display: flex; width: 24px; justify-content: center; color: var(--text-3); }
+.mention-icon.emoji { font-size: 1.25rem; }
 .mention-label { font-weight: 600; }
 
 /* --- Fullscreen: video and call streams ------------------------------------------------ */

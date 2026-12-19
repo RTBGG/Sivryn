@@ -3,7 +3,8 @@
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use ndarray::{ArrayView2, ArrayViewMut2};
 use nnnoiseless::DenoiseState;
-use rubato::{FftFixedIn, Resampler};
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Resampler};
 use sonora::config::{AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, NoiseSuppressionLevel};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -15,18 +16,18 @@ pub const FRAME: usize = 480;
 
 /// Converts a mono stream from the device rate to 48 kHz.
 pub struct Resampler48 {
-    inner: Option<FftFixedIn<f32>>,
+    inner: Option<Fft<f32>>,
     pending: Vec<f32>,
-    out: Vec<Vec<f32>>,
+    out: Vec<f32>,
 }
 
 impl Resampler48 {
     pub fn new(input_rate: u32) -> Self {
         let inner = (input_rate != RATE).then(|| {
-            FftFixedIn::<f32>::new(input_rate as usize, RATE as usize, (input_rate / 100) as usize, 1, 1)
+            Fft::new(input_rate as usize, RATE as usize, (input_rate / 100) as usize, 1, FixedSync::Input)
                 .expect("valid resampler parameters")
         });
-        Self { inner, pending: Vec::new(), out: vec![Vec::new()] }
+        Self { inner, pending: Vec::new(), out: Vec::new() }
     }
 
     /// Feeds device samples; appends 48 kHz samples to `output`.
@@ -41,11 +42,13 @@ impl Resampler48 {
             if self.pending.len() < need {
                 break;
             }
-            self.out[0].resize(resampler.output_frames_max(), 0.0);
-            let (used, produced) = resampler
-                .process_into_buffer(&[&self.pending[..need]], &mut self.out, None)
-                .expect("buffers sized for the resampler");
-            output.extend_from_slice(&self.out[0][..produced]);
+            let capacity = resampler.output_frames_max();
+            self.out.resize(capacity, 0.0);
+            let input = InterleavedSlice::new(&self.pending[..need], 1, need).expect("one input channel");
+            let mut out = InterleavedSlice::new_mut(&mut self.out, 1, capacity).expect("one output channel");
+            let (used, produced) =
+                resampler.process_into_buffer(&input, &mut out, None).expect("buffers sized for the resampler");
+            output.extend_from_slice(&self.out[..produced]);
             self.pending.drain(..used);
         }
     }

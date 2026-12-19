@@ -55,8 +55,8 @@ impl<'doc, Handler: EventHandler> EventDriver<'doc, Handler> {
             UiEvent::MouseMove(event) => {
                 let dom_x = event.x + viewport_scroll.x as f32 / zoom;
                 let dom_y = event.y + viewport_scroll.y as f32 / zoom;
-                self.doc_mut().set_hover_to(dom_x, dom_y);
-                hover_node_id = self.doc().hover_node_id;
+                hover_node_id = crate::hover::pointer_move(self.doc(), dom_x, dom_y, event.buttons);
+                self.doc_mut().set_hover_node(hover_node_id);
             }
             // Sivryn patch: hit-test again on press and release. The hover node
             // was only updated by moves, so after the layout changed under a

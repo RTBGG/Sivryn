@@ -28,6 +28,27 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
 
 ## blitz-dom 0.2.4
 
+- `Cargo.toml` accepts compatible `image` 0.25 updates so the renderer and client share the decoder.
+- `src/hover.rs`, `src/node/node.rs`, `src/events/driver.rs` and `src/document.rs` expose
+  the Parley text cluster under the pointer, including in editable text. Passwords are excluded.
+  An ancestor's `data-tooltip` overrides the text hit for controls such as reactions.
+  Hit testing uses the cluster style even on glyphless ligature continuations and targets the
+  owner of anonymous flex text boxes so a relayout preserves hover. Line and control bounds
+  keep tooltips clear of large emoji. Boxes with `pointer-events: none` let the pointer reach
+  the next target underneath a tooltip.
+- `src/document.rs` skips style snapshots for new nodes until they have styles. This avoids
+  a Stylo panic when Dioxus adds attributes to a newly mounted subtree.
+- `src/node/node.rs` checks cached paint and inline text targets when handling pointer events.
+  Between message deletion and redraw, those IDs can refer to detached or dropped nodes
+  or already belong to a new element that has no layout yet.
+- `src/mutator.rs` and `src/stylo.rs` discard animation references when nodes disappear
+  and only request style updates for animations that still need frames.
+- `src/stylo.rs` reuses the layout for opacity keyframes and opacity or background color
+  transitions on animation-only frames. Rebuilding the entire chat consumed most of a
+  fade in long channels. New animations start when the first frame is presented.
+- `src/animation_end.rs` notifies a one-shot subscriber when the opacity transition of
+  an element marked with `data-animation-end` finishes. The chat can then remove a
+  message or reaction without cutting its exit short.
 - `src/layout/inline.rs`: `white-space: nowrap` keeps text on one line; upstream wrapped it.
 - `src/layout/mod.rs` (textarea): the text wraps at the textarea's width (upstream kept it on one
   endless line), and a textarea with `data-autogrow` is as tall as its text. A textarea taller
@@ -75,8 +96,18 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
   `blitz-paint/src/render.rs`): static text inside an element with the class `selectable` can
   be selected with the mouse (drag, double-click for a word, triple-click for a line) and
   copied with Ctrl+C. Upstream only selects inside text inputs.
-- `src/stick_bottom.rs` (+ `document.rs`): a scroll container with a `data-stick-bottom`
-  attribute starts at the bottom and follows new content until the user scrolls up (chat logs).
+- `src/stick_bottom.rs` tracks each document's `data-stick-bottom` lists by channel.
+  Lists follow new content until the user scrolls up. A deletion above the visible
+  area keeps the first visible message in place. On live inserts, completed
+  deletions and changes to a `data-reactions` strip, rows with `data-row-key`
+  slide from their last displayed positions. The anchor is the end of the body
+  above the reactions. Each `data-badge-key` moves relative to its strip.
+  `src/node/node.rs` and `blitz-paint/src/render.rs` apply the same offset to hit
+  testing and painting. The scroll range and text layout stay fixed during the slide.
+- `src/document.rs` and `src/layout/damage.rs` reuse the constructed boxes, shaped
+  text and layout caches of a keyed row if no descendant has changed. Text mutations
+  mark their parent dirty. The chat viewport gets its final width before the history
+  is measured, avoiding repeated text wrapping at speculative widths.
 - `src/node/node.rs` (`Node::hit`): a node's own box is hit-tested before its scroll offset is
   applied, and content overflowing a clipping box is ignored. Upstream added the offset first,
   so clicks above or beside a scrolled container landed on its hidden, scrolled-away children.
@@ -99,6 +130,13 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
 
 ## blitz-shell 0.2.3
 
+- `src/window.rs` requests paint alone for scrolling, new canvas frames and animation
+  ticks. A pending layout request, CSS snapshot or layout animation takes precedence.
+  Tray visibility is checked separately
+  from occlusion so animation frames also run after a hidden startup.
+- `src/window.rs` clears the hover tooltip on pointer exit, focus loss, resize, clicks,
+  scrolling and keyboard input. When chat rows stop moving it checks the message
+  under a stationary cursor again.
 - `src/file_drop.rs`, `src/window.rs`: files dragged onto the window are forwarded to a
   handler the app installs (`blitz_shell::file_drop::set_handler`); Blitz ignored them.
 - `src/scrolling.rs`, `src/window.rs`: browser-like wheel scrolling (100 px per notch, eased
@@ -129,7 +167,7 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
   0×0 then, and drawing to the surface panicked ("failed to get surface texture: Outdated"),
   which closed the app on minimize.
 
-## sonora-agc2 0.2.0 and sonora-common-audio 0.2.0
+## sonora-agc2 0.3.0 and sonora-common-audio 0.3.0
 
 Part of https://github.com/dignifiedquire/sonora (BSD-3-Clause), the Rust port of WebRTC's
 audio processing used for echo cancellation and automatic gain.
