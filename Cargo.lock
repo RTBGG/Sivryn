@@ -303,8 +303,6 @@ dependencies = [
 [[package]]
 name = "anyrender_vello"
 version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dd9574a872584fa9c7be06ed8be1c4875aeae37e74a567597125f3ec4579bd3"
 dependencies = [
  "anyrender",
  "debug_timer",
@@ -312,6 +310,7 @@ dependencies = [
  "peniko",
  "pollster 0.4.0",
  "rustc-hash 2.1.5",
+ "tracing",
  "vello",
  "wgpu 26.0.1",
  "wgpu_context",
@@ -8610,6 +8609,7 @@ dependencies = [
 name = "sivryn-desktop"
 version = "0.1.0"
 dependencies = [
+ "anyrender",
  "arboard",
  "base64 0.23.1",
  "blitz-dom",
@@ -8643,6 +8643,7 @@ dependencies = [
  "ureq",
  "velopack",
  "wgpu 26.0.1",
+ "wgpu_context",
  "windows 0.101.0",
  "winit",
  "winresource",
@@ -11329,10 +11330,9 @@ dependencies = [
 [[package]]
 name = "wgpu_context"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0f49e6f733fcc61e41a5ecdb36910baa5148497036784bca319289bfdca6141"
 dependencies = [
  "futures-intrusive",
+ "tracing",
  "wgpu 26.0.1",
 ]
 

@@ -36,7 +36,7 @@ puts screen sharing quality first, then easy self-hosting, then everything else.
 | Deployment | **Docker Compose + Caddy** | Automatic HTTPS, one domain, `setup.sh` generates secrets | Ports 80/443 must be free (otherwise disable the Caddy profile) |
 | License | **AGPL-3.0** | Hosted forks must share improvements | Some companies avoid AGPL |
 | Audio engine | **Own engine (cpal/WASAPI) instead of WebRTC's audio device module** | The microphone chain and playback are ours: noise filter choice, echo cancellation, voice activity / push-to-talk gate, per-user volume, output device, UI sounds | More code to maintain; WebRTC's ADM did device handling for free |
-| Noise suppression | **DeepFilterNet3 (default), RNNoise and WebRTC NS selectable** | DeepFilterNet removes keyboards, fans and background voices best (~1–3 % of a core, ~30 ms); RNNoise is the light option | DeepFilterNet only exists as a GitHub dependency and needs `tract` pinned to 0.21.4; +8 MB model in the binary |
+| Noise suppression | **DeepFilterNet3 (default), RNNoise and WebRTC NS selectable** | DeepFilterNet reduces keyboard and fan noise with ~30 ms of latency. RNNoise is the lighter option | DeepFilterNet uses the GitHub version with `tract` pinned to 0.21.4 and an 8 MB embedded model |
 | Echo cancellation / AGC | **sonora** (pure Rust port of WebRTC AEC3 and AGC2) | Keeps echo cancellation with our own pipeline, no C++ build | Young crate (0.2); two of its crates are vendored (see `vendor/SIVRYN-PATCHES.md`) |
 | Local storage | **SQLite (bundled) + OS credential store** | MLS keys are single-use, so decrypted history must be kept locally; per-row XChaCha20-Poly1305 under a key in Windows Credential Manager, together with the session token | Channel/author IDs and timestamps are readable in the database |
 | Camera | **nokhwa (Media Foundation)** | Cross-platform later (V4L2, AVFoundation) without new code | MJPEG decoded on the CPU (zune-jpeg); NV12/YUY2 preferred when the camera offers them |
@@ -155,6 +155,11 @@ LiveKit ─ per-user volume ─ mixer ─ cpal ─ speakers/headset
 Everything runs in 10 ms frames at 48 kHz on two threads that exist only while needed
 (call, mic test, sound). Device callbacks only touch lock-free ring buffers. RNNoise always
 runs as the speech detector for automatic voice activity, whatever noise filter is selected.
+DeepFilterNet processes the full model SNR range and limits suppression to 20 dB to protect
+quiet speech. Its input gain can rise by up to 24 dB for quiet microphones. The filter
+reverses this gain after the model's three-frame delay, before the optional automatic
+gain control and voice gate.
+
 Screen share audio (process loopback) is published separately as `ScreenshareAudio`: Opus
 stereo at 128 kbit/s without DTX, with its own volume per viewer.
 

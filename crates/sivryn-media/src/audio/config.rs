@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 /// Which noise filter runs on the microphone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoiseSuppression {
-    /// DeepFilterNet3: best quality (keyboards, fans, background voices),
-    /// ~1–3 % of one CPU core, ~30 ms extra latency.
+    /// DeepFilterNet3 with bounded suppression, ~30 ms extra latency.
     #[default]
     DeepFilter,
     /// RNNoise: lightweight neural filter, 10 ms extra latency.

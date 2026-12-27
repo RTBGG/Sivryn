@@ -17,6 +17,8 @@ sivryn-media.workspace = true
 dioxus-native.workspace = true
 # Must match the wgpu device and textures passed by Dioxus Native.
 wgpu = "26"
+wgpu_context = "0.1.2"
+anyrender = "0.6"
 emojis = "0.9"
 unicode-segmentation = "1.14"
 tokio.workspace = true

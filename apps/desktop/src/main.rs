@@ -9,6 +9,7 @@ mod chat;
 mod diagnostics;
 mod emoji;
 mod files;
+mod gpu_test;
 mod history;
 mod hotkeys;
 mod i18n;
@@ -32,9 +33,16 @@ use dioxus_native::{LogicalSize, WindowAttributes};
 
 fn main() {
     // First, so that even a start that dies early leaves a log behind.
-    diagnostics::init();
+    let gpu_test = std::env::args_os().skip(1).any(|arg| arg == "--gpu-test");
+    diagnostics::init(gpu_test);
+    if gpu_test {
+        diagnostics::log_displays();
+        gpu_test::run();
+        return;
+    }
     // Velopack's install and update hooks exit the process in here.
     updater::run_hooks();
+    tracing::info!(version = %updater::current_version(), "loading settings");
     let settings = settings::Settings::load();
     i18n::set_language(settings.appearance.language);
     // Already running (perhaps hidden in the notification area): that one
@@ -51,6 +59,7 @@ fn main() {
     links::register();
     // An update downloaded in an earlier session: install it and restart.
     updater::apply_pending();
+    tracing::info!("initializing client and fonts");
     sivryn_client_core::install_crypto_provider();
     ui::register_fonts();
 
@@ -66,6 +75,7 @@ fn main() {
     // dioxus-native runs a tokio runtime on the UI thread, so network futures
     // can be awaited directly from components.
     tracing::info!(hidden, "opening the window");
+    diagnostics::log_displays();
     dioxus_native::launch_cfg(ui::App, Vec::new(), vec![Box::new(window)]);
     tracing::info!("window closed");
 }

@@ -83,8 +83,53 @@ pub fn auto_gain() -> AudioProcessing {
     })
 }
 
+/// DeepFilterNet can mistake a quiet microphone for continuous noise.
+/// Condition only the model input, leaving the user's gain and gate intact.
+pub struct DeepFilter {
+    model: DfTract,
+    gains: Box<[f32]>,
+}
+
+impl DeepFilter {
+    const MAX_GAIN: f32 = 16.0; // +24 dB
+    const TARGET_PEAK: f32 = 0.64; // leave ~4 dB of headroom
+
+    fn new(model: DfTract) -> Self {
+        // Keep the current gain plus one per frame of STFT and model delay.
+        let delay = model.fft_size / model.hop_size - 1 + model.lookahead;
+        Self { model, gains: vec![Self::MAX_GAIN; delay + 1].into_boxed_slice() }
+    }
+
+    fn frame_gains(&mut self, peak: f32) -> (f32, f32) {
+        // Back off immediately on loud sounds. Recover over up to 1.4 s so
+        // the model sees a stable level across syllables.
+        let limit = Self::TARGET_PEAK / peak.max(Self::TARGET_PEAK / Self::MAX_GAIN);
+        let gain = (self.gains[0] * 1.02).min(limit).max(1.0);
+        self.gains.rotate_right(1);
+        self.gains[0] = gain;
+        // Undo the gain of the frame coming out, even on abrupt peaks.
+        (gain, self.gains[self.gains.len() - 1])
+    }
+
+    fn process(&mut self, frame: &mut [f32; FRAME]) -> bool {
+        let peak = frame.iter().fold(0.0_f32, |max, x| max.max(x.abs()));
+        let (input_gain, output_gain) = self.frame_gains(peak);
+        let input = frame.map(|x| x * input_gain);
+        let noisy = ArrayView2::from_shape((1, FRAME), &input).expect("frame shape");
+        let enhanced = ArrayViewMut2::from_shape((1, FRAME), &mut frame[..]).expect("frame shape");
+        if let Err(e) = self.model.process(noisy, enhanced) {
+            tracing::warn!(error = %e, "DeepFilterNet frame failed, falling back to RNNoise");
+            return false;
+        }
+        for sample in frame {
+            *sample /= output_gain;
+        }
+        true
+    }
+}
+
 pub enum Denoiser {
-    DeepFilter(Box<DfTract>),
+    DeepFilter(Box<DeepFilter>),
     RnNoise,
     WebRtc(Box<AudioProcessing>),
     Off,
@@ -93,14 +138,19 @@ pub enum Denoiser {
 impl Denoiser {
     pub fn new(kind: NoiseSuppression) -> Self {
         match kind {
-            NoiseSuppression::DeepFilter => match DfTract::new(DfParams::default(), &RuntimeParams::default_with_ch(1))
-            {
-                Ok(df) => Denoiser::DeepFilter(Box::new(df)),
-                Err(e) => {
-                    tracing::warn!(error = %e, "DeepFilterNet unavailable, falling back to RNNoise");
-                    Denoiser::RnNoise
+            NoiseSuppression::DeepFilter => {
+                // Match libDF's reference enhancer over the model's full SNR
+                // range. The Rust defaults zero or skip entire decoder stages
+                // mid-word. Limit suppression to preserve misclassified speech.
+                let params = RuntimeParams::default_with_ch(1).with_thresholds(-15.0, 35.0, 35.0).with_atten_lim(20.0);
+                match DfTract::new(DfParams::default(), &params) {
+                    Ok(model) => Denoiser::DeepFilter(Box::new(DeepFilter::new(model))),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "DeepFilterNet unavailable, falling back to RNNoise");
+                        Denoiser::RnNoise
+                    }
                 }
-            },
+            }
             NoiseSuppression::RnNoise => Denoiser::RnNoise,
             NoiseSuppression::WebRtc => Denoiser::WebRtc(Box::new(apm(Config {
                 noise_suppression: Some(sonora::config::NoiseSuppression {
@@ -118,12 +168,9 @@ impl Denoiser {
     pub fn process(&mut self, frame: &mut [f32; FRAME], rnnoise_out: &[f32; FRAME]) {
         match self {
             Denoiser::DeepFilter(df) => {
-                let input = *frame;
-                let noisy = ArrayView2::from_shape((1, FRAME), &input).expect("frame shape");
-                let enhanced = ArrayViewMut2::from_shape((1, FRAME), &mut frame[..]).expect("frame shape");
-                if let Err(e) = df.process(noisy, enhanced) {
-                    tracing::trace!(error = %e, "DeepFilterNet frame failed");
-                    *frame = input;
+                if !df.process(frame) {
+                    *self = Denoiser::RnNoise;
+                    *frame = *rnnoise_out;
                 }
             }
             Denoiser::RnNoise => *frame = *rnnoise_out,
@@ -279,7 +326,49 @@ mod tests {
     }
 
     #[test]
-    fn noise_filters_reduce_noise_and_keep_tones() {
+    fn deep_filter_preserves_quiet_voiced_frames() {
+        // Two quiet, voiced pulses with a rising fundamental and harmonics
+        // (~-57 dBFS). The old defaults suppressed both almost completely.
+        let mut filter = Denoiser::new(NoiseSuppression::DeepFilter);
+        let mut input_energy = 0.0;
+        let mut output_energy = 0.0;
+        for i in 0..103 {
+            let mut frame = std::array::from_fn(|j| {
+                let t = (i * FRAME + j) as f32 / RATE as f32;
+                let phase = std::f32::consts::TAU * (135.0 * t + 15.0 * t * t);
+                let harmonics = (1..=8).map(|h| (phase * h as f32).sin()).sum::<f32>();
+                0.0012 * (std::f32::consts::TAU * t).sin().powi(2) * harmonics
+            });
+            if i < 100 {
+                input_energy += frame.iter().map(|x| x * x).sum::<f32>();
+            }
+            filter.process(&mut frame, &[0.0; FRAME]);
+            if i >= 3 {
+                output_energy += frame.iter().map(|x| x * x).sum::<f32>();
+            }
+        }
+        let change_db = 10.0 * (output_energy / input_energy).log10();
+        assert!(change_db.abs() < 6.0, "quiet voice changed by {change_db:.1} dB");
+    }
+
+    #[test]
+    fn deep_filter_undoes_gain_after_its_own_delay() {
+        let Denoiser::DeepFilter(mut filter) = Denoiser::new(NoiseSuppression::DeepFilter) else {
+            panic!("DeepFilterNet did not load");
+        };
+        let (quiet, _) = filter.frame_gains(0.001);
+        assert_eq!(quiet, DeepFilter::MAX_GAIN);
+        let (loud, _) = filter.frame_gains(1.0);
+        assert_eq!(loud, 1.0);
+        let (recovering, _) = filter.frame_gains(0.0);
+        assert!(recovering > loud && recovering < quiet);
+        assert_eq!(filter.frame_gains(0.0).1, quiet);
+        assert_eq!(filter.frame_gains(0.0).1, loud);
+        assert_eq!(filter.frame_gains(0.0).1, recovering);
+    }
+
+    #[test]
+    fn noise_filters_reduce_noise() {
         // White noise alone: every filter should remove most of it.
         let mut seed = 7u32;
         let mut noise = || {

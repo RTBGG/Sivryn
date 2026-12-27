@@ -102,6 +102,24 @@ Every limit is configurable per instance in `deploy/.env`:
 | `SIVRYN_SCREENSHARE_MAX_BITRATE` | `12000000` | bits per second |
 | `SIVRYN_SCREENSHARE_CODECS` | `av1,h264` | Preference order. The sender uses the first one it can encode in hardware |
 
+## Windows startup diagnostics
+
+Open `%LOCALAPPDATA%\Sivryn` for `sivryn.log` (current launch), `sivryn.old.log`
+(previous launch) and `crash.log` (Rust panics and native exceptions). If the directory
+is unavailable, check `%TEMP%\Sivryn`. The startup log identifies the Windows display
+outputs, graphics adapters, drivers, selected backend, renderer setup time and the first
+frame presented. By default the desktop client tries Vulkan first and only loads
+DirectX 12 if Vulkan cannot set up the window. An explicit `WGPU_BACKEND` limits the
+test to the selected backends. You can also set `WGPU_POWER_PREF` or `WGPU_ADAPTER_NAME`
+to select a GPU across backends.
+
+Run `sivryn-desktop.exe --gpu-test` to render one frame in a hidden window without
+accessing accounts or starting another session. This writes `gpu-test.log` separately.
+For a hybrid GPU comparison, put [GPU-Test.cmd](apps/desktop/GPU-Test.cmd) next to
+the executable in a writable folder and run it. It collects the results of automatic
+selection and low-power and high-performance preferences for Vulkan and DirectX 12.
+Review the report before sharing. The test does not upload anything.
+
 ## Development
 
 ```sh

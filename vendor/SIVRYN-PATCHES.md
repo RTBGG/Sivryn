@@ -167,6 +167,29 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
   0×0 then, and drawing to the surface panicked ("failed to get surface texture: Outdated"),
   which closed the app on minimize.
 
+## anyrender_vello 0.6.2
+
+From [Dioxus AnyRender](https://github.com/DioxusLabs/anyrender/tree/86c9551ba24afc9c3bd9901066da418b67c5f04c/crates/anyrender_vello)
+(MIT OR Apache-2.0). The copy here uses the Apache-2.0 license.
+
+- `src/window_renderer.rs` uses the window-specific context below, compiles only the
+  selected antialiasing method (MSAA 16 by default) and logs Vello initialization time.
+  The selected method is fixed for the lifetime of the renderer.
+
+## wgpu_context 0.1.2
+
+From [Dioxus AnyRender](https://github.com/DioxusLabs/anyrender/tree/03ae9a4204583735e74ec95a13465cc65d32b63d/crates/wgpu_context)
+(MIT OR Apache-2.0). The copy here uses the Apache-2.0 license.
+
+- `src/lib.rs` logs the graphics startup stages. On Windows it keeps wgpu's preferred
+  surface-compatible adapter, retries other devices or backends on failure, and tolerates
+  a missing adapter name. Automatic window setup only initializes DX12 after a Vulkan
+  surface, adapter or device error. Explicit backend and GPU preferences keep wgpu's
+  selection across the requested backends. Windows uses Vulkan and DX12 because Vello's parallel shader
+  initialization can time out on the OpenGL context lock.
+- `src/surface_renderer.rs` records the first presentation for startup error handling,
+  retries a lost or outdated surface once and skips transient timeouts after startup.
+
 ## sonora-agc2 0.3.0 and sonora-common-audio 0.3.0
 
 Part of https://github.com/dignifiedquire/sonora (BSD-3-Clause), the Rust port of WebRTC's

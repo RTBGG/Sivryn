@@ -295,8 +295,8 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("voice.noise_suppression", "Rauschunterdrückung", "Noise suppression"),
     (
         "voice.ns_deepfilter_hint",
-        "KI-Filter mit der besten Qualität: entfernt Tastatur, Lüfter und Hintergrundgeräusche. Etwa 30 ms zusätzliche Latenz.",
-        "AI filter with the best quality: removes keyboards, fans and background noise. About 30 ms extra latency.",
+        "Dämpft Tastatur- und Lüftergeräusche und schont leise Sprachanteile. Etwa 30 ms zusätzliche Latenz.",
+        "Reduces keyboard and fan noise while preserving quiet speech. Adds about 30 ms of latency.",
     ),
     (
         "voice.ns_rnnoise_hint",

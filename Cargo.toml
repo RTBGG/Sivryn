@@ -70,6 +70,22 @@ openmls_basic_credential = "0.6"
 # ui
 dioxus-native = { version = "0.7", features = ["prelude", "autofocus"] }
 
+# tract 0.21.4 generates duplicate /convt3/Conv.bias labels for DeepFilterNet3.
+# Its debug-only graph check rejects this model and silently triggers RNNoise.
+# Keep inference fast enough for the 10 ms capture loop in dev and tests.
+[profile.dev.package.tract-core]
+debug-assertions = false
+opt-level = 2
+
+[profile.dev.package.tract-linalg]
+opt-level = 2
+
+[profile.dev.package.tract-data]
+opt-level = 2
+
+[profile.dev.package.deep_filter]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -81,5 +97,7 @@ strip = true
 blitz-paint = { path = "vendor/blitz-paint" }
 blitz-dom = { path = "vendor/blitz-dom" }
 blitz-shell = { path = "vendor/blitz-shell" }
+anyrender_vello = { path = "vendor/anyrender_vello" }
+wgpu_context = { path = "vendor/wgpu_context" }
 sonora-agc2 = { path = "vendor/sonora-agc2" }
 sonora-common-audio = { path = "vendor/sonora-common-audio" }

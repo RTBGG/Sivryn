@@ -3,6 +3,27 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.24
+
+### Windows startup
+
+- Sivryn now tries Vulkan first and loads DirectX 12 only if needed during automatic
+  graphics setup. The renderer skips unused shaders while keeping the same antialiasing.
+- If the preferred graphics device fails to open, Sivryn tries other compatible
+  devices. Startup logs now show the selected GPU, driver, renderer setup time and
+  whether the first frame reached the window.
+- Use `sivryn-desktop.exe --gpu-test` to test rendering without opening a session.
+  The optional `apps/desktop/GPU-Test.cmd` script in the repository compares both
+  graphics backends on hybrid systems.
+
+### Calls
+
+- DeepFilterNet preserves more quiet speech and reduces cutouts on low-level
+  microphones. Some background noise may remain. If the filter fails during a
+  call, Sivryn switches to RNNoise. Your saved filter choice stays the same.
+
+These changes require no server update.
+
 ## v0.1.0-alpha.23
 
 ### Emoji and reactions

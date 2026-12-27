@@ -9,41 +9,60 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::i18n::t;
 
-/// Set once the window has been shown: from then on errors show in the app.
-static WINDOW_UP: AtomicBool = AtomicBool::new(false);
+/// A graphics probe runs independently of the real client and its log.
+static GPU_TEST: AtomicBool = AtomicBool::new(false);
+static STARTUP_DIALOG: AtomicBool = AtomicBool::new(false);
+static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+// wgpu-core logs the compatible adapters (in preference order) and rejected
+// adapters here. Other wgpu debug targets also log every frame.
+const LOG_FILTER: &str = "warn,sivryn_desktop=info,sivryn_media=info,sivryn_client_core=info,wgpu_context=info,\
+     anyrender_vello=info,wgpu_core::instance=debug";
 
 /// `%LOCALAPPDATA%\Sivryn` (or the temp directory).
-pub fn dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Sivryn")
+fn dir() -> &'static std::path::Path {
+    LOG_DIR.get().expect("log directory initialized before crash hooks")
 }
 
-fn log_path() -> PathBuf {
-    dir().join("sivryn.log")
+fn open_log(root: &std::path::Path, gpu_test: bool, rotate: bool) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(root)?;
+    let path = root.join(if gpu_test { "gpu-test.log" } else { "sivryn.log" });
+    if rotate {
+        let old = if gpu_test { "gpu-test.old.log" } else { "sivryn.old.log" };
+        let _ = std::fs::rename(&path, root.join(old));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
 }
 
 /// Logs to stdout and the log file, and records crashes. Call first.
-pub fn init() {
-    let _ = std::fs::create_dir_all(dir());
-    let path = log_path();
+pub fn init(gpu_test: bool) {
+    GPU_TEST.store(gpu_test, Ordering::Relaxed);
     // A second start (handing over to the running Sivryn) appends its few
     // lines to that one's log instead of moving it away.
-    if !another_instance_runs() {
-        let _ = std::fs::rename(&path, dir().join("sivryn.old.log"));
-    }
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok().map(Mutex::new);
+    let rotate = gpu_test || !another_instance_runs();
+    let mut root =
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Sivryn");
+    let file = open_log(&root, gpu_test, rotate).or_else(|_| {
+        root = std::env::temp_dir().join("Sivryn");
+        open_log(&root, gpu_test, rotate)
+    });
+    let _ = LOG_DIR.set(root);
+    let file = file.ok().map(Mutex::new);
+    let filter = if gpu_test {
+        EnvFilter::new(LOG_FILTER)
+    } else {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(LOG_FILTER))
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,sivryn_desktop=info,sivryn_media=info,sivryn_client_core=info".into()),
-        )
+        .with_env_filter(filter)
         .with_ansi(false)
         .with_writer(Tee(file.map(|f| &*Box::leak(Box::new(f)))))
         .init();
@@ -53,21 +72,38 @@ pub fn init() {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         os = %os_version(),
-        args = ?std::env::args().skip(1).collect::<Vec<_>>(),
+        pid = std::process::id(),
+        gpu_test,
+        // Never log raw command-line arguments. They may include invite links.
+        autostart = crate::autostart::launched_at_sign_in(),
         "starting"
     );
 }
 
-/// The window is up (called from the app's first render).
-pub fn window_shown() {
-    if !WINDOW_UP.swap(true, Ordering::Relaxed) {
-        tracing::info!("window shown");
-    }
+/// Record the display-driving GPU before loading any wgpu backend. This can
+/// differ from the GPU that renders the window on a hybrid laptop.
+pub fn log_displays() {
+    #[cfg(windows)]
+    imp::log_displays();
+}
+
+fn crash_header() -> String {
+    format!(
+        "--- sivryn-desktop {} crashed (unix time {}, pid {}, gpu_test {}, first_frame_presented {})",
+        env!("CARGO_PKG_VERSION"),
+        unix_time(),
+        std::process::id(),
+        GPU_TEST.load(Ordering::Relaxed),
+        wgpu_context::first_frame_presented()
+    )
 }
 
 /// Tells the user that Sivryn couldn't start, with `reason` and where the log is.
 pub fn startup_failed(reason: &str) {
     tracing::error!(reason, "start failed");
+    if GPU_TEST.load(Ordering::Relaxed) || STARTUP_DIALOG.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let text = format!("{}\n\n{reason}\n\n{} {}", t("startup.failed"), t("startup.log_hint"), dir().display());
     message_box(t("startup.failed_title"), &text);
 }
@@ -121,16 +157,11 @@ fn unix_time() -> u64 {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let report = format!(
-            "--- sivryn-desktop {} crashed (unix time {})\n{info}\n{}\n",
-            env!("CARGO_PKG_VERSION"),
-            unix_time(),
-            std::backtrace::Backtrace::force_capture(),
-        );
+        let report = format!("{}\n{info}\n{}\n", crash_header(), std::backtrace::Backtrace::force_capture());
         append_crash_report(&report);
         tracing::error!("{info}");
         default_hook(info);
-        if !WINDOW_UP.load(Ordering::Relaxed) {
+        if !wgpu_context::first_frame_presented() {
             let reason = info
                 .payload()
                 .downcast_ref::<&str>()
@@ -166,7 +197,25 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
     use windows::core::PCWSTR;
 
-    use super::{WINDOW_UP, append_crash_report, unix_time};
+    use super::{append_crash_report, crash_header};
+
+    pub fn log_displays() {
+        use windows::Win32::Graphics::Gdi::{
+            DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, EnumDisplayDevicesW,
+        };
+        for index in 0.. {
+            let mut display = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            // SAFETY: null selects display adapters. The output structure is sized and writable.
+            if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut display, 0) }.as_bool() {
+                break;
+            }
+            if display.StateFlags.contains(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) {
+                let name = String::from_utf16_lossy(&display.DeviceString);
+                let primary = display.StateFlags.contains(DISPLAY_DEVICE_PRIMARY_DEVICE);
+                tracing::info!(gpu = name.trim_end_matches('\0'), primary, "Windows display output");
+            }
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -198,11 +247,10 @@ mod imp {
             };
             let module = module_of(address);
             append_crash_report(&format!(
-                "--- sivryn-desktop {} crashed natively (unix time {}): exception {code:#010x} at {address:#x} in {module}\n",
-                env!("CARGO_PKG_VERSION"),
-                unix_time(),
+                "{}: native exception {code:#010x} at {address:#x} in {module}\n",
+                crash_header(),
             ));
-            if !WINDOW_UP.load(std::sync::atomic::Ordering::Relaxed) {
+            if !wgpu_context::first_frame_presented() {
                 super::startup_failed(&format!("Exception {code:#010x} in {module}"));
             }
             // Windows Error Reporting takes it from here.
