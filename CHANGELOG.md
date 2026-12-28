@@ -3,6 +3,38 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.26
+
+### Microphone test
+
+- Record five seconds in voice settings, then listen to the same sample
+  unfiltered, with RNNoise or with DeepFilterNet. This comparison runs outside
+  calls and stays in memory until you clear it or leave the page.
+- Separate meters show input and processed levels. The voice gate indicator
+  shows when speech passes through. The test flags clipping and quiet input
+  and suggests a manual threshold when the sample has a clear pause.
+- Muting immediately closes the voice gate, even during its speech hold.
+
+### Call statistics
+
+- Click the connection status to see quality, round-trip time, audio jitter,
+  incoming packet loss, microphone bitrate and end-to-end encryption status.
+  Clicking the channel name still takes you back to the call.
+- Screen shares show measured resolution, frame rate, bitrate and codec for
+  both directions, plus the encoder reported by WebRTC for your own stream.
+
+### Screen sharing
+
+- Choose Gaming, Video, Desktop or Text as a starting point. Resolution, frame
+  rate and motion or detail preference can still be adjusted individually.
+- Sivryn checks the available WebRTC encoders and the decoders announced by
+  viewers. It can switch codecs during a share while keeping the audio track.
+  The picture may pause briefly during a switch.
+- WebRTC adapts the bitrate to the connection. When upload capacity falls,
+  Sivryn also reduces frame rate or resolution according to your profile.
+- No server upgrade is required from Alpha 25. Older viewers that do not
+  announce their decoders use a compatibility fallback.
+
 ## v0.1.0-alpha.25
 
 ### Chat

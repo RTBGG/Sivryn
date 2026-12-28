@@ -4,7 +4,7 @@ use dioxus_native::prelude::dioxus_core::spawn_forever;
 use dioxus_native::prelude::*;
 use sivryn_client_core::protocol::media::{ContentHint, VideoCodec};
 use sivryn_media::audio::{input_devices, output_devices};
-use sivryn_media::codec::HardwareEncoders;
+use sivryn_media::codec::Capabilities;
 use sivryn_media::{CameraQuality, NoiseSuppression, VoiceMode, list_cameras, media_foundation_available};
 
 use super::guild_settings::GuildIcon;
@@ -361,30 +361,13 @@ fn ServerNameRow(guild: GuildId, nick: String, placeholder: String) -> Element {
 
 #[component]
 fn VoicePage() -> Element {
-    let state = use_context::<AppState>();
     let services = use_context::<Services>();
+    use_context_provider(|| services.engine.clone());
+    let state = use_context::<AppState>();
     let inputs = use_hook(input_devices);
     let outputs = use_hook(output_devices);
     let audio = state.settings.read().audio.clone();
-    let mut testing = use_signal(|| false);
-    let mut level = use_signal(|| -100.0f32);
-    let mut transmitting = use_signal(|| false);
-
-    // Live meter while this page is open.
-    let engine = services.engine.clone();
-    use_future(move || {
-        let engine = engine.clone();
-        async move {
-            loop {
-                level.set(engine.level_db());
-                transmitting.set(engine.transmitting());
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-    });
-    let engine = services.engine.clone();
-    use_drop(move || engine.set_mic_test(false));
-
+    let level = use_signal(|| -100.0f32);
     let mut input_options = vec![opt("", t("settings.system_default"))];
     input_options.extend(inputs.iter().map(|d| opt(d.id.clone(), d.name.clone())));
     let mut output_options = vec![opt("", t("settings.system_default"))];
@@ -404,10 +387,6 @@ fn VoicePage() -> Element {
     };
     let mode = if audio.voice_mode == VoiceMode::PushToTalk { "ptt" } else { "vad" };
     let ptt_key = state.settings.read().keybinds.push_to_talk;
-    let current_level = *level.read();
-    let meter = ((current_level + 80.0) / 80.0).clamp(0.0, 1.0) * 100.0;
-    let test_engine = services.engine.clone();
-
     rsx! {
         h1 { class: "section-title", {t("settings.voice")} }
         div { class: "two-col",
@@ -436,20 +415,7 @@ fn VoicePage() -> Element {
         }
 
         Field { label: t("voice.mic_test").to_string(), hint: t("voice.mic_test_hint").to_string(),
-            div { class: "mic-test",
-                button {
-                    class: if *testing.read() { "button danger" } else { "button primary" },
-                    onclick: move |_| {
-                        let on = !*testing.peek();
-                        testing.set(on);
-                        test_engine.set_mic_test(on);
-                    },
-                    if *testing.read() { {t("voice.stop_test")} } else { {t("voice.start_test")} }
-                }
-                div { class: "meter",
-                    div { class: if *transmitting.read() { "meter-fill live" } else { "meter-fill" }, style: "width: {meter}%;" }
-                }
-            }
+            super::mic_test::MicTest { level }
         }
 
         div { class: "divider" }
@@ -507,7 +473,7 @@ fn VoicePage() -> Element {
                         min: -80.0,
                         max: 0.0,
                         steps: 80,
-                        level: Some(current_level),
+                        level: Some(*level.read()),
                         onchange: move |v| state.update_settings(|s| s.audio.sensitivity_db = v),
                     }
                 }
@@ -583,6 +549,9 @@ fn VideoPage() -> Element {
         }
         div { class: "divider" }
         h2 { class: "subsection", {t("video.screen")} }
+        Field {label:t("share.profile").to_string(), hint:t("share.profile_hint").to_string(),
+            super::call::ScreenProfiles {}
+        }
         Field { label: t("share.resolution").to_string(), hint: t("video.screen_quality_hint").to_string(),
             Segmented {
                 value: format!("{:?}", video.screen_resolution),
@@ -902,9 +871,18 @@ fn WindowsPage() -> Element {
 
 #[component]
 fn AboutPage() -> Element {
-    let hw = use_hook(HardwareEncoders::detect);
+    let capabilities = use_resource(|| async { tokio::task::spawn_blocking(Capabilities::local).await.ok() });
     let version = use_hook(crate::updater::current_version);
     let yes_no = |b: bool| if b { t("common.yes") } else { t("common.no") };
+    let encoder = |codec| {
+        capabilities
+            .read()
+            .as_ref()
+            .copied()
+            .flatten()
+            .map(|caps| yes_no(caps.hardware.contains(&codec)))
+            .unwrap_or("—")
+    };
     rsx! {
         h1 { class: "section-title", {t("settings.about")} }
         div { class: "about-hero",
@@ -917,10 +895,10 @@ fn AboutPage() -> Element {
         super::updates::UpdateSection {}
         h2 { class: "subsection", {t("about.media")} }
         div { class: "info-grid",
-            div { class: "info-label", "AV1 (GPU)" }
-            div { {yes_no(hw.supports(VideoCodec::Av1))} }
-            div { class: "info-label", "H.264 (GPU)" }
-            div { {yes_no(hw.supports(VideoCodec::H264))} }
+            div { class: "info-label", "AV1 (WebRTC GPU)" }
+            div { {encoder(VideoCodec::Av1)} }
+            div { class: "info-label", "H.264 (WebRTC GPU)" }
+            div { {encoder(VideoCodec::H264)} }
             div { class: "info-label", "Media Foundation" }
             div { {yes_no(media_foundation_available())} }
         }

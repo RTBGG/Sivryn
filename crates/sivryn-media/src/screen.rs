@@ -1,7 +1,7 @@
 //! Screen share: capture → I420 → hardware encoder → LiveKit.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -12,10 +12,10 @@ use livekit::webrtc::native::yuv_helper;
 use livekit::webrtc::prelude::{I420Buffer, RtcVideoSource, VideoFrame, VideoResolution, VideoRotation};
 use livekit::webrtc::rtp_parameters::DegradationPreference;
 use livekit::webrtc::video_source::native::NativeVideoSource;
-use sivryn_protocol::media::{ContentHint, ScreenShareLimits, VideoCodec};
+use sivryn_protocol::media::{ContentHint, ScreenShareLimits};
 
 use crate::MediaError;
-use crate::codec::{self, CodecChoice, HardwareEncoders};
+use crate::codec::{Capabilities, CodecChoice};
 
 /// A screen or window that can be shared.
 #[derive(Clone, Debug)]
@@ -64,9 +64,8 @@ pub fn list_sources() -> Vec<ScreenSource> {
 pub struct ScreenShare {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    room: Arc<Room>,
-    track_sid: livekit::id::TrackSid,
-    pub codec: CodecChoice,
+    publisher: Option<tokio::task::JoinHandle<()>>,
+    pub interrupted: tokio::sync::watch::Receiver<bool>,
     /// A small local preview of what is shared, like a remote feed.
     pub preview: crate::VideoFeed,
 }
@@ -81,16 +80,91 @@ impl ScreenShare {
         source: &ScreenSource,
         limits: &ScreenShareLimits,
         hint: ContentHint,
-        viewers_decode: &[VideoCodec],
     ) -> Result<Self, MediaError> {
-        let codec = codec::choose(&limits.codec_preference, HardwareEncoders::detect(), viewers_decode);
-        tracing::info!(?codec, title = %source.title, "starting screen share");
-
-        // The real size is only known from the first frame; the source adapts.
+        let caps = tokio::task::spawn_blocking(Capabilities::local).await.map_err(|_| MediaError::NoCommonCodec)?;
+        let codec = caps.for_room(&room, &limits.codec_preference).ok_or(MediaError::NoCommonCodec)?;
         let video_source =
             NativeVideoSource::new(VideoResolution { width: limits.max_width, height: limits.max_height }, true);
-        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(video_source.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let budget = Arc::new(AtomicU32::new(100));
+        let (preview_tx, preview_rx) = tokio::sync::watch::channel(None);
+        let (failed, interrupted) = tokio::sync::watch::channel(false);
+        let preview = crate::VideoFeed {
+            participant: room.local_participant().identity().to_string(),
+            source: TrackSource::Screenshare,
+            track_sid: format!("local-screen-{}", video_source_id()),
+            frames: preview_rx,
+        };
+        // Own the stop flag before the first cancellable await. Closing the
+        // picker mid-start must also stop the underlying capture thread.
+        let mut share = Self { stop: stop.clone(), thread: None, publisher: None, preview, interrupted };
+        share.thread = Some(
+            spawn_capture(
+                source.clone(),
+                limits.clone(),
+                video_source.clone(),
+                preview_tx,
+                stop.clone(),
+                budget.clone(),
+                hint,
+            )
+            .await?,
+        );
+        let publisher = Publisher { room, video_source, limits: limits.clone(), hint, stop, budget };
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        share.publisher = Some(tokio::spawn(async move {
+            if let Err(e) = publisher.run(codec, ready).await {
+                tracing::warn!(error=%e,"screen share interrupted");
+                publisher.stop.store(true, Ordering::Release);
+                let _ = failed.send(true);
+            }
+        }));
+        rx.await.map_err(|_| MediaError::CaptureUnavailable)??;
+        Ok(share)
+    }
 
+    pub async fn stop(mut self) {
+        self.shutdown();
+        if let Some(task) = self.publisher.take() {
+            let _ = task.await;
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ScreenShare {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn video_source_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One owner serializes track changes. The underlying capture, preview and
+/// separate audio track survive a codec switch.
+struct Publisher {
+    room: Arc<Room>,
+    video_source: NativeVideoSource,
+    limits: ScreenShareLimits,
+    hint: ContentHint,
+    stop: Arc<AtomicBool>,
+    budget: Arc<AtomicU32>,
+}
+
+impl Publisher {
+    async fn publish(&self, codec: CodecChoice) -> Result<livekit::id::TrackSid, MediaError> {
+        let limits = &self.limits;
+        let hint = self.hint;
+        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(self.video_source.clone()));
         let options = TrackPublishOptions {
             source: TrackSource::Screenshare,
             video_codec: codec.livekit_codec(),
@@ -109,40 +183,74 @@ impl ScreenShare {
             }),
             ..Default::default()
         };
-        let publication = room.local_participant().publish_track(LocalTrack::Video(track), options).await?;
+        let publication = self.room.local_participant().publish_track(LocalTrack::Video(track), options).await?;
+        tracing::info!(?codec, "screen track published");
+        Ok(publication.sid())
+    }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let (preview_tx, preview_rx) = tokio::sync::watch::channel(None);
-        let thread = spawn_capture(source.clone(), limits.clone(), video_source, preview_tx, stop.clone()).await?;
-        let preview = crate::VideoFeed {
-            participant: room.local_participant().identity().to_string(),
-            source: TrackSource::Screenshare,
-            track_sid: format!("local-screen-{}", publication.sid()),
-            frames: preview_rx,
+    async fn run(
+        &self,
+        mut codec: CodecChoice,
+        ready: tokio::sync::oneshot::Sender<Result<(), MediaError>>,
+    ) -> Result<(), MediaError> {
+        let mut sid = match self.publish(codec).await {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return Ok(());
+            }
         };
-
-        Ok(Self { stop, thread: Some(thread), room, track_sid: publication.sid(), codec, preview })
-    }
-
-    pub async fn stop(mut self) {
-        self.shutdown();
-        if let Err(e) = self.room.local_participant().unpublish_track(&self.track_sid).await {
-            tracing::warn!(error = %e, "failed to unpublish screen share");
+        let _ = ready.send(Ok(()));
+        let mut candidate = None;
+        let mut stable = 0;
+        while !self.stop.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let choice = Capabilities::local().for_room(&self.room, &self.limits.codec_preference);
+            if candidate == choice {
+                stable += 1;
+            } else {
+                candidate = choice;
+                stable = 1;
+            }
+            // Wait for late participant attributes and ignore brief join/leave churn.
+            if choice != Some(codec) && stable >= 2 {
+                self.room.local_participant().unpublish_track(&sid).await?;
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                codec = choice.ok_or(MediaError::NoCommonCodec)?;
+                sid = self.publish(codec).await?;
+            }
+            if let Ok(Ok(stats)) = tokio::time::timeout(Duration::from_secs(1), self.room.get_stats()).await {
+                let available = crate::stats::outgoing_capacity(&stats.publisher_stats);
+                let next = adjust_budget(self.budget.load(Ordering::Relaxed), available, self.limits.max_bitrate_bps);
+                self.budget.store(next, Ordering::Relaxed);
+            }
         }
-    }
-
-    fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.room.local_participant().unpublish_track(&sid).await?;
+        Ok(())
     }
 }
 
-impl Drop for ScreenShare {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
+/// WebRTC continuously controls the actual encoder bitrate. Also reduce
+/// capture load on constrained uplinks, reserving bandwidth for voice.
+/// Quantized steps avoid resizing every second as the estimate fluctuates.
+fn adjust_budget(current: u32, available: Option<f64>, limit: u64) -> u32 {
+    let Some(bps) = available.filter(|v| v.is_finite() && *v > 0.0) else { return (current + 10).min(100) };
+    let ratio = ((bps - 160_000.0).max(0.0) / limit.max(1) as f64).clamp(0.0, 1.0);
+    let target = if ratio < 0.24 {
+        30
+    } else if ratio < 0.50 {
+        50
+    } else if ratio < 0.76 {
+        75
+    } else {
+        100
+    };
+    if target < current { target } else { (current + 10).min(target) }
 }
 
 /// What happens to every captured picture: scaled to the limits, shown in
@@ -153,11 +261,23 @@ struct Delivery {
     preview: tokio::sync::watch::Sender<Option<Arc<crate::RgbaFrame>>>,
     started: Instant,
     last_preview: Instant,
+    budget: Arc<AtomicU32>,
+    hint: ContentHint,
 }
 
 impl Delivery {
     fn frame(&mut self, mut i420: I420Buffer, w: u32, h: u32) {
-        let (tw, th) = fit(w, h, self.limits.max_width, self.limits.max_height);
+        let scale = if self.hint == ContentHint::Motion {
+            (self.budget.load(Ordering::Relaxed) as f64 / 100.0).sqrt()
+        } else {
+            1.0
+        };
+        let (tw, th) = fit(
+            w,
+            h,
+            ((w.min(self.limits.max_width) as f64 * scale) as u32).max(2),
+            ((h.min(self.limits.max_height) as f64 * scale) as u32).max(2),
+        );
         let buffer = if (tw, th) != (w, h) { i420.scale(tw as i32, th as i32) } else { i420 };
 
         // The local preview shows exactly what is sent (libyuv does the
@@ -188,6 +308,8 @@ async fn spawn_capture(
     video_source: NativeVideoSource,
     preview: tokio::sync::watch::Sender<Option<Arc<crate::RgbaFrame>>>,
     stop: Arc<AtomicBool>,
+    budget: Arc<AtomicU32>,
+    hint: ContentHint,
 ) -> Result<JoinHandle<()>, MediaError> {
     // Awaited, not blocked on: callers run on the UI thread.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -195,9 +317,15 @@ async fn spawn_capture(
     let thread = std::thread::Builder::new()
         .name("sivryn-screen-capture".into())
         .spawn(move || {
-            let interval = Duration::from_secs_f64(1.0 / limits.max_fps.max(1) as f64);
+            let cadence = budget.clone();
+            let interval = move || {
+                let percent = if hint == ContentHint::Detail { cadence.load(Ordering::Relaxed) } else { 100 };
+                Duration::from_secs_f64(100.0 / (limits.max_fps.max(1) as f64 * percent as f64))
+            };
             let mut delivery = Delivery {
                 limits: limits.clone(),
+                budget,
+                hint,
                 video_source,
                 preview,
                 started: Instant::now(),
@@ -239,7 +367,7 @@ async fn spawn_capture(
                                     delivery.frame(i420, ew, eh);
                                 }
                             }
-                            next += interval;
+                            next += interval();
                             match next.checked_duration_since(Instant::now()) {
                                 Some(wait) => std::thread::sleep(wait),
                                 None => next = Instant::now(),
@@ -281,7 +409,7 @@ async fn spawn_capture(
             let mut next = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 capturer.capture_frame();
-                next += interval;
+                next += interval();
                 match next.checked_duration_since(Instant::now()) {
                     Some(wait) => std::thread::sleep(wait),
                     // Capture is slower than the target rate; don't try to catch up.
@@ -306,8 +434,19 @@ fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 }
 
 #[cfg(test)]
+mod live_test;
+
+#[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{adjust_budget, fit};
+
+    #[test]
+    fn budget_responds_to_congestion_and_recovers_gradually() {
+        assert_eq!(adjust_budget(100, Some(1_500_000.0), 12_000_000), 30);
+        assert_eq!(adjust_budget(30, Some(12_000_000.0), 12_000_000), 40);
+        assert_eq!(adjust_budget(100, None, 12_000_000), 100);
+        assert_eq!(adjust_budget(100, Some(15_000_000.0), 12_000_000), 100);
+    }
 
     #[test]
     fn fit_keeps_small_frames() {

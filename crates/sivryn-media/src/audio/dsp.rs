@@ -136,6 +136,14 @@ pub enum Denoiser {
 }
 
 impl Denoiser {
+    pub(super) fn delay_frames(&self) -> usize {
+        match self {
+            Self::DeepFilter(df) => df.gains.len() - 1,
+            Self::RnNoise => 1,
+            _ => 0,
+        }
+    }
+
     pub fn new(kind: NoiseSuppression) -> Self {
         match kind {
             NoiseSuppression::DeepFilter => {

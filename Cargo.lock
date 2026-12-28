@@ -8663,6 +8663,7 @@ dependencies = [
  "ringbuf",
  "rubato 5.1.1",
  "serde",
+ "sivryn-client-core",
  "sivryn-protocol",
  "sonora",
  "thiserror 2.0.21",

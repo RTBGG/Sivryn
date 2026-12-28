@@ -61,6 +61,17 @@ impl ScreenAudio {
     pub async fn start(room: Arc<Room>, target: LoopbackTarget) -> Result<Self, MediaError> {
         let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 2, 0);
         let stop = Arc::new(AtomicBool::new(false));
+        // The picker can be dismissed while waiting for the audio device or SFU.
+        // Never let a cancelled start detach a running loopback capture.
+        struct Starting(Option<Arc<AtomicBool>>);
+        impl Drop for Starting {
+            fn drop(&mut self) {
+                if let Some(stop) = &self.0 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut guard = Starting(Some(stop.clone()));
         let thread = spawn_loopback(target, source.clone(), stop.clone()).await?;
 
         let track = LocalAudioTrack::create_audio_track("screen-audio", RtcAudioSource::Native(source));
@@ -80,6 +91,7 @@ impl ScreenAudio {
                 return Err(e.into());
             }
         };
+        guard.0.take();
         Ok(Self { stop, thread: Some(thread), room, track_sid: publication.sid() })
     }
 

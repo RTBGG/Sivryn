@@ -47,19 +47,85 @@ pub struct CodecChoice {
     pub hardware: bool,
 }
 
-/// Picks the first codec in the server's preference list that this machine
-/// encodes in hardware and every viewer can decode. Falls back to software
-/// H.264, which every WebRTC client decodes.
-///
-/// `viewers_decode` is the set of codecs all current subscribers support.
-/// TODO: re-negotiate when a viewer without AV1 support joins mid-share.
-pub fn choose(preference: &[VideoCodec], hw: HardwareEncoders, viewers_decode: &[VideoCodec]) -> CodecChoice {
-    preference
-        .iter()
-        .copied()
-        .find(|c| hw.supports(*c) && viewers_decode.contains(c))
-        .map(|codec| CodecChoice { codec, hardware: true })
-        .unwrap_or(CodecChoice { codec: VideoCodec::H264, hardware: hw.h264 })
+const ATTRIBUTE: &str = "sivryn.video.decoders";
+const ALL: [VideoCodec; 4] = [VideoCodec::Av1, VideoCodec::H264, VideoCodec::Vp8, VideoCodec::Vp9];
+
+fn name(codec: VideoCodec) -> &'static str {
+    CodecChoice { codec, hardware: false }.livekit_codec().as_str()
+}
+
+/// Use the same WebRTC runtime as the call. A Media Foundation transform
+/// alone doesn't mean this build of WebRTC can use it.
+#[derive(Debug)]
+pub struct Capabilities {
+    pub decode: Vec<VideoCodec>,
+    pub encode: Vec<VideoCodec>,
+    pub hardware: Vec<VideoCodec>,
+}
+
+impl Capabilities {
+    pub fn local() -> &'static Self {
+        static CAPS: std::sync::OnceLock<Capabilities> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| {
+            let runtime = livekit::rtc_engine::lk_runtime::LkRuntime::instance();
+            let factory = runtime.pc_factory();
+            let caps = factory.get_rtp_receiver_capabilities(livekit::webrtc::MediaType::Video);
+            let decode = ALL
+                .into_iter()
+                .filter(|c| {
+                    caps.codecs.iter().any(|entry| {
+                        entry.mime_type.rsplit('/').next().is_some_and(|v| v.eq_ignore_ascii_case(name(*c)))
+                    })
+                })
+                .collect();
+            let encoders = |backend| {
+                let codes = factory.video_encoder_codecs(backend);
+                ALL.into_iter().filter(|c| codes.iter().any(|v| v.as_str() == name(*c))).collect()
+            };
+            Self {
+                decode,
+                encode: encoders(VideoEncoderBackend::Auto),
+                hardware: encoders(VideoEncoderBackend::Hardware),
+            }
+        })
+    }
+
+    /// Intersect every viewer with the real local encoder list. Legacy
+    /// clients don't advertise codecs. Use the baseline pair for those.
+    pub fn choose(&self, preference: &[VideoCodec], viewers: &[Option<String>]) -> Option<CodecChoice> {
+        let common = |c: &VideoCodec| {
+            self.encode.contains(c)
+                && viewers.iter().all(|list| match list {
+                    None => matches!(c, VideoCodec::H264 | VideoCodec::Vp8),
+                    Some(values) => values.split(',').any(|v| v.trim().eq_ignore_ascii_case(name(*c))),
+                })
+        };
+        let hardware = |c: &VideoCodec| self.hardware.contains(c);
+        preference
+            .iter()
+            .copied()
+            .find(|c| common(c) && hardware(c))
+            .or_else(|| preference.iter().copied().filter(|c| *c != VideoCodec::Av1).find(common))
+            .or_else(|| [VideoCodec::H264, VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1].into_iter().find(common))
+            .map(|codec| CodecChoice { codec, hardware: hardware(&codec) })
+    }
+
+    pub(crate) fn for_room(&self, room: &livekit::Room, preference: &[VideoCodec]) -> Option<CodecChoice> {
+        let viewers = room.remote_participants().values().map(|p| p.attributes().remove(ATTRIBUTE)).collect::<Vec<_>>();
+        self.choose(preference, &viewers)
+    }
+}
+
+pub(crate) async fn announce(room: std::sync::Arc<livekit::Room>) {
+    let Ok(caps) = tokio::task::spawn_blocking(Capabilities::local).await else { return };
+    if caps.decode.is_empty() {
+        return;
+    }
+    let list = caps.decode.iter().copied().map(name).collect::<Vec<_>>().join(",");
+    let attributes = std::collections::HashMap::from([(ATTRIBUTE.to_owned(), list)]);
+    if let Err(e) = room.local_participant().set_attributes(attributes).await {
+        tracing::warn!(error=%e,"could not announce video decoders");
+    }
 }
 
 impl CodecChoice {
@@ -146,24 +212,38 @@ mod tests {
     const PREF: &[VideoCodec] = &[VideoCodec::Av1, VideoCodec::H264];
 
     #[test]
-    fn prefers_av1_with_hardware_and_capable_viewers() {
-        let hw = HardwareEncoders { av1: true, h264: true, hevc: false };
-        let choice = choose(PREF, hw, &[VideoCodec::Av1, VideoCodec::H264]);
-        assert_eq!(choice, CodecChoice { codec: VideoCodec::Av1, hardware: true });
-        assert_eq!(choice.scalability_mode().as_deref(), Some("L1T3"));
+    fn compatible_codec_follows_the_whole_room() {
+        use VideoCodec::*;
+        let caps = Capabilities { decode: vec![], encode: ALL.to_vec(), hardware: vec![Av1, H264] };
+        let all = Some("av1,h264,vp8".to_string());
+        let next = |viewers: &[Option<String>]| caps.choose(PREF, viewers).map(|c| c.codec);
+        assert_eq!(next(std::slice::from_ref(&all)), Some(Av1));
+        assert_eq!(next(&[all.clone(), None]), Some(H264));
+        assert_eq!(next(&[all.clone(), Some("h264".into())]), Some(H264));
+        assert_eq!(next(&[all.clone(), Some("vp8".into())]), Some(Vp8));
+        assert_eq!(next(&[all.clone(), Some("vp9".into())]), None);
+        assert_eq!(next(&[all]), Some(Av1));
+        assert_eq!(next(&[Some("not-av1".into())]), None);
+        assert_eq!(caps.choose(PREF, &[]).unwrap().scalability_mode().as_deref(), Some("L1T3"));
     }
 
     #[test]
-    fn falls_back_to_h264_when_a_viewer_lacks_av1() {
-        let hw = HardwareEncoders { av1: true, h264: true, hevc: false };
-        let choice = choose(PREF, hw, &[VideoCodec::H264]);
-        assert_eq!(choice.codec, VideoCodec::H264);
+    fn software_and_missing_encoders() {
+        use VideoCodec::*;
+        let mut caps = Capabilities { decode: vec![], encode: vec![H264, Vp8, Av1], hardware: vec![] };
+        let choice = caps.choose(PREF, &[]).unwrap();
+        assert_eq!(choice, CodecChoice { codec: H264, hardware: false });
         assert!(choice.simulcast());
+        caps.encode = vec![Vp8];
+        assert_eq!(caps.choose(PREF, &[None]).unwrap().codec, Vp8);
     }
 
     #[test]
-    fn software_h264_without_any_hardware() {
-        let choice = choose(PREF, HardwareEncoders::default(), &[VideoCodec::Av1, VideoCodec::H264]);
-        assert_eq!(choice, CodecChoice { codec: VideoCodec::H264, hardware: false });
+    fn local_codecs_come_from_the_runtime() {
+        let caps = Capabilities::local();
+        println!("{caps:?}");
+        assert!(caps.decode.contains(&VideoCodec::Vp8));
+        assert!(caps.encode.contains(&VideoCodec::Vp8));
+        assert!(caps.choose(PREF, &[None]).is_some());
     }
 }

@@ -9,7 +9,9 @@ fn main() {
     println!("Hardware encoders: AV1={} H.264={} HEVC={}", hw.av1, hw.h264, hw.hevc);
 
     let limits = ScreenShareLimits::default();
-    let choice = codec::choose(&limits.codec_preference, hw, &limits.codec_preference);
+    let caps = codec::Capabilities::local();
+    println!("WebRTC {caps:?}");
+    let Some(choice) = caps.choose(&limits.codec_preference, &[]) else { return };
     println!("Screen share would use: {:?} (hardware: {})", choice.codec, choice.hardware);
 
     let sources = sivryn_media::list_sources();

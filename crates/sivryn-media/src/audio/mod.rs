@@ -25,6 +25,8 @@ use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
+mod comparison;
+pub use comparison::{Comparison, Recording};
 mod config;
 pub(crate) mod dsp;
 mod sounds;
@@ -137,6 +139,10 @@ struct Inner {
     in_call: AtomicBool,
     /// Processed microphone level in dBFS (f32 bits), for meters.
     level: AtomicU32,
+    input_level: AtomicU32,
+    clipped_at: Mutex<Option<Instant>>,
+    recording: Mutex<Option<Recording>>,
+    sample: Mutex<Option<(Arc<[f32]>, usize)>>,
     transmitting: AtomicBool,
     /// Participants whose voice is playing right now (from the mixer).
     speaking: Mutex<Vec<String>>,
@@ -159,7 +165,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Inner {
     fn capture_wanted(&self) -> bool {
-        lock(&self.mic).is_some() || self.mic_test.load(Ordering::Relaxed)
+        lock(&self.mic).is_some()
+            || self.mic_test.load(Ordering::Relaxed)
+            || lock(&self.recording).as_ref().is_some_and(|r| !r.full())
     }
 
     fn playout_wanted(&self) -> bool {
@@ -167,6 +175,7 @@ impl Inner {
             || self.mic_test.load(Ordering::Relaxed)
             || !lock(&self.remotes).is_empty()
             || !lock(&self.sounds).is_empty()
+            || lock(&self.sample).is_some()
     }
 }
 
@@ -189,6 +198,10 @@ impl AudioEngine {
                 mic_test: AtomicBool::new(false),
                 in_call: AtomicBool::new(false),
                 level: AtomicU32::new((-100.0f32).to_bits()),
+                input_level: AtomicU32::new((-100.0f32).to_bits()),
+                clipped_at: Mutex::new(None),
+                recording: Mutex::new(None),
+                sample: Mutex::new(None),
                 transmitting: AtomicBool::new(false),
                 speaking: Mutex::new(Vec::new()),
                 mic: Mutex::new(None),
@@ -273,7 +286,10 @@ impl AudioEngine {
     }
 
     pub(crate) fn set_in_call(&self, in_call: bool) {
-        self.inner.in_call.store(in_call, Ordering::Relaxed);
+        self.inner.in_call.store(in_call, Ordering::Release);
+        if in_call {
+            self.cancel_comparison();
+        }
         if !in_call {
             self.inner.transmitting.store(false, Ordering::Relaxed);
         }
@@ -545,14 +561,20 @@ fn run_capture(inner: &Arc<Inner>) {
     }
     inner.transmitting.store(false, Ordering::Relaxed);
     inner.level.store((-100.0f32).to_bits(), Ordering::Relaxed);
+    inner.input_level.store((-100.0f32).to_bits(), Ordering::Relaxed);
 }
 
 fn process_frame(inner: &Inner, chain: &mut CaptureChain, frame: &mut [f32; FRAME]) {
     let config = &chain.config;
+    let clipped = frame.iter().any(|x| x.abs() >= 0.999 || (x * config.input_volume).abs() >= 1.0);
+    if clipped {
+        *lock(&inner.clipped_at) = Some(Instant::now());
+    }
     for s in frame.iter_mut() {
         *s *= config.input_volume;
     }
     let input = *frame;
+    inner.input_level.store(dsp::level_db(&input).to_bits(), Ordering::Relaxed);
     let _ = lock(&inner.echo).process_capture_f32(&[&input], &mut [&mut frame[..]]);
 
     let speech = chain.detector.process(frame);
@@ -563,6 +585,9 @@ fn process_frame(inner: &Inner, chain: &mut CaptureChain, frame: &mut [f32; FRAM
     }
     let level = dsp::level_db(frame);
     inner.level.store(level.to_bits(), Ordering::Relaxed);
+    if let Some(recording) = lock(&inner.recording).as_mut() {
+        recording.push(&input, level, clipped);
+    }
 
     let (want, hold) = match config.voice_mode {
         VoiceMode::VoiceActivity if config.auto_sensitivity => {
@@ -574,7 +599,12 @@ fn process_frame(inner: &Inner, chain: &mut CaptureChain, frame: &mut [f32; FRAM
         VoiceMode::PushToTalk => (inner.push_to_talk.load(Ordering::Relaxed), config.ptt_release_ms / 10),
     };
     let silenced = inner.muted.load(Ordering::Relaxed) || inner.deafened.load(Ordering::Relaxed);
-    chain.gate.update(want && !silenced, if silenced { 0 } else { hold });
+    if silenced {
+        // Explicit mute overrides the speech hold and its fade immediately.
+        chain.gate = dsp::Gate::new();
+    } else {
+        chain.gate.update(want, hold);
+    }
     chain.gate.apply(frame);
     inner.transmitting.store(chain.gate.is_open(), Ordering::Relaxed);
 
@@ -823,6 +853,20 @@ fn mix_frame(inner: &Inner, config: &AudioConfig, mix: &mut [f32; FRAME * 2]) {
     }
 
     {
+        let mut playback = lock(&inner.sample);
+        if let Some((clip, pos)) = playback.as_mut() {
+            for pair in mix.as_chunks_mut::<2>().0 {
+                let Some(&v) = clip.get(*pos) else { break };
+                pair[0] += v * master;
+                pair[1] += v * master;
+                *pos += 1;
+            }
+            if *pos >= clip.len() {
+                *playback = None;
+            }
+        }
+    }
+    {
         let mut sounds = lock(&inner.sounds);
         let volume = master.min(1.0);
         for (samples, pos) in sounds.iter_mut() {
@@ -852,6 +896,40 @@ fn mix_frame(inner: &Inner, config: &AudioConfig, mix: &mut [f32; FRAME * 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meters_show_pre_gate_audio_and_mute_cancels_the_hold() {
+        let config = AudioConfig {
+            auto_sensitivity: false,
+            sensitivity_db: -50.0,
+            auto_gain: false,
+            echo_cancellation: false,
+            ..Default::default()
+        };
+        let engine = AudioEngine::new(config.clone());
+        let mut chain = CaptureChain {
+            config,
+            denoiser_kind: Some(NoiseSuppression::Off),
+            denoiser: dsp::Denoiser::Off,
+            detector: dsp::SpeechDetector::new(),
+            agc: dsp::auto_gain(),
+            gate: dsp::Gate::new(),
+            echo_enabled: Some(false),
+        };
+        let tone = std::array::from_fn(|i| (i as f32 * std::f32::consts::TAU / 120.0).sin());
+        for _ in 0..5 {
+            let mut input = tone;
+            process_frame(&engine.inner, &mut chain, &mut input);
+        }
+        assert!(engine.input_level_db() > -4.0 && engine.level_db() > -20.0);
+        assert!(engine.clipping() && engine.transmitting());
+        engine.set_muted(true);
+        let mut blocked = tone;
+        process_frame(&engine.inner, &mut chain, &mut blocked);
+        assert!(!engine.transmitting());
+        assert!(blocked.iter().all(|v| *v == 0.0));
+        assert!(engine.level_db() > -20.0);
+    }
 
     #[test]
     fn local_streams_are_mixed() {

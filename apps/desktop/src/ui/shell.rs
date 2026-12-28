@@ -300,7 +300,8 @@ fn VoicePanel() -> Element {
             div { class: "voice-status",
                 div {
                     class: "voice-connected",
-                    onclick: move |_| state.channel.set(Some(channel)),
+                    title: t("stats.title"),
+                    onclick: move |_| state.modal.set(Some(Modal::CallStats)),
                     span { class: if reconnecting { "status-dot connecting" } else { "status-dot online" } }
                     div {
                         if reconnecting {
@@ -308,7 +309,10 @@ fn VoicePanel() -> Element {
                         } else {
                             div { class: "voice-title", {t("call.connected")} }
                         }
-                        div { class: "voice-sub", "{name}" }
+                        div { class: "voice-sub", title:"{name}", onclick: move |e| {
+                            e.stop_propagation();
+                            state.channel.set(Some(channel));
+                        }, "{name}" }
                     }
                 }
                 IconButton { icon: Icon::PhoneOff, class: "danger-ghost", title: t("call.leave"), onclick: move |_| call::hang_up(state) }
@@ -413,6 +417,7 @@ fn ModalView() -> Element {
     // One component per dialog, so each gets its own hooks and state.
     match *state.modal.read() {
         Some(Modal::PickScreen) => rsx! { call::ScreenPicker {} },
+        Some(Modal::CallStats) => rsx! { super::call_stats::Statistics {} },
         Some(Modal::Invite) => rsx! { InviteDialog {} },
         Some(Modal::GuildSettings(guild)) => rsx! { GuildSettings { guild } },
         Some(Modal::NewDm) => rsx! { home::PickPeople { channel: None } },

@@ -18,6 +18,7 @@ mod hdr_capture;
 pub mod player;
 pub mod screen;
 pub mod screen_audio;
+pub mod stats;
 pub mod thumbnails;
 pub mod video;
 
@@ -66,6 +67,8 @@ pub enum MediaError {
     LiveKit(#[from] livekit::RoomError),
     #[error("audio device: {0}")]
     Audio(String),
+    #[error("no compatible screen sharing codec")]
+    NoCommonCodec,
     #[error("screen capture unavailable on this system")]
     CaptureUnavailable,
     #[error("capture source {0} not found")]

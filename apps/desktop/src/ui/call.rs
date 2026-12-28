@@ -9,7 +9,7 @@ use dioxus_native::prelude::dioxus_core::spawn_forever;
 use dioxus_native::prelude::*;
 use dioxus_native::use_wgpu;
 use sivryn_client_core::protocol::ChannelId;
-use sivryn_client_core::protocol::media::{ContentHint, VideoCodec};
+use sivryn_client_core::protocol::media::ContentHint;
 use sivryn_media::{
     CallEvent, CameraShare, LoopbackTarget, ScreenAudio, ScreenShare, ScreenSource, Sound, SourceKind, SourcePreviews,
     TrackSource, VideoFeed, VoiceCall, list_sources, screen_volume_key, window_process,
@@ -21,7 +21,7 @@ use super::widgets::{Avatar, IconButton, Toggle};
 use super::{AppState, CallState, Focus, Modal, Participant, Services};
 use crate::chat;
 use crate::i18n::t;
-use crate::settings::{SCREEN_FPS, ScreenResolution};
+use crate::settings::{SCREEN_FPS, ScreenProfile, ScreenResolution};
 use crate::video_surface::{SharedView, VideoSurface, View};
 
 /// Joins a voice channel and shows it, after asking when that means leaving
@@ -1094,6 +1094,27 @@ fn VideoCanvas(feed: VideoFeed, #[props(default)] view: Option<SharedView>) -> E
 }
 
 #[component]
+pub fn ScreenProfiles() -> Element {
+    let state = use_context::<AppState>();
+    let video = state.settings.read().video.clone();
+    rsx! {
+        div {class:"segmented",
+            for preset in ScreenProfile::ALL {
+                div {key:"{preset:?}",class:if preset.matches(&video) {"seg active"} else {"seg"},
+                    onclick:move |_|state.update_settings(|s|preset.apply(&mut s.video)),
+                    {match preset {
+                        ScreenProfile::Gaming=>"Gaming",
+                        ScreenProfile::Video=>"Video",
+                        ScreenProfile::Desktop=>"Desktop",
+                        ScreenProfile::Text=>"Text",
+                    }}
+                }
+            }
+        }
+    }
+}
+
+#[component]
 pub fn ScreenPicker() -> Element {
     let mut state = use_context::<AppState>();
     let services = use_context::<Services>();
@@ -1121,9 +1142,7 @@ pub fn ScreenPicker() -> Element {
         starting.set(true);
         error.set(None);
         spawn(async move {
-            // TODO: collect decoder support from participants instead of assuming it.
-            let viewers = [VideoCodec::Av1, VideoCodec::H264];
-            let result = ScreenShare::start(room.clone(), &source, &limits, video.screen_hint, &viewers).await;
+            let result = ScreenShare::start(room.clone(), &source, &limits, video.screen_hint).await;
             match result {
                 Ok(share) => {
                     if !state.call.peek().as_ref().is_some_and(|active| Rc::ptr_eq(&active.call, &c.call)) {
@@ -1131,12 +1150,9 @@ pub fn ScreenPicker() -> Element {
                         starting.set(false);
                         return;
                     }
-                    tracing::info!(codec = ?share.codec, "screen share started");
+                    let mut interrupted = share.interrupted.clone();
+                    let preview_id = share.preview.track_sid.clone();
                     let preview = share.preview.clone();
-                    *c.share.borrow_mut() = Some(share);
-                    if let Some(call) = state.call.write().as_mut() {
-                        call.feeds.push(preview);
-                    }
                     if video.screen_audio {
                         let target = match source.kind {
                             SourceKind::Window => window_process(source.id).map(LoopbackTarget::Process),
@@ -1173,6 +1189,10 @@ pub fn ScreenPicker() -> Element {
                             }
                         }
                     }
+                    *c.share.borrow_mut() = Some(share);
+                    if let Some(call) = state.call.write().as_mut() {
+                        call.feeds.push(preview);
+                    }
                     if let Some(call) = state.call.write().as_mut().filter(|active| Rc::ptr_eq(&active.call, &c.call)) {
                         call.sharing = true;
                         let me = call.identity.clone();
@@ -1180,13 +1200,27 @@ pub fn ScreenPicker() -> Element {
                             p.sharing = true;
                         }
                     }
+                    spawn_forever(async move {
+                        if interrupted.wait_for(|v| *v).await.is_ok() {
+                            let active = state.call.peek().as_ref().is_some_and(|call| {
+                                call.share.borrow().as_ref().is_some_and(|s| s.preview.track_sid == preview_id)
+                            });
+                            if active {
+                                stop_share(state);
+                                state.toast(t("share.interrupted"), true);
+                            }
+                        }
+                    });
                     engine.play(Sound::ShareStart);
                     starting.set(false);
                     state.modal.set(None);
                 }
                 Err(e) => {
                     starting.set(false);
-                    error.set(Some(e.to_string()));
+                    error.set(Some(match e {
+                        sivryn_media::MediaError::NoCommonCodec => t("share.incompatible").to_owned(),
+                        _ => e.to_string(),
+                    }));
                 }
             }
         });
@@ -1250,6 +1284,10 @@ pub fn ScreenPicker() -> Element {
                     }
                 }
                 div { class: "share-options",
+                    div {class:"share-option",
+                        span {class:"field-label",{t("share.profile")}}
+                        ScreenProfiles {}
+                    }
                     div { class: "share-option",
                         span { class: "field-label", {t("share.resolution")} }
                         div { class: "segmented",
@@ -1495,7 +1533,10 @@ mod tests {
         fn view() -> Element {
             let state = super::super::use_app_state(crate::settings::Settings::default);
             use_context_provider(|| state);
-            rsx! { div {} }
+            rsx! {
+                style { {super::super::STYLE} }
+                if *state.modal.read()==Some(Modal::CallStats) {super::super::call_stats::Statistics {}}
+            }
         }
         let mut doc = DioxusDocument::new(VirtualDom::new(view), Default::default());
         doc.initial_build();
@@ -1537,6 +1578,20 @@ mod tests {
         .expect("fresh LiveKit connection");
         assert!(!*state.reconnecting.peek());
         assert!(state.call.peek().as_ref().unwrap().participants[0].muted);
+        state.modal.set(Some(Modal::CallStats));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                while doc.poll(None) {}
+                if let Some(id) = doc.query_selector(".stat-group").unwrap() {
+                    let text = doc.get_node(id).unwrap().text_content();
+                    assert!(text.contains("Ping") && text.contains(t("stats.encryption")));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("stats dialog");
         doc.vdom.in_scope(ScopeId::APP, || {
             begin(state, channel, engine.clone(), JoinMode::Recover);
             hang_up(state);
@@ -1547,6 +1602,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(state.call.peek().is_none() && state.connecting.peek().is_none() && !*state.reconnecting.peek());
+        assert!(state.modal.peek().is_none());
     }
 
     #[test]

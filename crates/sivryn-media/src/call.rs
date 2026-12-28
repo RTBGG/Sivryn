@@ -129,6 +129,7 @@ impl VoiceCall {
         if key_provider.is_some() {
             room.e2ee_manager().set_enabled(true);
         }
+        tokio::spawn(crate::codec::announce(room.clone()));
         engine.set_in_call(true);
         engine.play(Sound::Join);
 

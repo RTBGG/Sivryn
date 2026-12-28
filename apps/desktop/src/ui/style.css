@@ -514,6 +514,10 @@ h1, h2, h3 { margin: 0; }
 .voice-title { color: var(--green); font-size: 0.85rem; font-weight: 700; }
 .voice-title.reconnecting { color: var(--yellow); }
 .voice-sub { color: var(--text-3); font-size: 0.8rem; }
+.voice-connected:hover .voice-title, .voice-sub:hover { text-decoration: underline; }
+.stat-group { display: flex; flex-direction: column; padding: 14px; gap: 9px; border-radius: 12px; background: var(--bg-2); }
+.stat-row { display: flex; justify-content: space-between; gap: 10px; font-size: 0.9rem; }
+.stat-row span:last-child { text-align: right; overflow-wrap: anywhere; }
 .voice-actions { display: flex; gap: 6px; margin-top: 8px; }
 .voice-actions .icon-button { flex-grow: 1; background: var(--bg-3); }
 
@@ -886,7 +890,13 @@ h1, h2, h3 { margin: 0; }
 .divider { height: 1px; margin: 12px 0 22px; background: var(--border); }
 .two-col { display: flex; gap: 20px; }
 .two-col > .field { flex-grow: 1; flex-basis: 0; min-width: 0; }
-.mic-test { display: flex; align-items: center; gap: 14px; }
+.mic-lab { display: flex; flex-direction: column; gap: 10px; padding: 14px; background: var(--bg-2); border-radius: 12px; }
+.mic-meter, .mic-actions { display: flex; align-items: center; gap: 10px; }
+.mic-actions { flex-wrap: wrap; }
+.mic-meter span { width: 72px; }
+.mic-meter span:last-child { text-align: right; }
+.gate-open { color: var(--green); }
+.mic-warning { color: var(--yellow); }
 
 .keybind-row { display: flex; align-items: center; gap: 8px; }
 .keybind {

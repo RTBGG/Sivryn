@@ -152,6 +152,36 @@ impl ScreenResolution {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenProfile {
+    Gaming,
+    Video,
+    Desktop,
+    Text,
+}
+
+impl ScreenProfile {
+    pub const ALL: [Self; 4] = [Self::Gaming, Self::Video, Self::Desktop, Self::Text];
+
+    fn settings(self) -> (ScreenResolution, u32, ContentHint) {
+        use ScreenResolution::*;
+        match self {
+            Self::Gaming => (P1080, 60, ContentHint::Motion),
+            Self::Video => (P1440, 30, ContentHint::Motion),
+            Self::Desktop => (P1080, 30, ContentHint::Detail),
+            Self::Text => (P1440, 15, ContentHint::Detail),
+        }
+    }
+
+    pub fn apply(self, video: &mut VideoSettings) {
+        (video.screen_resolution, video.screen_fps, video.screen_hint) = self.settings();
+    }
+
+    pub fn matches(self, video: &VideoSettings) -> bool {
+        self.settings() == (video.screen_resolution, video.screen_fps, video.screen_hint)
+    }
+}
+
 impl VideoSettings {
     /// The server's limits narrowed to the chosen resolution and frame rate.
     pub fn screen_limits(&self, server: &ScreenShareLimits) -> ScreenShareLimits {
@@ -283,6 +313,27 @@ mod tests {
         assert_eq!(s.audio, AudioConfig::default());
         assert_eq!(s.appearance.font_size, 15);
         assert!(s.video.screen_audio);
+    }
+
+    #[test]
+    fn presets_keep_audio_consent_and_obey_all_instance_limits() {
+        let mut video = VideoSettings { screen_audio: false, ..Default::default() };
+        let limits = ScreenShareLimits {
+            max_width: 1280,
+            max_height: 720,
+            max_fps: 10,
+            max_bitrate_bps: 800_000,
+            ..Default::default()
+        };
+        for preset in ScreenProfile::ALL {
+            preset.apply(&mut video);
+            assert!(preset.matches(&video));
+            assert_eq!(video.screen_limits(&limits), limits);
+            assert!(!video.screen_audio);
+            assert_eq!(ScreenProfile::ALL.iter().filter(|p| p.matches(&video)).count(), 1);
+        }
+        video.screen_fps = 60;
+        assert!(!ScreenProfile::Text.matches(&video));
     }
 
     #[test]

@@ -31,6 +31,7 @@ use crate::session::Session;
 use crate::settings::{Settings, Theme};
 
 mod call;
+mod call_stats;
 mod channels;
 mod chat_view;
 mod crop;
@@ -46,6 +47,7 @@ mod login;
 mod media;
 mod members;
 mod menu;
+mod mic_test;
 mod outbox;
 mod place_settings;
 mod profile;
@@ -113,6 +115,7 @@ pub enum Modal {
     JoinGuild,
     Invite,
     PickScreen,
+    CallStats,
     GuildSettings(GuildId),
     /// Pick friends to start a DM or group.
     NewDm,

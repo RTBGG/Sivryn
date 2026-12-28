@@ -14,9 +14,13 @@ server under your own domain with a single `docker compose up`.
   suppression (DeepFilterNet3 or RNNoise), echo cancellation, voice activity or push-to-talk
   with global hotkeys, per-user volume and screen share audio that never echoes your friends'
   voices back. Cameras are published with simulcast.
-- **Crisp Screen sharing** Native capture (Windows Graphics Capture today; ScreenCaptureKit
-  and PipeWire via the same code path later), hardware encoding, and AV1 with H.264 fallback.
-  Temporal SVC keeps text sharp for viewers on weak connections.
+- **Microphone test.** Check input and filtered levels, watch voice activation and compare
+  a five-second local sample with RNNoise and DeepFilterNet outside calls. Pause briefly
+  before speaking to get a suggested manual threshold. Leaving the page clears the sample.
+- **Screen sharing.** Choose Gaming, Video, Desktop or Text. Sivryn selects a codec that
+  viewers can decode, prefers available WebRTC hardware encoders and adapts to changes
+  in upload capacity. Click the connection status in a call to inspect network quality,
+  audio bitrate and the actual video streams.
 - **End-to-end encryption.** Text channels use MLS (RFC 9420). Voice and video can be
   E2EE per channel, with keys derived from the same MLS group and rotated on every join or leave.
   Servers can let new members read earlier messages through history keys that only travel
@@ -108,7 +112,7 @@ Every limit is configurable per instance in `deploy/.env`:
 | `SIVRYN_SCREENSHARE_MAX_WIDTH` / `_HEIGHT` | `2560` / `1440` | Larger captures are downscaled |
 | `SIVRYN_SCREENSHARE_MAX_FPS` | `60` | |
 | `SIVRYN_SCREENSHARE_MAX_BITRATE` | `12000000` | bits per second |
-| `SIVRYN_SCREENSHARE_CODECS` | `av1,h264` | Preference order. The sender uses the first one it can encode in hardware |
+| `SIVRYN_SCREENSHARE_CODECS` | `av1,h264` | Preference order among compatible codecs. The sender prefers hardware encoding and uses H.264 or VP8 for legacy viewers |
 
 ## Windows startup diagnostics
 
@@ -193,7 +197,7 @@ key in `apps/desktop/src/updater.rs`. The private key (PEM) lives in the reposit
 
 The GHCR package is private after its first push. Make it public once under
 *Package settings → Change visibility* so servers can pull it without logging in. Until there is
-a non-pre-release, set `SIVRYN_VERSION` (e.g. `0.1.0-alpha.25`) in `deploy/.env` or let compose
+a non-pre-release, set `SIVRYN_VERSION` (e.g. `0.1.0-alpha.26`) in `deploy/.env` or let compose
 build the image itself.
 
 ## Roadmap
