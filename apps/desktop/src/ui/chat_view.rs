@@ -3,7 +3,7 @@
 use chrono::{DateTime, Local, TimeZone};
 use dioxus_native::prelude::dioxus_core::spawn_forever;
 use dioxus_native::prelude::*;
-use sivryn_client_core::protocol::model::{ChannelKind, MessageContent, MessageKind};
+use sivryn_client_core::protocol::model::{ChannelKind, MessageContent};
 use sivryn_client_core::protocol::{ChannelId, MessageId, UserId};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,7 +11,7 @@ use std::rc::Rc;
 use super::icons::{Icon, Svg};
 use super::media::{AttachmentView, EmbedView};
 use super::widgets::{Avatar, IconButton};
-use super::{AppState, Modal, call, emoji_picker, members, menu};
+use super::{AppState, Modal, call, emoji_picker, members, menu, outbox};
 use crate::chat;
 use crate::emoji;
 use crate::files::{self, PendingFile};
@@ -60,6 +60,8 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
     let show_members = !side && state.settings.read().member_list && kind != ChannelKind::Dm;
     let messages = state.messages.read();
     let list = messages.get(&channel).map(Vec::as_slice).unwrap_or_default();
+    let queue = state.outbox.read();
+    let rows: Vec<_> = list.iter().chain(queue.iter().filter(|p| p.channel == channel).map(|p| &p.row)).collect();
     let compact = state.settings.read().appearance.compact;
     let me = state.me();
     let icon = match kind {
@@ -126,12 +128,12 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
                         div { class: "messages", "data-stick-bottom": "{channel}",
                             // Pushes a short history to the bottom, next to the message box.
                             div { class: "messages-spacer" }
-                            if list.is_empty() {
+                            if rows.is_empty() {
                                 ChannelIntro { kind, name: name.clone(), partner: dm_partner }
                             }
-                            for (i, msg) in list.iter().enumerate() {
-                                Fragment { key: "{msg.id}",
-                                    if starts_day(list, i) {
+                            for (i, msg) in rows.iter().copied().enumerate() {
+                                Fragment { key: "{msg.local_id.unwrap_or(msg.id)}",
+                                    if starts_day(&rows, i) {
                                         div { class: "day-divider", "data-row-key": "day-{day_label(msg.created_at)}",
                                             div { class: "day-line" }
                                             span { "{day_label(msg.created_at)}" }
@@ -142,7 +144,7 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
                                         channel,
                                         msg: msg.clone(),
                                         reply: reply_preview(state, list, msg),
-                                        grouped: !compact && continues_group(list, i),
+                                        grouped: !compact && continues_group(&rows, i),
                                         arriving: msg.arrived.is_some_and(|at| at >= opened),
                                         compact,
                                     }
@@ -256,12 +258,17 @@ fn MessageView(
     let editing = state.composer.read().get(&channel).and_then(|c| c.editing) == Some(msg.id);
     let replying = state.composer.read().get(&channel).and_then(|c| c.reply_to) == Some(msg.id);
     let id = msg.id;
+    let key = msg.local_id.unwrap_or(id);
+    let pending = msg.local_id == Some(id);
     let author_id = msg.author;
 
     let link = msg.body().and_then(preview::first_link).map(str::to_owned);
     let context = {
         let msg = msg.clone();
         move |e: MouseEvent| {
+            if pending {
+                return;
+            }
             if let Some((x, y)) = menu::right_click(&e) {
                 e.stop_propagation();
                 menu::open(state, x, y, menu::message_items(state, channel, &msg, link.clone()));
@@ -295,7 +302,10 @@ fn MessageView(
     };
     let end_key = msg.leaving.then(|| id.to_string());
 
-    let body = rsx! { MessageBody { channel, msg: msg.clone() } };
+    let body = rsx! {
+        MessageBody { channel, msg: msg.clone() }
+        if pending { SendStatus { id } }
+    };
     let actions = rsx! {
         div { class: "msg-actions",
             div { class: "msg-action", title: t("menu.add_reaction"), onclick: move |_| emoji_picker::open_for_reaction(state, channel, id),
@@ -329,13 +339,13 @@ fn MessageView(
 
     if compact {
         return rsx! {
-            div { class: "msg-wrap{motion}", "data-row-key": "{id}", "data-animation-end": end_key,
+            div { class: "msg-wrap{motion}", "data-row-key": "{key}", "data-animation-end": end_key,
                 {reply_line}
                 div { class: "{class}{highlight}", onmousedown: context,
                     span { class: "msg-time", "{time}" }
                     span { class: "msg-author", style: "{author_style}", onclick: open_profile, onmousedown: user_menu, "{author}" }
                     div { class: "msg-content", {body} }
-                    {actions}
+                    if !pending { {actions} }
                 }
             }
         };
@@ -343,7 +353,7 @@ fn MessageView(
     // Keep the row and body mounted when a deletion moves the group header.
     // Replacing the whole row would replay its entrance animation.
     rsx! {
-        div { class: "{class}{highlight}{motion}", "data-row-key": "{id}", "data-animation-end": end_key, onmousedown: context,
+        div { class: "{class}{highlight}{motion}", "data-row-key": "{key}", "data-animation-end": end_key, onmousedown: context,
             if grouped {
                 span { class: "msg-gutter", "{time}" }
             } else {
@@ -361,7 +371,33 @@ fn MessageView(
                 }
                 {body}
             }
-            {actions}
+            if !pending { {actions} }
+        }
+    }
+}
+
+#[component]
+fn SendStatus(id: MessageId) -> Element {
+    let state = use_context::<AppState>();
+    let queue = state.outbox.read();
+    let Some(p) = queue.iter().find(|p| p.row.id == id) else { return rsx! {} };
+    rsx! {
+        div { class: "send-status",
+            if p.editing.is_some() { span { {t("chat.editing")} } }
+            for file in &p.files {
+                span { class: "send-file", "{file.name}" }
+            }
+            match &p.status {
+                outbox::Status::Queued => rsx! { span { {t("chat.queued")} } },
+                outbox::Status::Sending => rsx! { span {
+                    if p.files.is_empty() { {t("chat.sending")} } else { {t("chat.uploading")} }
+                } },
+                outbox::Status::Failed(error) => rsx! {
+                    span { class: "send-error", {t("chat.send_failed")} " · {error}" }
+                    button { class: "button small primary", onclick: move |_| outbox::resolve(state,id,true), {t("chat.retry")} }
+                    button { class: "button small ghost", onclick: move |_| outbox::resolve(state,id,false), {t("chat.discard")} }
+                },
+            }
         }
     }
 }
@@ -676,16 +712,21 @@ fn pick_files(state: AppState, channel: ChannelId) {
 }
 
 fn send(mut state: AppState, channel: ChannelId) {
-    let Some(s) = state.session.cloned() else { return };
-    let c = state.composer.peek().get(&channel).cloned().unwrap_or_default();
-    if c.sending {
+    if state.session.peek().is_none() {
         return;
     }
+    let c = state.composer.peek().get(&channel).cloned().unwrap_or_default();
     let body = emoji::expand(&crate::mentions::encode(c.draft.trim(), &c.mentions));
-    let previews = state.settings.peek().link_previews;
-
     if let Some(target) = c.editing {
-        let original = state.messages.peek().get(&channel).and_then(|l| l.iter().find(|m| m.id == target).cloned());
+        let original = state
+            .messages
+            .peek()
+            .get(&channel)
+            .and_then(|l| l.iter().find(|m| m.id == target && !m.leaving).and_then(|m| m.content.clone()));
+        let Some(original) = original else {
+            state.toast(t("chat.edit_missing"), true);
+            return;
+        };
         {
             let mut all = state.composer.write();
             let composer = all.entry(channel).or_default();
@@ -693,8 +734,6 @@ fn send(mut state: AppState, channel: ChannelId) {
             composer.draft.clear();
             composer.mentions.clear();
         }
-        let Some(original) = original.and_then(|m| m.content) else { return };
-        // Emptying a message without attachments means deleting it.
         if body.is_empty() && original.attachments.is_empty() {
             state.modal.set(Some(Modal::ConfirmDelete(channel, target)));
             return;
@@ -702,66 +741,21 @@ fn send(mut state: AppState, channel: ChannelId) {
         if body == original.body {
             return;
         }
-        spawn_forever(async move {
-            let mut content = MessageContent { body: body.clone(), ..Default::default() };
-            if previews && let Some(url) = preview::first_link(&body) {
-                content.embeds = original.embeds.iter().filter(|e| e.url == url).cloned().collect();
-                if content.embeds.is_empty() {
-                    content.embeds = preview::build(&s, channel, url).await.into_iter().collect();
-                }
-            }
-            match chat::send(&s, channel, content, MessageKind::Edit, Some(target)).await {
-                Ok(record) => state.on_new_records(&s, channel, vec![record], Delivery::Live),
-                Err(e) => state.report(Err(e)),
-            }
-        });
+        let mut content = MessageContent { body, ..Default::default() };
+        if state.settings.peek().link_previews
+            && let Some(url) = preview::first_link(&content.body)
+        {
+            content.embeds = original.embeds.into_iter().filter(|e| e.url == url).collect();
+        }
+        outbox::enqueue(state, channel, content, Vec::new(), Some(target));
         return;
     }
-
     if body.is_empty() && c.files.is_empty() {
         return;
     }
-    {
-        let mut all = state.composer.write();
-        let composer = all.entry(channel).or_default();
-        composer.draft.clear();
-        composer.mentions.clear();
-        composer.reply_to = None;
-        composer.sending = !c.files.is_empty();
-    }
-    // Keeps running when the user switches channels mid-send.
-    spawn_forever(async move {
-        let sent_files = c.files.clone();
-        let mut finish = move |sent: bool| {
-            let mut all = state.composer.write();
-            let composer = all.entry(channel).or_default();
-            composer.sending = false;
-            if sent {
-                composer.files.retain(|f| !sent_files.iter().any(|g| std::sync::Arc::ptr_eq(&f.bytes, &g.bytes)));
-            }
-        };
-        let mut attachments = Vec::new();
-        for file in &c.files {
-            match files::upload(&s, channel, file).await {
-                Ok(a) => attachments.push(a),
-                Err(e) => {
-                    finish(false);
-                    return state.report(Err(format!("{}: {e}", file.name)));
-                }
-            }
-        }
-        let mut embeds = Vec::new();
-        if previews && let Some(url) = preview::first_link(&body) {
-            embeds.extend(preview::build(&s, channel, url).await);
-        }
-        let content = MessageContent { body, reply_to: c.reply_to, attachments, embeds, ..Default::default() };
-        let result = chat::send(&s, channel, content, MessageKind::Message, None).await;
-        finish(result.is_ok());
-        match result {
-            Ok(record) => state.on_new_records(&s, channel, vec![record], Delivery::Live),
-            Err(e) => state.report(Err(e)),
-        }
-    });
+    state.composer.write().remove(&channel);
+    let content = MessageContent { body, reply_to: c.reply_to, ..Default::default() };
+    outbox::enqueue(state, channel, content, c.files, None);
 }
 
 /// The last message I can edit, for the Up key.
@@ -941,7 +935,7 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                 }
             }
             if !composer.files.is_empty() {
-                div { class: if composer.sending { "pending-files sending" } else { "pending-files" },
+                div { class: "pending-files",
                     for (i, f) in composer.files.iter().enumerate() {
                         div { key: "{i}", class: "pending-file",
                             div { class: "pending-icon",
@@ -949,24 +943,19 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                             }
                             div { class: "pending-name", "{f.name}" }
                             div { class: "muted small", "{files::human_size(f.bytes.len() as u64)}" }
-                            if !composer.sending {
-                                div {
-                                    class: "pending-remove",
-                                    title: t("common.remove"),
-                                    onclick: move |_| {
-                                        if let Some(c) = state.composer.write().get_mut(&channel)
-                                            && i < c.files.len()
-                                        {
-                                            c.files.remove(i);
-                                        }
-                                    },
-                                    Svg { icon: Icon::Trash, size: 15 }
-                                }
+                            div {
+                                class: "pending-remove",
+                                title: t("common.remove"),
+                                onclick: move |_| {
+                                    if let Some(c) = state.composer.write().get_mut(&channel)
+                                        && i < c.files.len()
+                                    {
+                                        c.files.remove(i);
+                                    }
+                                },
+                                Svg { icon: Icon::Trash, size: 15 }
                             }
                         }
-                    }
-                    if composer.sending {
-                        div { class: "pending-status", div { class: "spinner small" } span { {t("chat.uploading")} } }
                     }
                 }
             }
@@ -1116,12 +1105,12 @@ fn local(ms: i64) -> Option<DateTime<Local>> {
     Local.timestamp_millis_opt(ms).single()
 }
 
-fn starts_day(list: &[ChatMessage], i: usize) -> bool {
+fn starts_day(list: &[&ChatMessage], i: usize) -> bool {
     let day = |m: &ChatMessage| local(m.created_at).map(|d| d.date_naive());
-    i == 0 || day(&list[i]) != day(&list[i - 1])
+    i == 0 || day(list[i]) != day(list[i - 1])
 }
 
-fn continues_group(list: &[ChatMessage], i: usize) -> bool {
+fn continues_group(list: &[&ChatMessage], i: usize) -> bool {
     i > 0
         && !starts_day(list, i)
         && list[i].author == list[i - 1].author
@@ -1145,6 +1134,7 @@ fn day_label(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sivryn_client_core::protocol::model::MessageKind;
 
     #[test]
     fn reaction_labels_include_the_shortcode_and_every_name() {
@@ -1414,14 +1404,12 @@ mod tests {
         assert!(!doc.is_animating());
     }
 
-    /// Also exercise the actual submit and confirmed delete paths against a test instance.
-    #[tokio::test]
-    async fn own_send_and_delete_in_native_chat() {
+    async fn live_chat() -> Option<(dioxus_native::DioxusDocument, AppState, ChannelId, crate::session::Session)> {
         use blitz_dom::Document;
         use dioxus_native::DioxusDocument;
         use tokio::time::{Duration, sleep, timeout};
 
-        let Ok(instance) = std::env::var("SIVRYN_TEST_INSTANCE") else { return };
+        let instance = std::env::var("SIVRYN_TEST_INSTANCE").ok()?;
         let session = chat::tests::session(&instance, "motion").await;
         let guild = session.api.create_guild("Test", "Chat", "Voice").await.unwrap();
         let channel = guild.channels.iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
@@ -1447,10 +1435,189 @@ mod tests {
                 while doc.poll(None) {}
                 sleep(Duration::from_millis(5)).await;
             }
+        })
+        .await
+        .expect("channel ready");
+        Some((doc, state, channel, session))
+    }
+
+    async fn pump_until(doc: &mut dioxus_native::DioxusDocument, condition: impl Fn() -> bool) {
+        use blitz_dom::Document;
+        use tokio::time::{Duration, sleep, timeout};
+        timeout(Duration::from_secs(8), async {
+            while !condition() {
+                while doc.poll(None) {}
+                sleep(Duration::from_millis(5)).await;
+            }
+            while doc.poll(None) {}
+        })
+        .await
+        .expect("chat did not reach expected state");
+    }
+
+    #[tokio::test]
+    async fn failed_upload_retains_text_reply_and_file_without_touching_the_next_draft() {
+        let Some((mut doc, mut state, channel, session)) = live_chat().await else { return };
+        let original = chat::send(
+            &session,
+            channel,
+            MessageContent { body: "first".into(), ..Default::default() },
+            MessageKind::Message,
+            None,
+        )
+        .await
+        .unwrap();
+        let reply = original.id;
+        state.on_new_records(&session, channel, vec![original], Delivery::History);
+        state.session.write().as_mut().unwrap().api = session.api.clone().with_token("invalid".into());
+        state.composer.write().insert(
+            channel,
+            super::super::Composer {
+                draft: "retry :smile:".into(),
+                reply_to: Some(reply),
+                files: vec![files::prepare("test.txt".into(), b"hello".to_vec())],
+                ..Default::default()
+            },
+        );
+        doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        let id = state.outbox.peek()[0].row.id;
+        state.composer.write().entry(channel).or_default().draft = "second draft".into();
+        pump_until(&mut doc, || matches!(state.outbox.peek()[0].status, outbox::Status::Failed(_))).await;
+        doc.resolve(1.0);
+        let row = doc.query_selector(".send-status").unwrap().unwrap();
+        assert!(doc.get_node(row).unwrap().text_content().contains("test.txt"));
+        assert_eq!(state.outbox.peek()[0].row.body(), Some("retry 😄"));
+        state.session.set(Some(session.clone()));
+        doc.vdom.in_scope(ScopeId::APP, || {
+            outbox::resolve(state, id, true);
+            outbox::resolve(state, id, true);
+        });
+        pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+        doc.resolve(1.4);
+        assert!(doc.query_selector(".send-status").unwrap().is_none());
+        assert_eq!(state.composer.peek()[&channel].draft, "second draft");
+        let list = state.messages.peek();
+        assert_eq!(list[&channel].len(), 2);
+        let saved = list[&channel][1].content.as_ref().unwrap();
+        assert_eq!(saved.reply_to, Some(reply));
+        assert_eq!(saved.attachments[0].name, "test.txt");
+        assert_eq!(saved.body, "retry 😄");
+    }
+
+    #[tokio::test]
+    async fn lost_response_is_reconciled_without_a_duplicate() {
+        use sivryn_client_core::protocol::api::MessageQuery;
+        let Some((mut doc, mut state, channel, session)) = live_chat().await else { return };
+        state.session.write().as_mut().unwrap().api = session.api.clone().with_token("invalid".into());
+        state.composer.write().entry(channel).or_default().draft = "recover".into();
+        doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        pump_until(&mut doc, || matches!(state.outbox.peek()[0].status, outbox::Status::Failed(_))).await;
+        let id = state.outbox.peek()[0].row.id;
+        let request = state.outbox.peek()[0].request.clone().unwrap();
+        let accepted = session.api.send_message(channel, &request).await.unwrap();
+        state.session.set(Some(session.clone()));
+        doc.vdom.in_scope(ScopeId::APP, || outbox::resolve(state, id, true));
+        pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+        assert_eq!(state.messages.peek()[&channel][0].id, accepted.id);
+        let page = session.api.messages(channel, &MessageQuery::default()).await.unwrap();
+        assert_eq!(page.iter().filter(|m| m.kind == MessageKind::Message).count(), 1);
+        assert_eq!(session.store.record(accepted.id).unwrap().unwrap().content.unwrap().body, "recover");
+    }
+
+    #[tokio::test]
+    async fn gateway_confirms_a_pending_send_before_http_retry() {
+        let Some((mut doc, mut state, channel, session)) = live_chat().await else { return };
+        state.session.write().as_mut().unwrap().api = session.api.clone().with_token("invalid".into());
+        state.composer.write().entry(channel).or_default().draft = "echo".into();
+        doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        pump_until(&mut doc, || matches!(state.outbox.peek()[0].status, outbox::Status::Failed(_))).await;
+        let id = state.outbox.peek()[0].row.id;
+        let request = state.outbox.peek()[0].request.clone().unwrap();
+        state.session.set(Some(session.clone()));
+        doc.vdom.in_scope(ScopeId::APP, || spawn_forever(state.run_gateway()));
+        pump_until(&mut doc, || *state.connection.peek() == super::super::Connection::Online).await;
+        let accepted = session.api.send_message(channel, &request).await.unwrap();
+        pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+        doc.vdom.in_scope(ScopeId::APP, || {
+            outbox::confirm(state, &session, &accepted);
+            outbox::resolve(state, id, true);
+        });
+        let messages = state.messages.peek();
+        assert_eq!(messages[&channel].len(), 1);
+        assert_eq!(messages[&channel][0].id, accepted.id);
+        assert_eq!(messages[&channel][0].local_id, Some(id));
+        assert_eq!(messages[&channel][0].body(), Some("echo"));
+    }
+
+    #[tokio::test]
+    async fn discarding_a_failed_edit_keeps_the_original_and_next_draft() {
+        let Some((mut doc, mut state, channel, session)) = live_chat().await else { return };
+        state.composer.write().entry(channel).or_default().draft = "original".into();
+        doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+        let target = state.messages.peek()[&channel][0].id;
+        start_edit(state, channel, target);
+        state.session.write().as_mut().unwrap().api = session.api.clone().with_token("invalid".into());
+        state.composer.write().get_mut(&channel).unwrap().draft = "edited".into();
+        doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        pump_until(&mut doc, || matches!(state.outbox.peek()[0].status, outbox::Status::Failed(_))).await;
+        let id = state.outbox.peek()[0].row.id;
+        assert_eq!(state.outbox.peek()[0].editing, Some(target));
+        state.composer.write().get_mut(&channel).unwrap().draft = "new".into();
+        doc.vdom.in_scope(ScopeId::APP, || outbox::resolve(state, id, false));
+        assert!(state.outbox.peek().is_empty());
+        assert_eq!(state.messages.peek()[&channel][0].body(), Some("original"));
+        assert_eq!(state.composer.peek()[&channel].draft, "new");
+    }
+
+    #[tokio::test]
+    async fn slow_preview_does_not_hold_up_the_message_or_the_next_send() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::oneshot;
+        let Some((mut doc, mut state, channel, _session)) = live_chat().await else { return };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let link = format!("http://{}/slow", listener.local_addr().unwrap());
+        let (go, wait) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.readable().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await.unwrap();
+            wait.await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Test page</title>",
+                )
+                .await
+                .unwrap();
+        });
+        state.settings.write().link_previews = true;
+        for body in [link.clone(), "next".into()] {
+            state.composer.write().entry(channel).or_default().draft = body;
+            doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        }
+        assert_eq!(state.outbox.peek().len(), 2);
+        pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+        assert_eq!(state.messages.peek()[&channel][0].body(), Some(link.as_str()));
+        assert_eq!(state.messages.peek()[&channel][1].body(), Some("next"));
+        go.send(()).unwrap();
+        pump_until(&mut doc, || !state.messages.peek()[&channel][0].content.as_ref().unwrap().embeds.is_empty()).await;
+        server.await.unwrap();
+        let list = state.messages.peek();
+        assert!(!list[&channel][0].edited);
+        assert_eq!(list[&channel][0].content.as_ref().unwrap().embeds[0].title.as_deref(), Some("Test page"));
+    }
+
+    /// Also exercise the actual submit and confirmed delete paths against a test instance.
+    #[tokio::test]
+    async fn own_send_and_delete_in_native_chat() {
+        use blitz_dom::Document;
+        use tokio::time::{Duration, sleep, timeout};
+        let Some((mut doc, mut state, channel, session)) = live_chat().await else { return };
+        timeout(Duration::from_secs(10), async {
             doc.resolve(0.0);
             state.composer.write().entry(channel).or_default().draft = "Test :smile:".into();
             doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
-            while doc.query_selector(".msg.arriving").unwrap().is_none() {
+            while state.messages.peek()[&channel].is_empty() || doc.query_selector(".msg.arriving").unwrap().is_none() {
                 while doc.poll(None) {}
                 sleep(Duration::from_millis(5)).await;
             }
@@ -1494,6 +1661,7 @@ mod tests {
                 let author = UserId::new();
                 state.users.write().insert(author, "Ada".into());
                 ChatMessage {
+                    local_id: None,
                     id: MessageId::new(),
                     arrived: None,
                     leaving: false,

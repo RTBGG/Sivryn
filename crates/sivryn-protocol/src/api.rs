@@ -192,6 +192,9 @@ pub struct UserPresence {
 /// `POST /api/v1/channels/{id}/messages`: send an MLS-encrypted message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendMessageRequest {
+    /// Stable across retries of the same encrypted envelope on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<MessageId>,
     pub device_id: DeviceId,
     pub epoch: u64,
     pub ciphertext: String,

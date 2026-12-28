@@ -3,6 +3,34 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.25
+
+### Chat
+
+- Your message appears immediately with its send status. If a send or edit fails,
+  retry it or discard it without losing the next draft. The outbox keeps unsent
+  text, replies and files for the current session only.
+- Link previews load after delivery. A slow website no longer holds up the next
+  message. Older clients may show the added preview as an edit.
+- The client checks for a missing confirmation before resending. The updated
+  server also recognizes repeated requests, including simultaneous retries.
+
+### Calls and connections
+
+- Sivryn detects unresponsive chat connections, reconnects and catches up on
+  missed messages. If the live connection is blocked at startup, the client can
+  still load chats over HTTP.
+- After a temporary connection failure, Sivryn can rejoin a call if LiveKit
+  cannot resume it. Mute and deafen settings carry over. Hang up to cancel.
+  After a full rejoin, turn your camera or screen sharing back on yourself.
+
+### Self-hosting
+
+- Update the server to Alpha 25 for duplicate protection on retries and to
+  prevent automatic rejoins from ringing direct and group calls again.
+  The server applies the database migration at startup. Older clients can
+  continue to connect.
+
 ## v0.1.0-alpha.24
 
 ### Windows startup

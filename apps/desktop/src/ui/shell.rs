@@ -269,6 +269,25 @@ fn Sidebar() -> Element {
 #[component]
 fn VoicePanel() -> Element {
     let mut state = use_context::<AppState>();
+    let reconnecting = *state.reconnecting.read();
+    if let Some(channel) = *state.connecting.read() {
+        return rsx! {
+            div { class: "voice-panel",
+                div { class: "voice-status",
+                    div { class: "voice-connected",
+                        div { class: "spinner small" }
+                        div {
+                            div { class: "voice-title reconnecting",
+                                if reconnecting { {t("call.reconnecting")} } else { {t("call.connecting")} }
+                            }
+                            div { class: "voice-sub", {state.channel_name(channel)} }
+                        }
+                    }
+                    IconButton { icon: Icon::PhoneOff, class: "danger-ghost", title: t("common.cancel"), onclick: move |_| call::hang_up(state) }
+                }
+            }
+        };
+    }
     let call = state.call.read();
     let Some(c) = call.as_ref() else { return rsx! {} };
     let channel = c.channel;
@@ -282,9 +301,13 @@ fn VoicePanel() -> Element {
                 div {
                     class: "voice-connected",
                     onclick: move |_| state.channel.set(Some(channel)),
-                    span { class: "status-dot online" }
+                    span { class: if reconnecting { "status-dot connecting" } else { "status-dot online" } }
                     div {
-                        div { class: "voice-title", {t("call.connected")} }
+                        if reconnecting {
+                            div { class: "voice-title reconnecting", {t("call.reconnecting")} }
+                        } else {
+                            div { class: "voice-title", {t("call.connected")} }
+                        }
                         div { class: "voice-sub", "{name}" }
                     }
                 }

@@ -32,6 +32,10 @@ server under your own domain with a single `docker compose up`.
   notifications (all messages or only mentions, per server). Friends, direct messages and group chats with voice, video and screen
   sharing. Replies, edits, reactions, emoji, @mentions of people and #channels, link previews and files (images, GIFs, videos with
   an inline player), all end-to-end encrypted.
+- **Sending and reconnecting.** Messages appear immediately and link previews load in
+  the background. Retry or discard failed sends and edits before signing out or
+  quitting. Sivryn catches up on missed messages and can rejoin interrupted calls
+  with your mute and deafen settings intact.
 - **Emoji shortcuts.** Type `:smile:` for 😄 or start with `:sm` to see suggestions. Use
   the arrow keys and Tab or Enter to pick one, or click it. Escape dismisses the list.
   Hover over an emoji to see its shortcut. Reactions also show who reacted.
@@ -61,6 +65,10 @@ instance admin. Registration defaults to invite-only: new people register with a
 New installations using `setup.sh` start with PostgreSQL 19. Both Compose files fall back
 to 18 when `SIVRYN_POSTGRES_VERSION` is unset, so existing volumes keep their database
 version. Back up and migrate the database before changing the major version.
+
+Update the server to Alpha 25 or later for duplicate protection on message retries
+and silent automatic rejoins in direct and group calls. The server applies the
+schema migration on startup. You can keep your existing PostgreSQL major version.
 
 The domain itself shows a small page with a download of the newest desktop client (looked up
 on GitHub; `SIVRYN_DOWNLOAD_REPO` names another repository, empty hides the button). Invites
@@ -185,7 +193,7 @@ key in `apps/desktop/src/updater.rs`. The private key (PEM) lives in the reposit
 
 The GHCR package is private after its first push. Make it public once under
 *Package settings → Change visibility* so servers can pull it without logging in. Until there is
-a non-pre-release, set `SIVRYN_VERSION` (e.g. `0.1.0-alpha.2`) in `deploy/.env` or let compose
+a non-pre-release, set `SIVRYN_VERSION` (e.g. `0.1.0-alpha.25`) in `deploy/.env` or let compose
 build the image itself.
 
 ## Roadmap

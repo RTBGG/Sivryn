@@ -107,6 +107,38 @@ async fn friend_requests_accept_decline_and_block() {
 }
 
 #[tokio::test]
+async fn reconnecting_to_a_dm_does_not_ring_again() {
+    use sivryn_client_core::{ApiClient, connect_gateway};
+    use sivryn_protocol::gateway::{Event, ServerMessage};
+    use tokio::time::{Duration, timeout};
+    let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
+    let alice = app.register("alice").await;
+    let bob = app.register("bob").await;
+    app.post("/friends/requests", &alice.token, json!({ "username": "bob" })).await;
+    app.post(&format!("/friends/requests/{}/accept", alice.user.id), &bob.token, json!(null)).await;
+    let dm: DmChannel = app.post_ok("/dms", &alice.token, json!({"user_ids":[bob.user.id]})).await;
+    let caller = ApiClient::new(&app.url).unwrap().with_token(alice.token);
+    let receiver = ApiClient::new(&app.url).unwrap().with_token(bob.token);
+    let mut conn = connect_gateway(&receiver, None).await.unwrap();
+    timeout(Duration::from_secs(8), async {
+        while !matches!(conn.events.recv().await.unwrap(), ServerMessage::Ready { .. }) {}
+        let mut ring = async || loop {
+            if let ServerMessage::Event(Event::CallRing { channel_id, .. }) = conn.events.recv().await.unwrap() {
+                break channel_id;
+            }
+        };
+        caller.rejoin_voice(dm.channel.id).await.unwrap();
+        assert!(timeout(Duration::from_millis(300), ring()).await.is_err());
+        caller.join_voice(dm.channel.id).await.unwrap();
+        assert_eq!(ring().await, dm.channel.id);
+    })
+    .await
+    .unwrap();
+    drop(conn);
+    app.cleanup().await;
+}
+
+#[tokio::test]
 async fn dms_groups_and_who_may_message() {
     let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
     let alice = app.register("alice").await;

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use livekit::DisconnectReason;
 use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
 use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::options::{AudioEncoding, TrackPublishOptions};
@@ -44,7 +45,39 @@ pub enum CallEvent {
         identity: String,
         deafened: bool,
     },
-    Disconnected,
+    Reconnecting,
+    Reconnected,
+    Disconnected {
+        retry: bool,
+    },
+}
+
+// LiveKit already resumes short outages. A new token and room are only
+// appropriate after transport errors, never after removal or a rejected join.
+fn can_rejoin(reason: DisconnectReason) -> bool {
+    matches!(
+        reason,
+        DisconnectReason::UnknownReason
+            | DisconnectReason::ServerShutdown
+            | DisconnectReason::StateMismatch
+            | DisconnectReason::Migration
+            | DisconnectReason::SignalClose
+            | DisconnectReason::ConnectionTimeout
+            | DisconnectReason::MediaFailure
+    )
+}
+
+#[test]
+fn only_transport_failures_allow_a_fresh_join() {
+    use DisconnectReason::*;
+    for reason in [ServerShutdown, SignalClose, MediaFailure, ConnectionTimeout, UnknownReason] {
+        assert!(can_rejoin(reason));
+    }
+    for reason in
+        [ParticipantRemoved, DuplicateIdentity, ClientInitiated, RoomDeleted, RoomClosed, JoinFailure, UserRejected]
+    {
+        assert!(!can_rejoin(reason));
+    }
 }
 
 /// Participant attribute set to "1" while someone's sound is off (the server
@@ -195,7 +228,12 @@ impl VoiceCall {
                             deafened: value == "1",
                         }
                     }
-                    RoomEvent::Disconnected { .. } => CallEvent::Disconnected,
+                    RoomEvent::Reconnecting => CallEvent::Reconnecting,
+                    RoomEvent::Reconnected => CallEvent::Reconnected,
+                    RoomEvent::Disconnected { reason } => {
+                        tracing::info!(?reason, "voice room disconnected");
+                        CallEvent::Disconnected { retry: can_rejoin(reason) }
+                    }
                     _ => continue,
                 };
                 if tx.send(out).is_err() {
@@ -287,8 +325,10 @@ impl VoiceCall {
         self.engine.clear_remotes();
         self.engine.play(Sound::Leave);
         self.engine.set_in_call(false);
-        if let Err(e) = self.room.close().await {
-            tracing::warn!(error = %e, "error while leaving call");
+        match tokio::time::timeout(std::time::Duration::from_secs(5), self.room.close()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "error while leaving call"),
+            Err(_) => tracing::warn!("timed out closing voice room"),
         }
     }
 }

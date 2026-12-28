@@ -512,6 +512,7 @@ h1, h2, h3 { margin: 0; }
 .voice-status { display: flex; align-items: center; justify-content: space-between; }
 .voice-connected { display: flex; align-items: center; cursor: pointer; }
 .voice-title { color: var(--green); font-size: 0.85rem; font-weight: 700; }
+.voice-title.reconnecting { color: var(--yellow); }
 .voice-sub { color: var(--text-3); font-size: 0.8rem; }
 .voice-actions { display: flex; gap: 6px; margin-top: 8px; }
 .voice-actions .icon-button { flex-grow: 1; background: var(--bg-3); }
@@ -1208,7 +1209,9 @@ h1, h2, h3 { margin: 0; }
   border-radius: 12px 12px 0 0;
   background: var(--bg-1);
 }
-.pending-files.sending .pending-file { opacity: 0.55; }
+.send-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 0.77rem; color: var(--text-3); }
+.send-error { color: var(--red); overflow-wrap: anywhere; }
+.send-file { color: var(--text-2); overflow-wrap: anywhere; }
 .pending-file {
   position: relative;
   display: flex;

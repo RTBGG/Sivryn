@@ -99,9 +99,11 @@ pub async fn send(
         }
     }
 
-    let row: MessageRow = sqlx::query_as(
-        "INSERT INTO messages (id, channel_id, author_id, sender_device_id, epoch, ciphertext, kind, target_id, history)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *",
+    let row: Option<MessageRow> = sqlx::query_as(
+        "INSERT INTO messages (id, channel_id, author_id, sender_device_id, epoch, ciphertext, kind, target_id, history, request_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (channel_id, author_id, sender_device_id, request_id)
+         WHERE request_id IS NOT NULL DO NOTHING RETURNING *",
     )
     .bind(MessageId::new().0)
     .bind(channel_id.0)
@@ -112,9 +114,33 @@ pub async fn send(
     .bind(req.kind.as_str())
     .bind(req.target_id.map(|t| t.0))
     .bind(req.history.as_deref())
-    .fetch_one(&state.db)
+    .bind(req.request_id.map(|id| id.0))
+    .fetch_optional(&state.db)
     .await?;
 
+    let Some(row) = row else {
+        // A separate statement sees even a concurrent insert that committed
+        // while ON CONFLICT was waiting. Never publish a second gateway event.
+        let prior: MessageRow = sqlx::query_as(
+            "SELECT * FROM messages WHERE channel_id = $1 AND author_id = $2
+             AND sender_device_id = $3 AND request_id = $4",
+        )
+        .bind(channel_id.0)
+        .bind(auth.id.0)
+        .bind(req.device_id.0)
+        .bind(req.request_id.map(|id| id.0))
+        .fetch_one(&state.db)
+        .await?;
+        if prior.ciphertext != req.ciphertext
+            || prior.history != req.history
+            || prior.epoch != req.epoch as i64
+            || prior.target_id != req.target_id.map(|t| t.0)
+            || prior.kind != req.kind.as_str()
+        {
+            return Err(ApiError::Conflict("message request ID already in use".into()));
+        }
+        return Ok((StatusCode::OK, Json(prior.into())));
+    };
     let message: Message = row.into();
     let audience = db::channel_audience(&state.db, &channel).await?;
     state.events.publish(audience, Event::MessageCreate { message: message.clone() });

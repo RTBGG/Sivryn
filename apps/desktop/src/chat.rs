@@ -225,6 +225,21 @@ pub async fn send(
     kind: MessageKind,
     target: Option<MessageId>,
 ) -> Result<Record, String> {
+    let request = prepare(s, channel, &content, kind, target, MessageId::new()).await?;
+    let message = s.api.send_message(channel, &request).await.map_err(|e| e.to_string())?;
+    Ok(store_own(s, message, content))
+}
+
+/// Keep this envelope unchanged until delivery is confirmed. Retrying must
+/// neither consume another MLS generation nor change attachment keys.
+pub async fn prepare(
+    s: &Session,
+    channel: ChannelId,
+    content: &MessageContent,
+    kind: MessageKind,
+    target: Option<MessageId>,
+    request_id: MessageId,
+) -> Result<SendMessageRequest, String> {
     // A copy for members who join later, sealed with the newest history key
     // (the channel's first message starts one). Key messages need no copy.
     let mut history = None;
@@ -236,32 +251,36 @@ pub async fn send(
             tracing::warn!(error = %e, %channel, "could not hand out a history key");
         }
         let keys = s.store.history_keys(channel).map_err(|e| e.to_string())?;
-        history =
-            history::current(&keys).and_then(|key| history::seal(key, channel, s.user.id, kind, target, &content));
+        history = history::current(&keys).and_then(|key| history::seal(key, channel, s.user.id, kind, target, content));
     }
-    let encrypted = s.mls.borrow_mut().encrypt(channel, &content).map_err(|e| e.to_string());
+    let encrypted = s.mls.borrow_mut().encrypt(channel, content).map_err(|e| e.to_string());
     s.persist_mls();
     let (epoch, ciphertext) = encrypted?;
-    let msg = s
-        .api
-        .send_message(
-            channel,
-            &SendMessageRequest { device_id: s.device_id, epoch, ciphertext, history, kind, target_id: target },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    Ok(SendMessageRequest {
+        request_id: Some(request_id),
+        device_id: s.device_id,
+        epoch,
+        ciphertext,
+        history,
+        kind,
+        target_id: target,
+    })
+}
+
+pub fn store_own(s: &Session, msg: Message, content: MessageContent) -> Record {
+    let channel = msg.channel_id;
     let record = Record {
         id: msg.id,
         author: s.user.id,
         created_at: msg.created_at.timestamp_millis(),
-        kind,
-        target,
+        kind: msg.kind,
+        target: msg.target_id,
         content: Some(content),
     };
     if let Err(e) = s.store.insert(channel, std::slice::from_ref(&record)) {
         tracing::warn!(error = %e, "could not store sent message");
     }
-    Ok(record)
+    record
 }
 
 pub async fn react(

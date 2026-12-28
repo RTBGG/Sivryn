@@ -264,6 +264,26 @@ async fn commits_are_ordered_per_epoch_and_welcomes_delivered_once() {
 }
 
 #[tokio::test]
+async fn concurrent_message_retries_are_scoped_and_idempotent() {
+    let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
+    let alice = app.register("alice").await;
+    let guild = create_guild(&app, &alice, "test").await;
+    let device = register_device(&app, &alice, vec![]).await;
+    let path = format!("/channels/{}/messages", text_channel(&guild));
+    let mut body = json!({"request_id": sivryn_protocol::MessageId::new(), "device_id": device, "epoch": 1, "ciphertext": "first"});
+    let (a, b) = tokio::join!(app.post(&path, &alice.token, body.clone()), app.post(&path, &alice.token, body.clone()));
+    assert_eq!(a.1, b.1);
+    assert!(matches!((a.0, b.0), (StatusCode::OK, StatusCode::CREATED) | (StatusCode::CREATED, StatusCode::OK)));
+    let page: Value = app.get_ok(&path, &alice.token).await;
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    body["ciphertext"] = json!("different");
+    assert_eq!(app.post(&path, &alice.token, body.clone()).await.0, StatusCode::CONFLICT);
+    body["device_id"] = json!(register_device(&app, &alice, vec![]).await);
+    assert_eq!(app.post(&path, &alice.token, body).await.0, StatusCode::CREATED);
+    app.cleanup().await;
+}
+
+#[tokio::test]
 async fn messages_validate_and_paginate() {
     let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
     let alice = app.register("alice").await;

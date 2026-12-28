@@ -210,6 +210,24 @@ const TEXTS: &[(&str, &str, &str)] = &[
         "Das ist der Anfang des Kanals. Nachrichten sind Ende-zu-Ende-verschlüsselt.",
         "This is the start of the channel. Messages are end-to-end encrypted.",
     ),
+    ("chat.queued", "Wartet auf Versand …", "Queued …"),
+    ("chat.sending", "Wird gesendet …", "Sending …"),
+    ("chat.retry", "Erneut senden", "Retry"),
+    ("chat.discard", "Verwerfen", "Discard"),
+    ("chat.send_failed", "Versand fehlgeschlagen", "Send failed"),
+    (
+        "chat.send_access",
+        "Ziel nicht verfügbar oder keine Schreibrechte.",
+        "Destination unavailable or missing permission.",
+    ),
+    ("chat.send_size", "Nachricht oder Datei zu groß.", "Message or file too large."),
+    ("chat.send_server", "Server nicht verfügbar. Versuche es später erneut.", "Server unavailable. Try again later."),
+    (
+        "chat.send_timeout",
+        "Keine Bestätigung erhalten. Prüfe deine Verbindung.",
+        "No confirmation received. Check your connection.",
+    ),
+    ("chat.edit_missing", "Diese Nachricht ist nicht mehr verfügbar.", "This message is no longer available."),
     ("chat.locked", "Verschlüsselt, bevor dieses Gerät beigetreten ist", "Encrypted before this device joined"),
     (
         "chat.waiting_for_key",
@@ -221,6 +239,18 @@ const TEXTS: &[(&str, &str, &str)] = &[
     // Calls
     ("call.join", "Beitreten", "Join voice"),
     ("call.connecting", "Verbinde …", "Connecting …"),
+    ("call.reconnecting", "Verbinde erneut …", "Reconnecting …"),
+    ("call.timeout", "Zeitüberschreitung beim Anruf.", "Call connection timed out."),
+    (
+        "call.retry_failed",
+        "Anruf konnte nicht wiederhergestellt werden. Bitte erneut beitreten.",
+        "Couldn't reconnect. Please rejoin the call.",
+    ),
+    (
+        "call.media_stopped",
+        "Bitte Kamera oder Bildschirmübertragung erneut starten.",
+        "Please restart your camera or screen share.",
+    ),
     ("call.connected", "Sprache verbunden", "Voice connected"),
     ("call.disconnected", "Die Verbindung zum Sprachkanal wurde getrennt.", "Disconnected from the voice channel."),
     ("call.nobody_here", "Noch ist niemand hier.", "Nobody is here yet."),

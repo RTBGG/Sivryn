@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use dioxus_native::prelude::dioxus_core::spawn_forever;
 use dioxus_native::prelude::*;
@@ -159,43 +160,141 @@ fn VoiceIdle(channel: ChannelId) -> Element {
                 }
                 button {
                     class: if connecting { "button primary large busy" } else { "button primary large" },
-                    onclick: move |_| join_channel(state, channel),
-                    if connecting { {t("call.connecting")} } else { {t("call.join")} }
+                    onclick: move |_| if connecting { hang_up(state); } else { join_channel(state, channel); },
+                    if connecting { {t("common.cancel")} } else { {t("call.join")} }
                 }
             }
         }
     }
 }
 
-async fn connect(mut state: AppState, channel: ChannelId, engine: sivryn_media::AudioEngine) -> Result<(), String> {
-    state.connecting.set(Some(channel));
-    let result = connect_inner(state, channel, engine).await;
+#[derive(Clone, Copy, PartialEq)]
+enum JoinMode {
+    User { camera: bool },
+    Recover,
+    Afk,
+}
+
+const RETRY_SECONDS: &[u64] = &[1, 2, 4, 8, 15];
+
+/// Also invalidates old event and speaker loops when returning to the same channel.
+pub(super) fn cancel_connection(mut state: AppState) {
+    *state.voice_generation.write() += 1;
     state.connecting.set(None);
-    result
+    state.reconnecting.set(false);
+}
+
+fn begin(mut state: AppState, channel: ChannelId, engine: sivryn_media::AudioEngine, mode: JoinMode) {
+    if *state.connecting.peek() == Some(channel) || state.session.peek().is_none() {
+        return;
+    }
+    cancel_connection(state);
+    let generation = *state.voice_generation.peek();
+    state.connecting.set(Some(channel));
+    state.reconnecting.set(mode == JoinMode::Recover);
+    let old = state.call.take();
+    let lock = state.voice_lock.peek().clone();
+    spawn_forever(async move {
+        if let Some(old) = old {
+            let _guard = lock.lock().await;
+            leave(old).await;
+        }
+        let delays = if mode == JoinMode::Recover { RETRY_SECONDS } else { &[0][..] };
+        for (index, seconds) in delays.iter().enumerate() {
+            if *seconds > 0 {
+                tokio::time::sleep(Duration::from_secs(*seconds)).await;
+            }
+            let _guard = lock.lock().await;
+            if *state.voice_generation.peek() != generation {
+                return;
+            }
+            let result = connect_inner(state, channel, engine.clone(), generation, mode == JoinMode::Recover).await;
+            if *state.voice_generation.peek() != generation {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    state.connecting.set(None);
+                    state.reconnecting.set(false);
+                    match mode {
+                        JoinMode::User { camera: true } => toggle_camera(state),
+                        JoinMode::Afk => state.toast(t("call.moved_afk"), false),
+                        _ => {}
+                    }
+                    return;
+                }
+                Err((retry, error)) => {
+                    tracing::warn!(attempt = index + 1, retry, "voice connection failed");
+                    if !retry || index + 1 == delays.len() {
+                        state.connecting.set(None);
+                        state.reconnecting.set(false);
+                        if mode == JoinMode::Recover && retry {
+                            state.toast(t("call.retry_failed"), true);
+                        } else {
+                            state.report(Err(error));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 async fn connect_inner(
     mut state: AppState,
     channel: ChannelId,
     engine: sivryn_media::AudioEngine,
-) -> Result<(), String> {
+    generation: u64,
+    recovering: bool,
+) -> Result<(), (bool, String)> {
     let Some(s) = state.session.cloned() else { return Ok(()) };
-    if let Some(old) = state.call.take() {
-        leave(old).await;
+    let response = if recovering { s.api.rejoin_voice(channel).await } else { s.api.join_voice(channel).await };
+    let join = response.map_err(|e| {
+        let retry = e.is_transient()
+            || matches!(&e, sivryn_client_core::ClientError::Api{status,..} if status.is_server_error());
+        (retry, e.to_string())
+    })?;
+    if *state.voice_generation.peek() != generation {
+        return Ok(());
     }
-    let join = s.api.join_voice(channel).await.map_err(|e| e.to_string())?;
     let media_key = if join.e2ee {
-        if !chat::ensure_group(&s, channel).await? {
-            return Err(t("call.waiting_for_key").into());
+        if !chat::ensure_group(&s, channel).await.map_err(|e| (false, e))? {
+            return Err((false, t("call.waiting_for_key").into()));
         }
-        Some(s.mls.borrow().media_key(channel).map_err(|e| e.to_string())?)
+        Some(s.mls.borrow().media_key(channel).map_err(|e| (false, e.to_string()))?)
     } else {
         None
     };
+    if *state.voice_generation.peek() != generation {
+        return Ok(());
+    }
     let voices = engine.clone();
-    let (mut call, mut events) = VoiceCall::join(&join, media_key, engine).await.map_err(|e| e.to_string())?;
-    if let Err(e) = call.enable_microphone().await {
-        state.report(Err(format!("{}: {e}", t("call.mic_unavailable"))));
+    let (mut call, mut events) =
+        tokio::time::timeout(Duration::from_secs(20), VoiceCall::join(&join, media_key, engine))
+            .await
+            .map_err(|_| (true, t("call.timeout").into()))?
+            .map_err(|e| (true, e.to_string()))?;
+    if *state.voice_generation.peek() != generation {
+        call.leave().await;
+        return Ok(());
+    }
+    // Never transmit while waiting for the publish acknowledgement.
+    call.set_muted(true);
+    // Integration tests join real rooms but must never capture the host microphone.
+    let mic = if cfg!(test) {
+        Ok(Ok(()))
+    } else {
+        tokio::time::timeout(Duration::from_secs(12), call.enable_microphone()).await
+    };
+    if *state.voice_generation.peek() != generation {
+        call.leave().await;
+        return Ok(());
+    }
+    match mic {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => state.report(Err(format!("{}: {e}", t("call.mic_unavailable")))),
+        Err(_) => state.toast(t("call.mic_unavailable"), true),
     }
     // The AFK channel keeps the microphone off.
     let silenced = *state.muted.peek() || *state.deafened.peek() || state.is_afk_channel(channel);
@@ -238,6 +337,9 @@ async fn connect_inner(
     spawn_forever(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            if *state.voice_generation.peek() != generation {
+                break;
+            }
             let mut now = voices.speaking();
             if voices.transmitting() {
                 now.push(me.clone());
@@ -255,6 +357,9 @@ async fn connect_inner(
 
     spawn_forever(async move {
         while let Some(event) = events.recv().await {
+            if *state.voice_generation.peek() != generation {
+                break;
+            }
             // Look up names before taking the write lock on the call.
             let joined_name = match &event {
                 CallEvent::ParticipantJoined { identity, name } => {
@@ -300,11 +405,24 @@ async fn connect_inner(
                         p.sharing = sharing;
                     }
                 }
-                CallEvent::Disconnected => {
-                    *call = None;
+                CallEvent::Reconnecting => state.reconnecting.set(true),
+                CallEvent::Reconnected => {
+                    state.reconnecting.set(false);
                     drop(call);
-                    state.toast(t("call.disconnected"), true);
                     spawn_forever(state.refresh_voice());
+                }
+                CallEvent::Disconnected { retry } => {
+                    let had_video = c.camera_on || c.sharing;
+                    drop(call);
+                    if retry {
+                        if had_video {
+                            state.toast(t("call.media_stopped"), false);
+                        }
+                        begin(state, channel, super::use_services_engine(), JoinMode::Recover);
+                    } else {
+                        hang_up(state);
+                        state.toast(t("call.disconnected"), true);
+                    }
                     break;
                 }
             }
@@ -314,18 +432,11 @@ async fn connect_inner(
 }
 
 pub async fn leave(call: CallState) {
-    let camera = call.camera.borrow_mut().take();
-    if let Some(camera) = camera {
-        camera.stop().await;
-    }
-    let audio = call.share_audio.borrow_mut().take();
-    if let Some(audio) = audio {
-        audio.stop().await;
-    }
-    let share = call.share.borrow_mut().take();
-    if let Some(share) = share {
-        share.stop().await;
-    }
+    // Dropping stops capture. Closing the entire room unpublishes all
+    // tracks, even if a dead transport cannot acknowledge individual stops.
+    drop(call.camera.borrow_mut().take());
+    drop(call.share_audio.borrow_mut().take());
+    drop(call.share.borrow_mut().take());
     let vc = call.call.borrow_mut().take();
     if let Some(vc) = vc {
         vc.leave().await;
@@ -333,10 +444,15 @@ pub async fn leave(call: CallState) {
 }
 
 pub fn hang_up(mut state: AppState) {
+    cancel_connection(state);
+    let lock = state.voice_lock.peek().clone();
     if let Some(call) = state.call.take() {
         // The call view unmounts right away; leaving must still finish.
         spawn_forever(async move {
-            leave(call).await;
+            {
+                let _guard = lock.lock().await;
+                leave(call).await;
+            }
             state.refresh_voice().await;
         });
     }
@@ -395,6 +511,15 @@ pub fn toggle_camera(mut state: AppState) {
     spawn_forever(async move {
         match CameraShare::start(room, video.camera.as_deref(), video.camera_quality, &limits).await {
             Ok(camera) => {
+                if !state
+                    .call
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|active| active.camera_on && Rc::ptr_eq(&active.call, &c.call))
+                {
+                    camera.stop().await;
+                    return;
+                }
                 let preview = camera.preview.clone();
                 *c.camera.borrow_mut() = Some(camera);
                 if let Some(call) = state.call.write().as_mut() {
@@ -402,8 +527,10 @@ pub fn toggle_camera(mut state: AppState) {
                 }
             }
             Err(e) => {
-                if let Some(call) = state.call.write().as_mut() {
+                if let Some(call) = state.call.write().as_mut().filter(|active| Rc::ptr_eq(&active.call, &c.call)) {
                     call.camera_on = false;
+                } else {
+                    return;
                 }
                 let reason = match e {
                     sivryn_media::MediaError::NoCamera => t("video.no_camera").to_string(),
@@ -999,6 +1126,11 @@ pub fn ScreenPicker() -> Element {
             let result = ScreenShare::start(room.clone(), &source, &limits, video.screen_hint, &viewers).await;
             match result {
                 Ok(share) => {
+                    if !state.call.peek().as_ref().is_some_and(|active| Rc::ptr_eq(&active.call, &c.call)) {
+                        share.stop().await;
+                        starting.set(false);
+                        return;
+                    }
                     tracing::info!(codec = ?share.codec, "screen share started");
                     let preview = share.preview.clone();
                     *c.share.borrow_mut() = Some(share);
@@ -1012,12 +1144,36 @@ pub fn ScreenPicker() -> Element {
                         };
                         if let Some(target) = target {
                             match ScreenAudio::start(room, target).await {
-                                Ok(audio) => *c.share_audio.borrow_mut() = Some(audio),
-                                Err(e) => state.toast(format!("{}: {e}", t("share.audio_failed")), true),
+                                Ok(audio)
+                                    if state
+                                        .call
+                                        .peek()
+                                        .as_ref()
+                                        .is_some_and(|active| Rc::ptr_eq(&active.call, &c.call)) =>
+                                {
+                                    *c.share_audio.borrow_mut() = Some(audio)
+                                }
+                                Ok(audio) => {
+                                    audio.stop().await;
+                                    starting.set(false);
+                                    return;
+                                }
+                                Err(e) => {
+                                    if !state
+                                        .call
+                                        .peek()
+                                        .as_ref()
+                                        .is_some_and(|active| Rc::ptr_eq(&active.call, &c.call))
+                                    {
+                                        starting.set(false);
+                                        return;
+                                    }
+                                    state.toast(format!("{}: {e}", t("share.audio_failed")), true);
+                                }
                             }
                         }
                     }
-                    if let Some(call) = state.call.write().as_mut() {
+                    if let Some(call) = state.call.write().as_mut().filter(|active| Rc::ptr_eq(&active.call, &c.call)) {
                         call.sharing = true;
                         let me = call.identity.clone();
                         if let Some(p) = call.participants.iter_mut().find(|p| p.identity == me) {
@@ -1160,17 +1316,7 @@ pub fn start(state: AppState, channel: ChannelId, camera: bool) {
         }
         return;
     }
-    let engine = super::use_services_engine();
-    spawn_forever(async move {
-        match connect(state, channel, engine.clone()).await {
-            Ok(()) => {
-                if camera {
-                    toggle_camera(state);
-                }
-            }
-            Err(e) => state.report(Err(e)),
-        }
-    });
+    begin(state, channel, super::use_services_engine(), JoinMode::User { camera });
 }
 
 /// The call area above a DM's messages: the call itself while connected,
@@ -1324,10 +1470,7 @@ pub async fn afk_watch(state: AppState) {
         let timeout = u64::from(guild.afk_timeout_minutes.max(1)) * 60_000;
         if idle_ms() >= timeout && last_spoke.elapsed().as_millis() as u64 >= timeout {
             tracing::info!("idle, moving to the AFK channel");
-            match connect(state, afk, engine.clone()).await {
-                Ok(()) => state.toast(t("call.moved_afk"), false),
-                Err(e) => state.report(Err(e)),
-            }
+            begin(state, afk, engine.clone(), JoinMode::Afk);
         }
     }
 }
@@ -1335,6 +1478,76 @@ pub async fn afk_watch(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_survives_a_failed_attempt_and_hangup_invalidates_pending_joins() {
+        use blitz_dom::Document;
+        use dioxus_native::DioxusDocument;
+        use sivryn_client_core::protocol::model::ChannelKind;
+        use sivryn_media::{AudioConfig, AudioEngine};
+        if std::env::var("SIVRYN_TEST_LIVEKIT").as_deref() != Ok("1") {
+            return;
+        }
+        sivryn_client_core::install_crypto_provider();
+        let session = chat::tests::session(&std::env::var("SIVRYN_TEST_INSTANCE").unwrap(), "recover").await;
+        let guild = session.api.create_guild("Test", "Chat", "Voice").await.unwrap();
+        let channel = guild.channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+        fn view() -> Element {
+            let state = super::super::use_app_state(crate::settings::Settings::default);
+            use_context_provider(|| state);
+            rsx! { div {} }
+        }
+        let mut doc = DioxusDocument::new(VirtualDom::new(view), Default::default());
+        doc.initial_build();
+        let mut state = doc.vdom.in_scope(ScopeId::APP, consume_context::<AppState>);
+        let engine = AudioEngine::new(AudioConfig { sounds: false, ..Default::default() });
+        state.muted.set(true);
+        state.guilds.set(vec![guild]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut unavailable = session.clone();
+        unavailable.api = sivryn_client_core::ApiClient::new(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap()
+            .with_token("test".into());
+        state.session.set(Some(unavailable));
+        doc.vdom.in_scope(ScopeId::APP, || begin(state, channel, engine.clone(), JoinMode::Recover));
+        assert!(*state.reconnecting.peek());
+        let (seen, mut request) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            let n = socket.read(&mut buf).await.unwrap();
+            socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            seen.send(String::from_utf8_lossy(&buf[..n]).contains("voice/join?reconnect=true")).unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(18), async {
+            loop {
+                while doc.poll(None) {}
+                if let Ok(rejoin) = request.try_recv() {
+                    assert!(rejoin);
+                    state.session.set(Some(session.clone()));
+                }
+                if state.call.peek().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fresh LiveKit connection");
+        assert!(!*state.reconnecting.peek());
+        assert!(state.call.peek().as_ref().unwrap().participants[0].muted);
+        doc.vdom.in_scope(ScopeId::APP, || {
+            begin(state, channel, engine.clone(), JoinMode::Recover);
+            hang_up(state);
+        });
+        let until = tokio::time::Instant::now() + Duration::from_millis(1600);
+        while tokio::time::Instant::now() < until {
+            while doc.poll(None) {}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(state.call.peek().is_none() && state.connecting.peek().is_none() && !*state.reconnecting.peek());
+    }
 
     #[test]
     fn zoom_goes_in_steps_and_stays_in_the_picture() {

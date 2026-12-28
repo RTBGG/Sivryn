@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use livekit_api::access_token::{AccessToken, VideoGrants};
 use serde::Deserialize;
@@ -23,10 +23,17 @@ pub const DEAFENED_ATTRIBUTE: &str = "deafened";
 const TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 const LIVEKIT_API_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[derive(Deserialize)]
+pub struct VoiceJoinOptions {
+    #[serde(default)]
+    reconnect: bool,
+}
+
 pub async fn join(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(channel_id): Path<ChannelId>,
+    Query(options): Query<VoiceJoinOptions>,
 ) -> ApiResult<Json<VoiceJoinResponse>> {
     let channel = db::require_channel(&state.db, channel_id, auth.id, Permissions::CONNECT).await?;
     if !channel.kind().has_calls() {
@@ -80,7 +87,7 @@ pub async fn join(
     };
 
     // Ring the other members when a DM or group call starts.
-    if channel.guild().is_none() {
+    if channel.guild().is_none() && !options.reconnect {
         let others: Vec<UserId> =
             db::channel_member_ids(&state.db, channel_id).await?.into_iter().filter(|u| *u != auth.id).collect();
         let already_in_call = list_participants(&state, channel_id).await.map(|p| !p.is_empty()).unwrap_or(false);

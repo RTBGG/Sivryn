@@ -46,6 +46,7 @@ mod login;
 mod media;
 mod members;
 mod menu;
+mod outbox;
 mod place_settings;
 mod profile;
 mod resize;
@@ -172,8 +173,6 @@ pub struct Composer {
     pub reply_to: Option<MessageId>,
     pub editing: Option<MessageId>,
     pub files: Vec<PendingFile>,
-    /// Uploading and sending; the box keeps showing the files meanwhile.
-    pub sending: bool,
     /// Mentions picked from the suggestions: the `@Name` shown, the token sent.
     pub mentions: Vec<crate::mentions::Picked>,
 }
@@ -259,6 +258,7 @@ pub struct AppState {
     pub channel: Signal<Option<ChannelId>>,
     pub messages: Signal<HashMap<ChannelId, Vec<ChatMessage>>>,
     pub composer: Signal<HashMap<ChannelId, Composer>>,
+    outbox: Signal<Vec<outbox::Pending>>,
     /// Channels whose MLS group this device is in.
     pub groups_ready: Signal<HashSet<ChannelId>>,
     /// New messages per channel since you last read it.
@@ -273,6 +273,9 @@ pub struct AppState {
     pub call: Signal<Option<CallState>>,
     /// The voice channel being connected to.
     pub connecting: Signal<Option<ChannelId>>,
+    pub reconnecting: Signal<bool>,
+    voice_generation: Signal<u64>,
+    voice_lock: Signal<Rc<tokio::sync::Mutex<()>>>,
     /// A channel, category or voice member being dragged.
     pub drag: Signal<Option<dnd::Drag>>,
     /// The video that has a player (only one at a time, to save memory).
@@ -745,6 +748,7 @@ impl AppState {
         self.refresh_dms().await?;
         self.refresh_friends().await?;
         self.refresh_presence().await;
+        // The server count already includes messages in the catch-up pages.
         self.refresh_read_states().await;
         self.refresh_mutes().await;
         for channel in chat::accept_welcomes(s).await? {
@@ -753,8 +757,13 @@ impl AppState {
         let channels: Vec<ChannelId> = s.mls.borrow().channels().collect();
         for channel in channels {
             self.groups_ready.write().insert(channel);
-            let new = chat::catch_up(s, channel).await?;
-            self.on_new_records(s, channel, new, Delivery::History);
+            match chat::catch_up(s, channel).await {
+                Ok(new) => self.on_new_records(s, channel, new, Delivery::History),
+                Err(error) => {
+                    tracing::warn!(%error, %channel, "channel catch-up failed");
+                    continue;
+                }
+            }
             // People who joined (or got access) while this device was away
             // wait for a member to add them.
             if let Err(e) = chat::sync_members(s, channel).await {
@@ -779,7 +788,7 @@ impl AppState {
                 let s = s.clone();
                 spawn_forever(async move { self.ack(&s, channel, id).await });
             }
-        } else if from_others > 0 {
+        } else if delivery == Delivery::Live && from_others > 0 {
             *self.unread.write().entry(channel).or_default() += from_others as u32;
         }
     }
@@ -865,26 +874,33 @@ impl AppState {
         crate::window::flash();
     }
 
-    /// Runs after login until logout: syncs, then pumps gateway events,
-    /// reconnecting with backoff when the connection drops.
+    /// Subscribe before syncing so events during catch-up stay queued.
     pub async fn run_gateway(mut self) {
         let mut backoff = 1;
+        let mut initial_sync = true;
         loop {
             let Some(s) = self.session.cloned() else { return };
             self.connection.set(Connection::Connecting);
-            if let Err(e) = self.sync(&s).await {
-                tracing::warn!(error = %e, "sync failed");
-            }
             match connect_gateway(&s.api, Some(s.device_id)).await {
                 Ok(mut conn) => {
-                    self.connection.set(Connection::Online);
-                    backoff = 1;
                     while let Some(msg) = conn.events.recv().await {
                         match msg {
+                            // Subscribe first so a message arriving during catch-up
+                            // cannot slip between the HTTP snapshot and the socket.
+                            ServerMessage::Ready { .. } => {
+                                initial_sync = false;
+                                self.connection.set(Connection::Online);
+                                if let Err(error) = self.sync(&s).await {
+                                    tracing::warn!(%error, "sync failed");
+                                    break;
+                                }
+                                backoff = 1;
+                            }
                             ServerMessage::Event(event) => self.handle_event(&s, event).await,
                             ServerMessage::InvalidSession { reason } => {
                                 tracing::warn!(%reason, "session ended by server");
                                 self.toast(t("toast.session_ended"), true);
+                                self.gateway.set(None);
                                 return self.sign_out(false).await;
                             }
                             _ => {}
@@ -894,6 +910,14 @@ impl AppState {
                 Err(e) => tracing::warn!(error = %e, "gateway connection failed"),
             }
             self.connection.set(Connection::Offline);
+            // A proxy can block the WebSocket while ordinary HTTP still works.
+            // Load the chat once in that case, then catch up again on Ready.
+            if initial_sync {
+                match self.sync(&s).await {
+                    Ok(()) => initial_sync = false,
+                    Err(error) => tracing::warn!(%error, "initial HTTP sync failed"),
+                }
+            }
             tokio::time::sleep(Duration::from_secs(backoff)).await;
             backoff = (backoff * 2).min(30);
         }
@@ -914,6 +938,10 @@ impl AppState {
         match event {
             Event::MessageCreate { message } => {
                 let channel = message.channel_id;
+                outbox::confirm(self, s, &message);
+                if message.sender_device_id != s.device_id && s.store.record(message.id).ok().flatten().is_some() {
+                    return;
+                }
                 if !s.mls.borrow().has_group(channel) {
                     return;
                 }
@@ -978,9 +1006,10 @@ impl AppState {
                 }
             }
             Event::VoiceMove { channel_id } => {
-                if self.call.peek().as_ref().is_some_and(|c| c.channel != channel_id) {
+                let previous = self.call.peek().as_ref().map(|c| c.channel).or(*self.connecting.peek());
+                if previous.is_some_and(|c| c != channel_id) {
                     call::start(self, channel_id, false);
-                    if *self.channel.peek() == self.call.peek().as_ref().map(|c| c.channel) {
+                    if *self.channel.peek() == previous {
                         self.open_channel(channel_id);
                     }
                 }
@@ -1004,6 +1033,7 @@ impl AppState {
                 self.report(self.refresh().await)
             }
             Event::ChannelDelete { channel_id, .. } => {
+                self.forget_channel(channel_id);
                 if *self.channel.peek() == Some(channel_id) {
                     self.channel.set(None);
                 }
@@ -1012,6 +1042,7 @@ impl AppState {
             Event::DmUpdate { channel_id, added, removed } => {
                 self.report(self.refresh_dms().await);
                 if removed.contains(&s.user.id) {
+                    self.forget_channel(channel_id);
                     s.mls.borrow_mut().remove_group(channel_id);
                     s.persist_mls();
                     return;
@@ -1087,8 +1118,18 @@ impl AppState {
         }
     }
 
+    fn forget_channel(mut self, channel: ChannelId) {
+        if *self.connecting.peek() == Some(channel) || self.call.peek().as_ref().is_some_and(|c| c.channel == channel) {
+            call::hang_up(self);
+        }
+        self.outbox.write().retain(|p| p.channel != channel);
+        self.composer.write().remove(&channel);
+    }
+
     /// A changed guild bitrate applies to an ongoing call in that guild.
     async fn apply_bitrate(&self, guild: &Guild) {
+        let lock = self.voice_lock.peek().clone();
+        let _guard = lock.lock().await;
         let call = self.call.peek().clone();
         let Some(call) = call.filter(|c| self.guild_of(c.channel) == Some(guild.id)) else { return };
         let vc = call.call.borrow_mut().take();
@@ -1129,11 +1170,13 @@ impl AppState {
     /// Leaves any call, stops the gateway and returns to the login screen.
     /// `server` also ends the session on the server (explicit logout).
     pub async fn sign_out(mut self, server: bool) {
-        if let Some(call) = self.call.take() {
-            call::leave(call).await;
-        }
+        call::cancel_connection(self);
+        self.outbox.set(Vec::new());
         if let Some(task) = self.gateway.take() {
             task.cancel();
+        }
+        if let Some(call) = self.call.take() {
+            call::leave(call).await;
         }
         if let Some(s) = self.session.take() {
             if server {
@@ -1298,6 +1341,7 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             channel: root(None),
             messages: root(HashMap::new()),
             composer: root(HashMap::new()),
+            outbox: root(Vec::new()),
             groups_ready: root(HashSet::new()),
             unread: root(HashMap::new()),
             acked: root(HashMap::new()),
@@ -1306,6 +1350,9 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             voice: root(HashMap::new()),
             call: root(None),
             connecting: root(None),
+            reconnecting: root(false),
+            voice_generation: root(0),
+            voice_lock: root(Rc::new(tokio::sync::Mutex::new(()))),
             drag: root(None),
             crop: root(None),
             active_video: root(0),

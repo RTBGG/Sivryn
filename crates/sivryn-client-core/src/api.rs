@@ -61,8 +61,10 @@ impl ApiClient {
         if !(base.starts_with("https://") || base.starts_with("http://")) {
             return Err(ClientError::InvalidUrl(instance_url.to_owned()));
         }
-        let http =
-            reqwest::Client::builder().user_agent(concat!("sivryn-client/", env!("CARGO_PKG_VERSION"))).build()?;
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("sivryn-client/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()?;
         Ok(Self { http, base, token: None })
     }
 
@@ -99,7 +101,8 @@ impl ApiClient {
         if let Some(body) = body {
             req = req.json(body);
         }
-        Self::finish(req).await
+        // JSON requests only. File transfers have separate limits.
+        Self::finish(req.timeout(std::time::Duration::from_secs(25))).await
     }
 
     async fn finish<R: DeserializeOwned>(req: reqwest::RequestBuilder) -> Result<R, ClientError> {
@@ -269,6 +272,11 @@ impl ApiClient {
 
     pub async fn join_voice(&self, channel: ChannelId) -> Result<VoiceJoinResponse, ClientError> {
         self.post(&format!("/channels/{channel}/voice/join"), &()).await
+    }
+
+    /// Renew the call credentials without ringing the other participants again.
+    pub async fn rejoin_voice(&self, channel: ChannelId) -> Result<VoiceJoinResponse, ClientError> {
+        self.post(&format!("/channels/{channel}/voice/join?reconnect=true"), &()).await
     }
 }
 

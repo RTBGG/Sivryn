@@ -31,6 +31,8 @@ pub struct Record {
 /// A message as shown in the chat, with edits and reactions applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatMessage {
+    /// Keep a locally queued row mounted when the server assigns its ID.
+    pub local_id: Option<MessageId>,
     /// Local arrival time for live messages only. Never persisted or sent.
     pub arrived: Option<Instant>,
     /// The server confirmed deletion. Only the fading row remains on screen.
@@ -51,6 +53,7 @@ impl ChatMessage {
 
     fn from_record(r: &Record) -> Self {
         Self {
+            local_id: None,
             arrived: None,
             leaving: false,
             id: r.id,
@@ -68,6 +71,14 @@ impl ChatMessage {
         match action.kind {
             // Only the author may edit (the server checks too).
             MessageKind::Edit if action.author == self.author => {
+                if content.preview_only {
+                    if let Some(current) = &mut self.content
+                        && current.body == content.body
+                    {
+                        current.embeds = content.embeds.clone();
+                    }
+                    return;
+                }
                 if let Some(current) = &mut self.content {
                     current.body = content.body.clone();
                     current.embeds = content.embeds.clone();
@@ -192,6 +203,27 @@ mod tests {
         assert_eq!(chat[0].body(), Some("hello"));
         assert!(chat[0].edited);
         assert_eq!(chat[0].reactions, vec![("👍".to_string(), vec![alice]), ("🎉".to_string(), vec![bob])]);
+    }
+
+    #[test]
+    fn late_preview_cannot_overwrite_an_edit_or_mark_the_original_as_edited() {
+        let alice = UserId::new();
+        let original = msg(alice, 1, "original");
+        let preview = action(
+            alice,
+            original.id,
+            MessageKind::Edit,
+            MessageContent { body: "original".into(), preview_only: true, ..Default::default() },
+        );
+        let edit =
+            action(alice, original.id, MessageKind::Edit, MessageContent { body: "new".into(), ..Default::default() });
+        let mut row = ChatMessage::from_record(&original);
+        row.apply(&preview);
+        assert!(!row.edited);
+        row.apply(&edit);
+        row.apply(&preview);
+        assert_eq!(row.body(), Some("new"));
+        assert!(row.edited);
     }
 
     #[test]

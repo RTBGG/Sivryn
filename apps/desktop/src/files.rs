@@ -155,9 +155,13 @@ pub fn prepare_path(path: &Path) -> Result<PendingFile, String> {
 }
 
 /// Encrypts and uploads a file; returns what goes into the message.
-pub async fn upload(s: &Session, channel: ChannelId, file: &PendingFile) -> Result<Attachment, String> {
+pub async fn upload(
+    s: &Session,
+    channel: ChannelId,
+    file: &PendingFile,
+) -> Result<Attachment, sivryn_client_core::ClientError> {
     let (key, sealed) = encrypt(&file.bytes);
-    let uploaded = s.api.upload_attachment(channel, sealed.clone()).await.map_err(|e| e.to_string())?;
+    let uploaded = s.api.upload_attachment(channel, sealed.clone()).await?;
     // Big files don't stay in memory: keep the sender's copy on disk, so a
     // restart doesn't download it again.
     disk_write(uploaded.id, &sealed).await;
