@@ -880,7 +880,17 @@ fn AboutPage() -> Element {
             .as_ref()
             .copied()
             .flatten()
-            .map(|caps| yes_no(caps.hardware.contains(&codec)))
+            .map(|caps| {
+                if caps.nvenc.contains(&codec) {
+                    "NVIDIA NVENC"
+                } else if caps.hardware.contains(&codec) {
+                    "WebRTC GPU"
+                } else if caps.encode.contains(&codec) {
+                    "Software"
+                } else {
+                    t("common.no")
+                }
+            })
             .unwrap_or("—")
     };
     rsx! {
@@ -893,11 +903,11 @@ fn AboutPage() -> Element {
             }
         }
         super::updates::UpdateSection {}
-        h2 { class: "subsection", {t("about.media")} }
+        h2 { class: "subsection", {t("about.encoders")} }
         div { class: "info-grid",
-            div { class: "info-label", "AV1 (WebRTC GPU)" }
+            div { class: "info-label", "AV1" }
             div { {encoder(VideoCodec::Av1)} }
-            div { class: "info-label", "H.264 (WebRTC GPU)" }
+            div { class: "info-label", "H.264" }
             div { {encoder(VideoCodec::H264)} }
             div { class: "info-label", "Media Foundation" }
             div { {yes_no(media_foundation_available())} }
@@ -906,5 +916,42 @@ fn AboutPage() -> Element {
         p {
             span { class: "link mono", onclick: move |_| crate::files::open_link("https://github.com/RTBGG/Sivryn"), "github.com/RTBGG/Sivryn" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn native_about_reports_probed_encoders() {
+        use blitz_dom::Document;
+        use dioxus_native::DioxusDocument;
+        use tokio::time::{Duration, sleep, timeout};
+        fn render() -> Element {
+            let state = super::super::use_app_state(crate::settings::Settings::default);
+            use_context_provider(|| state);
+            rsx! {style{{super::super::STYLE}} AboutPage{}}
+        }
+        let mut doc = DioxusDocument::new(VirtualDom::new(render), Default::default());
+        doc.initial_build();
+        doc.viewport_mut().window_size = (1280, 720);
+        let text = timeout(Duration::from_secs(15), async {
+            loop {
+                while doc.poll(None) {}
+                doc.resolve(0.1);
+                let node = doc.query_selector(".info-grid").unwrap().unwrap();
+                let text = doc.get_node(node).unwrap().text_content();
+                if !text.contains("—") {
+                    break text;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        println!("native encoder panel {text}");
+        assert!(text.contains("AV1") && text.contains("H.264"));
+        assert_eq!(text.matches("NVIDIA NVENC").count(), Capabilities::local().nvenc.len());
+        assert!(!text.contains("WebRTC GPU)"));
     }
 }

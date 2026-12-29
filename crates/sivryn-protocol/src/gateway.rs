@@ -61,6 +61,9 @@ pub enum Event {
     MessageCreate {
         message: Message,
     },
+    ChannelPinsChanged {
+        channel_id: ChannelId,
+    },
     MessageDelete {
         channel_id: ChannelId,
         message_id: MessageId,

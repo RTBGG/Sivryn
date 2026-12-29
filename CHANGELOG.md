@@ -3,6 +3,33 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.27
+
+### Chat
+
+- Search decrypted messages and file names on this device. Choose the current
+  channel or all chats and open a match in context. Queries stay on this device.
+- Drafts remember text, mentions and replies per account and channel across
+  restarts. Editing a message preserves the draft. Attachments stay in memory.
+- Right-click to pin a message. The pin button shows up to 50 pins per channel.
+  Guild channels require Manage Messages. In private chats any member can pin
+  or unpin. Pins sync live and disappear when the message is deleted.
+- Format messages with bold, italics, strikethrough, lists, headings, quotes,
+  inline code and fenced code blocks with a language label and copy button.
+
+### Windows screen sharing
+
+- Fixed missing AV1 and H.264 hardware encoding on supported NVIDIA cards.
+  Sivryn tests NVENC with real frames and uses the codecs viewers can decode.
+  If hardware encoding fails, the share retries through WebRTC.
+- About shows the available screen encoder per codec. In a call, open connection
+  statistics to check which encoder the share actually uses.
+
+### Self-hosting
+
+- Upgrade the server to 0.1.0-alpha.27 for shared pins. Migration 0008 runs
+  automatically at startup. The remaining improvements are client-side.
+
 ## v0.1.0-alpha.26
 
 ### Microphone test

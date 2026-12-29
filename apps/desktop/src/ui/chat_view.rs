@@ -27,12 +27,16 @@ const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 #[component]
 pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
     let mut state = use_context::<AppState>();
+    super::history_view::use_pins(state, channel);
     let opened = use_hook(std::time::Instant::now);
 
     // Show the stored history right away, then join the channel's MLS group
     // and fetch anything newer.
     use_effect(use_reactive!(|channel| {
         let Some(s) = state.session.cloned() else { return };
+        if !state.composer.peek().contains_key(&channel) {
+            state.restore_draft(channel);
+        }
         state.mark_read(channel);
         if !state.messages.peek().contains_key(&channel) {
             let stored = fold(&chat::history(&s, channel));
@@ -81,6 +85,7 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
                     span { class: "topbar-icon", Svg { icon: Icon::Message, size: 18 } }
                     span { class: "topbar-title", "{name}" }
                     span { class: "topbar-spacer" }
+                super::history_view::HistoryButtons{channel}
                     IconButton { icon: Icon::X, size: 18, title: t("channels.close_chat"), onclick: move |_| state.voice_chat.set(false) }
                 }
             } else {
@@ -103,6 +108,7 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
                     {t("chat.e2ee")}
                 }
                 span { class: "topbar-spacer" }
+                super::history_view::HistoryButtons{channel}
                 if kind.is_private() {
                     IconButton { icon: Icon::Phone, size: 18, title: t("call.start"), onclick: move |_| call::start(state, channel, false) }
                     IconButton { icon: Icon::Video, size: 18, title: t("call.start_video"), onclick: move |_| call::start(state, channel, true) }
@@ -303,6 +309,9 @@ fn MessageView(
     let end_key = msg.leaving.then(|| id.to_string());
 
     let body = rsx! {
+        if super::history_view::pinned(state,channel,id){
+            span { class:"pin-marker", title:t("pins.title"), Svg{icon:Icon::Pin,size:13} {t("pins.pinned")} }
+        }
         MessageBody { channel, msg: msg.clone() }
         if pending { SendStatus { id } }
     };
@@ -502,8 +511,54 @@ fn use_reaction_badges(reactions: &[(String, Vec<UserId>)]) -> Rc<RefCell<Vec<Re
 }
 
 /// Text with clickable links, attachments, previews and reactions.
+fn formatted_body(state: AppState, channel: ChannelId, body: &str, jumbo: bool, edited: bool) -> Element {
+    let blocks = crate::markdown::blocks(body);
+    let count = blocks.len();
+    let size = if jumbo { "jumbo" } else { "" };
+    rsx! {
+        for (i,block) in blocks.into_iter().enumerate(){
+            if let Some((language,code))=block.code{
+                div{key:"code-{i}",class:"msg-body md-block",
+                    div{class:"md-bar",
+                        span{"{language}"}
+                        IconButton{icon:Icon::Copy,size:15,title:t("menu.copy_text"),onclick:{
+                            let code=code.clone();
+                            move |_|menu::copy_to_clipboard(&code)
+                        }}
+                    }
+                    div{class:"selectable",{code.strip_suffix('\n').unwrap_or(&code).to_string()}}
+                    if edited && i+1==count{span{class:"msg-edited",{t("chat.edited")}}}
+                }
+            }else{
+                div {key:"text-{i}",class:"msg-body selectable {size} {block.class}",
+                    for run in block.runs{
+                        if run.literal{
+                            span{class:"{run.class}","{run.text}"}
+                        }else{
+                            for segment in preview::segments(&run.text){
+                                match segment {
+                                    Segment::Text(text)=>rsx!{span{class:"{run.class}","{text}"}},
+                                    Segment::Mention(token)=>{
+                                        let label=state.mention_label(state.guild_of(channel),token);
+                                        rsx!{span{class:"link mention {run.class}",onclick:move |_|open_mention(state,token),"{label}"}}
+                                    }
+                                    Segment::Link(url)=>{
+                                        let open=url.to_owned();
+                                        rsx!{span{class:"link {run.class}",title:"{url}",onclick:move |_|files::open_link(&open),"{url}"}}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if edited && i+1==count{span{class:"msg-edited"," ({t(\"chat.edited\")})"}}
+                }
+            }
+        }
+    }
+}
+
 #[component]
-fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
+pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
     let state = use_context::<AppState>();
     let badges = use_reaction_badges(&msg.reactions);
     let badges = badges.borrow();
@@ -518,29 +573,7 @@ fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
 
     rsx! {
         if !hide_text && !content.body.is_empty() {
-            div { class: if jumbo { "msg-body selectable jumbo" } else { "msg-body selectable" },
-                for (i, segment) in preview::segments(&content.body).into_iter().enumerate() {
-                    match segment {
-                        Segment::Text(text) => rsx! { span { key: "{i}", "{text}" } },
-                        Segment::Mention(token) => {
-                            let label = state.mention_label(state.guild_of(channel), token);
-                            rsx! {
-                                span { key: "{i}", class: "link mention", onclick: move |_| open_mention(state, token), "{label}" }
-                            }
-                        }
-                        Segment::Link(url) => {
-                            let url = url.to_owned();
-                            let open = url.clone();
-                            rsx! {
-                                span { key: "{i}", class: "link", title: "{url}", onclick: move |_| files::open_link(&open), "{url}" }
-                            }
-                        }
-                    }
-                }
-                if msg.edited {
-                    span { class: "msg-edited", " ({t(\"chat.edited\")})" }
-                }
-            }
+            {formatted_body(state,channel,&content.body,jumbo,msg.edited)}
         } else if msg.edited {
             span { class: "msg-edited", "({t(\"chat.edited\")})" }
         }
@@ -587,11 +620,16 @@ fn is_emoji_only(body: &str) -> bool {
         && trimmed.graphemes(true).enumerate().all(|(i, g)| i < 24 && (g.trim().is_empty() || emojis::get(g).is_some()))
 }
 
-fn reply_to(mut state: AppState, channel: ChannelId, message: MessageId) {
+pub(super) fn reply_to(mut state: AppState, channel: ChannelId, message: MessageId) {
+    if state.composer.peek().get(&channel).is_some_and(|c| c.editing.is_some()) {
+        state.restore_draft(channel);
+    }
     let mut c = state.composer.write();
     let composer = c.entry(channel).or_default();
     composer.editing = None;
     composer.reply_to = Some(message);
+    drop(c);
+    state.save_draft(channel);
 }
 
 /// Puts a message into the box for editing.
@@ -716,7 +754,8 @@ fn send(mut state: AppState, channel: ChannelId) {
         return;
     }
     let c = state.composer.peek().get(&channel).cloned().unwrap_or_default();
-    let body = emoji::expand(&crate::mentions::encode(c.draft.trim(), &c.mentions));
+    let body =
+        crate::markdown::map_text(c.draft.trim(), |part| emoji::expand(&crate::mentions::encode(part, &c.mentions)));
     if let Some(target) = c.editing {
         let original = state
             .messages
@@ -727,13 +766,7 @@ fn send(mut state: AppState, channel: ChannelId) {
             state.toast(t("chat.edit_missing"), true);
             return;
         };
-        {
-            let mut all = state.composer.write();
-            let composer = all.entry(channel).or_default();
-            composer.editing = None;
-            composer.draft.clear();
-            composer.mentions.clear();
-        }
+        state.restore_draft(channel);
         if body.is_empty() && original.attachments.is_empty() {
             state.modal.set(Some(Modal::ConfirmDelete(channel, target)));
             return;
@@ -754,6 +787,7 @@ fn send(mut state: AppState, channel: ChannelId) {
         return;
     }
     state.composer.write().remove(&channel);
+    state.save_draft(channel);
     let content = MessageContent { body, reply_to: c.reply_to, ..Default::default() };
     outbox::enqueue(state, channel, content, c.files, None);
 }
@@ -798,6 +832,9 @@ enum SuggestionKind {
 
 fn suggestions(state: AppState, channel: ChannelId, draft: &str) -> Vec<Suggestion> {
     use crate::mentions::Token;
+    if crate::markdown::typing_code(draft) {
+        return vec![];
+    }
     if let Some((typed, _)) = emoji::query(draft) {
         return emoji::search(typed)
             .into_iter()
@@ -879,6 +916,8 @@ fn pick_suggestion(mut state: AppState, channel: ChannelId, suggestion: &Suggest
             }
         }
     }
+    drop(all);
+    state.save_draft(channel);
     focus_composer(channel);
 }
 
@@ -913,10 +952,14 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
     let mut cancel = move || {
         let mut all = state.composer.write();
         let c = all.entry(channel).or_default();
-        if c.editing.take().is_some() {
-            c.draft.clear();
+        if c.editing.is_some() {
+            drop(all);
+            state.restore_draft(channel);
+        } else {
+            c.reply_to = None;
+            drop(all);
+            state.save_draft(channel);
         }
-        c.reply_to = None;
     };
 
     rsx! {
@@ -1023,6 +1066,7 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                             // Leave mid-text edits alone until sending.
                             let draft = if text.ends_with(':') { emoji::expand(&text) } else { text };
                             state.composer.write().entry(channel).or_default().draft = draft;
+                            state.save_draft(channel);
                             selected.set(0);
                         },
                         onkeydown: move |e| match e.key() {
@@ -1117,11 +1161,11 @@ fn continues_group(list: &[&ChatMessage], i: usize) -> bool {
         && list[i].created_at - list[i - 1].created_at < GROUP_WINDOW_MS
 }
 
-fn time_label(ms: i64) -> String {
+pub(super) fn time_label(ms: i64) -> String {
     local(ms).map(|d| d.format("%H:%M").to_string()).unwrap_or_default()
 }
 
-fn day_label(ms: i64) -> String {
+pub(super) fn day_label(ms: i64) -> String {
     let Some(d) = local(ms) else { return String::new() };
     let today = Local::now().date_naive();
     match (today - d.date_naive()).num_days() {
@@ -1420,6 +1464,9 @@ mod tests {
             rsx! {
                 style { {super::super::STYLE} }
                 if let Some(channel) = channel { ChatView { channel } }
+                if let Some(Modal::History(ch,pins))=*state.modal.read(){
+                    super::super::history_view::HistoryDialog{channel:ch,pins}
+                }
             }
         }
         let mut doc = DioxusDocument::new(VirtualDom::new(view), Default::default());
@@ -1453,6 +1500,68 @@ mod tests {
         })
         .await
         .expect("chat did not reach expected state");
+    }
+
+    #[tokio::test]
+    async fn native_history_search_pins_and_drafts() {
+        use super::super::history_view;
+        use blitz_dom::Document;
+        use blitz_traits::events::{BlitzKeyEvent, KeyState, UiEvent};
+        let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
+        let draft = "**München** :smile:\n\n~~~rust\nlet name = \":heart:\";\n~~~";
+        state.composer.write().entry(channel).or_default().draft = draft.into();
+        state.save_draft(channel);
+        state.composer.write().remove(&channel);
+        state.restore_draft(channel);
+        assert_eq!(state.composer.peek()[&channel].draft, draft);
+        doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+        assert!(s.store.draft(channel).unwrap().is_none());
+        let target = state.messages.peek()[&channel][0].id;
+        assert!(state.messages.peek()[&channel][0].body().unwrap().contains(":heart:"));
+        state.composer.write().entry(channel).or_default().draft = "next".into();
+        state.save_draft(channel);
+        start_edit(state, channel, target);
+        doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        assert_eq!(state.composer.peek()[&channel].draft, "next");
+        doc.vdom.in_scope(ScopeId::APP, || history_view::set_pin(state, channel, target, true));
+        pump_until(&mut doc, || state.pins.peek().get(&channel) == Some(&Some(vec![target]))).await;
+        state.modal.set(Some(Modal::History(channel, true)));
+        while doc.poll(None) {}
+        doc.resolve(0.1);
+        for selector in [".pin-marker", ".history-hit .md-bold", ".history-hit .md-block"] {
+            assert!(doc.query_selector(selector).unwrap().is_some(), "{selector}");
+        }
+        state.modal.set(None);
+        while doc.poll(None) {}
+        state.modal.set(Some(Modal::History(channel, false)));
+        while doc.poll(None) {}
+        doc.resolve(0.2);
+        let id = doc.query_selector(".history-dialog input").unwrap().unwrap();
+        doc.set_focus_to(id);
+        for ch in "MÜNCH".chars() {
+            doc.handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
+                key: Key::Character(ch.to_string()),
+                code: Default::default(),
+                modifiers: Default::default(),
+                location: Default::default(),
+                state: KeyState::Pressed,
+                text: None,
+                is_auto_repeating: false,
+                is_composing: false,
+            }));
+            while doc.poll(None) {}
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while doc.query_selector(".history-hit .md-block").unwrap().is_none() {
+                while doc.poll(None) {}
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("native search did not render the case-insensitive match");
+        doc.vdom.in_scope(ScopeId::APP, || history_view::set_pin(state, channel, target, false));
+        pump_until(&mut doc, || state.pins.peek().get(&channel) == Some(&Some(vec![]))).await;
     }
 
     #[tokio::test]

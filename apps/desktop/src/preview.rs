@@ -88,7 +88,7 @@ fn find_link_start(text: &str) -> Option<usize> {
 }
 
 pub fn first_link(text: &str) -> Option<&str> {
-    segments(text).into_iter().find_map(|s| match s {
+    crate::markdown::outside_code(text).into_iter().flat_map(segments).find_map(|s| match s {
         Segment::Link(url) => Some(url),
         _ => None,
     })

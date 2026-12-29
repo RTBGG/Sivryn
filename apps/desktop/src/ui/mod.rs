@@ -40,6 +40,7 @@ mod dnd;
 mod emoji_picker;
 mod fullscreen;
 mod guild_settings;
+mod history_view;
 mod home;
 pub mod icons;
 mod invites;
@@ -111,6 +112,7 @@ pub struct CallState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    History(ChannelId, bool),
     CreateGuild,
     JoinGuild,
     Invite,
@@ -170,11 +172,13 @@ pub struct Toast {
 }
 
 /// What the message box of a channel is doing.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Composer {
     pub draft: String,
     pub reply_to: Option<MessageId>,
+    #[serde(skip)]
     pub editing: Option<MessageId>,
+    #[serde(skip)]
     pub files: Vec<PendingFile>,
     /// Mentions picked from the suggestions: the `@Name` shown, the token sent.
     pub mentions: Vec<crate::mentions::Picked>,
@@ -260,6 +264,8 @@ pub struct AppState {
     pub guild: Signal<Option<GuildId>>,
     pub channel: Signal<Option<ChannelId>>,
     pub messages: Signal<HashMap<ChannelId, Vec<ChatMessage>>>,
+    pub pin_revision: Signal<u64>,
+    pub pins: Signal<HashMap<ChannelId, Option<Vec<MessageId>>>>,
     pub composer: Signal<HashMap<ChannelId, Composer>>,
     outbox: Signal<Vec<outbox::Pending>>,
     /// Channels whose MLS group this device is in.
@@ -799,6 +805,12 @@ impl AppState {
     /// Both the HTTP response and the gateway confirm our own deletes. The
     /// first confirmation starts a single exit, the other must not cut it short.
     fn on_message_deleted(mut self, channel: ChannelId, message: MessageId) {
+        if self.pins.peek().get(&channel).and_then(Option::as_ref).is_some_and(|ids| ids.contains(&message)) {
+            if let Some(Some(ids)) = self.pins.write().get_mut(&channel) {
+                ids.retain(|id| *id != message);
+            }
+            *self.pin_revision.write() += 1;
+        }
         // Avoid dirtying the chat again on the duplicate confirmation.
         let index =
             self.messages.peek().get(&channel).and_then(|list| list.iter().position(|m| m.id == message && !m.leaving));
@@ -972,6 +984,11 @@ impl AppState {
                     self.dms.write().insert(0, dm);
                 }
             }
+            Event::ChannelPinsChanged { channel_id } => {
+                if self.pins.peek().contains_key(&channel_id) || *self.channel.peek() == Some(channel_id) {
+                    *self.pin_revision.write() += 1;
+                }
+            }
             Event::MessageDelete { channel_id, message_id } => {
                 let _ = s.store.delete(message_id);
                 self.on_message_deleted(channel_id, message_id);
@@ -1121,12 +1138,34 @@ impl AppState {
         }
     }
 
+    pub fn save_draft(&self, channel: ChannelId) {
+        if let Some(s) = self.session.peek().as_ref()
+            && let Err(error) = s.store.save_draft(channel, self.composer.peek().get(&channel))
+        {
+            tracing::warn!(%error,"could not save draft");
+        }
+    }
+
+    pub fn restore_draft(mut self, channel: ChannelId) {
+        let Some(s) = self.session.peek().clone() else { return };
+        match s.store.draft(channel) {
+            Ok(draft) => {
+                let mut all = self.composer.write();
+                let c = all.entry(channel).or_default();
+                *c = Composer { files: std::mem::take(&mut c.files), ..draft.unwrap_or_default() };
+            }
+            Err(error) => tracing::warn!(%error,"could not restore draft"),
+        }
+    }
+
     fn forget_channel(mut self, channel: ChannelId) {
         if *self.connecting.peek() == Some(channel) || self.call.peek().as_ref().is_some_and(|c| c.channel == channel) {
             call::hang_up(self);
         }
         self.outbox.write().retain(|p| p.channel != channel);
+        self.pins.write().remove(&channel);
         self.composer.write().remove(&channel);
+        self.save_draft(channel);
     }
 
     /// A changed guild bitrate applies to an ongoing call in that guild.
@@ -1204,6 +1243,7 @@ impl AppState {
         self.channel.set(None);
         self.messages.set(HashMap::new());
         self.composer.set(HashMap::new());
+        self.pins.set(HashMap::new());
         self.groups_ready.set(HashSet::new());
         self.unread.set(HashMap::new());
         self.voice.set(HashMap::new());
@@ -1343,6 +1383,8 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             guild: root(None),
             channel: root(None),
             messages: root(HashMap::new()),
+            pin_revision: root(0),
+            pins: root(HashMap::new()),
             composer: root(HashMap::new()),
             outbox: root(Vec::new()),
             groups_ready: root(HashSet::new()),

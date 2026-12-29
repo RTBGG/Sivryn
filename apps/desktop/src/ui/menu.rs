@@ -17,6 +17,7 @@ use crate::messages::ChatMessage;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
+    Pin(ChannelId, MessageId, bool),
     Reply(ChannelId, MessageId),
     Edit(ChannelId, MessageId),
     Delete(ChannelId, MessageId),
@@ -162,6 +163,14 @@ pub fn message_items(
     items.push(MenuItem::action(t("menu.add_reaction"), Icon::Smile, MenuAction::React(channel, msg.id)));
     if !mine {
         items.push(MenuItem::action(t("menu.reply"), Icon::Reply, MenuAction::Reply(channel, msg.id)));
+    }
+    if can_moderate || state.channel_kind(channel).is_some_and(|k| k.is_private()) {
+        let pinned = super::history_view::pinned(state, channel, msg.id);
+        items.push(MenuItem::action(
+            if pinned { t("pins.unpin") } else { t("pins.pin") },
+            Icon::Pin,
+            MenuAction::Pin(channel, msg.id, !pinned),
+        ));
     }
     if mine && msg.content.is_some() {
         items.push(MenuItem::action(t("menu.edit"), Icon::Pencil, MenuAction::Edit(channel, msg.id)));
@@ -463,12 +472,8 @@ pub fn run(mut state: AppState, action: MenuAction) {
     let Some(s) = state.session.cloned() else { return };
     let done = move |result: Result<(), String>| state.report(result);
     match action {
-        MenuAction::Reply(channel, message) => {
-            let mut c = state.composer.write();
-            let composer = c.entry(channel).or_default();
-            composer.editing = None;
-            composer.reply_to = Some(message);
-        }
+        MenuAction::Pin(channel, id, pin) => super::history_view::set_pin(state, channel, id, pin),
+        MenuAction::Reply(channel, message) => super::chat_view::reply_to(state, channel, message),
         MenuAction::Edit(channel, message) => super::chat_view::start_edit(state, channel, message),
         MenuAction::Delete(channel, message) => state.modal.set(Some(Modal::ConfirmDelete(channel, message))),
         MenuAction::React(channel, message) => super::emoji_picker::open_for_reaction(state, channel, message),

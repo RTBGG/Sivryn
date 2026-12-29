@@ -219,6 +219,26 @@ impl Store {
         sealed.map(|s| self.open_sealed(&format!("kv:{key}"), &s)).transpose()
     }
 
+    pub fn save_draft(&self, channel: ChannelId, draft: Option<&crate::ui::Composer>) -> Result<(), StoreError> {
+        let key = format!("draft:{channel}");
+        if let Some(draft) = draft {
+            if draft.editing.is_some() {
+                return Ok(());
+            }
+            if !draft.draft.is_empty() || draft.reply_to.is_some() {
+                return self.put(&key, &serde_json::to_vec(draft).map_err(|_| StoreError::Corrupt)?);
+            }
+        }
+        self.db.execute("DELETE FROM kv WHERE key=?1", [key])?;
+        Ok(())
+    }
+
+    pub fn draft(&self, channel: ChannelId) -> Result<Option<crate::ui::Composer>, StoreError> {
+        self.get(&format!("draft:{channel}"))?
+            .map(|v| serde_json::from_slice(&v).map_err(|_| StoreError::Corrupt))
+            .transpose()
+    }
+
     pub fn device(&self) -> Result<Option<(DeviceId, Vec<u8>)>, StoreError> {
         let Some(id) = self.get("device_id")? else { return Ok(None) };
         let id = std::str::from_utf8(&id).ok().and_then(|s| s.parse().ok()).ok_or(StoreError::Corrupt)?;
@@ -309,21 +329,51 @@ impl Store {
 
     /// The newest `limit` messages of a channel plus their edits and reactions.
     pub fn records(&self, channel: ChannelId, limit: usize) -> Result<Vec<Record>, StoreError> {
+        self.records_before(channel, limit, None)
+    }
+
+    pub fn records_before(
+        &self,
+        channel: ChannelId,
+        limit: usize,
+        before: Option<MessageId>,
+    ) -> Result<Vec<Record>, StoreError> {
         let mut stmt = self.db.prepare_cached(
             "WITH recent AS (
-                 SELECT id FROM messages WHERE channel_id = ?1 AND kind = 'message' ORDER BY id DESC LIMIT ?2
+                 SELECT id FROM messages WHERE channel_id = ?1 AND kind = 'message' AND id < ?3 ORDER BY id DESC LIMIT ?2
              )
              SELECT id, author_id, created_at, body, kind, target_id FROM messages
              WHERE id IN (SELECT id FROM recent) OR target_id IN (SELECT id FROM recent)",
         )?;
-        let rows = stmt.query_map(params![channel.to_string(), limit as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-        })?;
+        let rows = stmt.query_map(
+            params![channel.to_string(), limit as i64, before.map(|id| id.to_string()).unwrap_or_else(|| "~".into())],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(self.row_to_record(row?)?);
         }
         Ok(out)
+    }
+
+    /// Include actions for each selected message, even when they fall outside the window.
+    pub fn context(
+        &self,
+        channel: ChannelId,
+        id: MessageId,
+        radius: usize,
+    ) -> Result<Vec<crate::messages::ChatMessage>, StoreError> {
+        let mut stmt=self.db.prepare_cached(
+            "WITH older AS (SELECT id FROM messages WHERE channel_id=?1 AND kind='message' AND id<?2 ORDER BY id DESC LIMIT ?3),
+             newer AS (SELECT id FROM messages WHERE channel_id=?1 AND kind='message' AND id>?2 ORDER BY id LIMIT ?3),
+             chosen AS (SELECT id FROM older UNION ALL SELECT id FROM newer UNION ALL SELECT ?2)
+             SELECT id,author_id,created_at,body,kind,target_id FROM messages
+             WHERE channel_id=?1 AND (id IN chosen OR target_id IN chosen)")?;
+        let rows = stmt.query_map(params![channel.to_string(), id.to_string(), radius as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?;
+        let records = rows.map(|r| self.row_to_record(r?)).collect::<Result<Vec<_>, StoreError>>()?;
+        Ok(crate::messages::fold(&records))
     }
 
     /// One stored message (e.g. the target of a reply), if present.
@@ -403,6 +453,59 @@ mod tests {
             target: None,
             content: body.map(|b| MessageContent { body: b.into(), ..Default::default() }),
         }
+    }
+
+    #[test]
+    fn encrypted_draft_roundtrip_excludes_files_and_edit_sessions() {
+        let s = store();
+        let ch = ChannelId::new();
+        let mut draft = crate::ui::Composer {
+            draft: "secret draft @Ada".into(),
+            reply_to: Some(MessageId::new()),
+            mentions: vec![crate::mentions::Picked {
+                label: "@Ada".into(),
+                token: crate::mentions::Token::User(UserId::new()),
+            }],
+            files: vec![crate::files::prepare("private.txt".into(), vec![1, 2, 3])],
+            ..Default::default()
+        };
+        s.save_draft(ch, Some(&draft)).unwrap();
+        let raw: Vec<u8> = s.db.query_row("SELECT value FROM kv", [], |row| row.get(0)).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("secret draft"));
+        assert!(s.draft(ChannelId::new()).unwrap().is_none());
+        assert!(store().draft(ch).unwrap().is_none());
+        draft.files.clear();
+        assert!(s.draft(ch).unwrap() == Some(draft.clone()));
+        let edit = crate::ui::Composer { editing: Some(MessageId::new()), ..Default::default() };
+        s.save_draft(ch, Some(&edit)).unwrap();
+        assert!(s.draft(ch).unwrap() == Some(draft));
+        s.save_draft(ch, None).unwrap();
+        assert!(s.draft(ch).unwrap().is_none());
+    }
+
+    #[test]
+    fn paged_history_honors_channel_edits_and_deletes() {
+        let s = store();
+        let ch = ChannelId::new();
+        let original = record(Some("original"));
+        let mut records = vec![original.clone()];
+        records.extend((0..175).map(|_| record(Some("filler"))));
+        let edit = Record {
+            kind: MessageKind::Edit,
+            author: original.author,
+            target: Some(original.id),
+            ..record(Some("corrected"))
+        };
+        records.push(edit);
+        s.insert(ch, &records).unwrap();
+        let first = s.records(ch, 150).unwrap();
+        assert!(!first.contains(&original));
+        let next = s.records_before(ch, 32, first.iter().map(|m| m.id).min_by_key(|m| m.0)).unwrap();
+        assert_eq!(crate::messages::fold(&next)[0].body(), Some("corrected"));
+        assert_eq!(s.context(ch, original.id, 2).unwrap().len(), 3);
+        assert!(s.context(ChannelId::new(), original.id, 2).unwrap().is_empty());
+        s.delete(original.id).unwrap();
+        assert!(s.context(ch, original.id, 0).unwrap().is_empty());
     }
 
     #[test]

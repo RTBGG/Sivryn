@@ -96,6 +96,11 @@ pub fn api(max_upload_bytes: u64) -> Router<AppState> {
         .route("/channels/{channel_id}/read", put(users::ack))
         .route("/channels/{channel_id}/mute", put(users::mute).delete(users::unmute))
         .route("/channels/{channel_id}/members", get(guilds::channel_members))
+        .route("/channels/{channel_id}/pins", get(messages::pins))
+        .route(
+            "/channels/{channel_id}/pins/{message_id}",
+            get(messages::pinned_message).put(messages::set_pin).delete(messages::set_pin),
+        )
         .route("/channels/{channel_id}/messages", get(messages::list).post(messages::send))
         .route("/channels/{channel_id}/messages/{message_id}", delete(messages::delete))
         .route("/channels/{channel_id}/attachments", post(files::upload).layer(upload_limit))

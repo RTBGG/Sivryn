@@ -422,6 +422,7 @@ fn ModalView() -> Element {
         Some(Modal::GuildSettings(guild)) => rsx! { GuildSettings { guild } },
         Some(Modal::NewDm) => rsx! { home::PickPeople { channel: None } },
         Some(Modal::AddToDm(channel)) => rsx! { home::PickPeople { channel: Some(channel) } },
+        Some(Modal::History(channel, pins)) => rsx! { super::history_view::HistoryDialog { channel, pins } },
         Some(Modal::ConfirmDelete(channel, message)) => rsx! { chat_view::ConfirmDelete { channel, message } },
         Some(Modal::Profile(user)) => rsx! { profile::ProfileDialog { key: "{user}", user } },
         Some(Modal::ConfirmModeration { guild, user, ban }) => rsx! { ConfirmModeration { guild, user, ban } },

@@ -38,19 +38,21 @@ async fn live_codec_change_and_measured_streams() {
         let room = join(&host).await;
         let remote = join(&viewer).await;
         crate::codec::announce(remote.clone()).await;
+        let nvenc = &Capabilities::local().nvenc;
+        let high = nvenc.contains(&VideoCodec::Av1);
         let limits = ScreenShareLimits {
-            max_width: 640,
-            max_height: 360,
+            max_width: if high { 2560 } else { 640 },
+            max_height: if high { 1440 } else { 360 },
             max_fps: 20,
-            max_bitrate_bps: 800_000,
+            max_bitrate_bps: if high { 6_000_000 } else { 800_000 },
             codec_preference: vec![VideoCodec::H264, VideoCodec::Vp8],
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let source = NativeVideoSource::new(VideoResolution { width: 640, height: 360 }, true);
+        let (source, mut output) = Output::channel();
         let publisher = Publisher {
             room: room.clone(),
             video_source: source.clone(),
-            limits,
+            limits: limits.clone(),
             hint: ContentHint::Detail,
             stop: stop.clone(),
             budget: Arc::new(AtomicU32::new(100)),
@@ -79,21 +81,27 @@ async fn live_codec_change_and_measured_streams() {
                     })
                     .await;
                 if i % 5 == 0 {
-                    let mut pixels = I420Buffer::new(640, 360);
+                    let large = high && output.target.borrow().as_ref().is_some_and(|t| t.codec.nvenc);
+                    let mut pixels = if large { I420Buffer::new(2560, 1440) } else { I420Buffer::new(640, 360) };
                     let (y, u, v) = pixels.data_mut();
                     y.fill((i % 200 + 20) as u8);
                     u.fill(100);
                     v.fill(140);
-                    let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, pixels);
-                    frame.timestamp_us = start.elapsed().as_micros() as i64;
-                    source.capture_frame(&frame);
+                    output.send(pixels, start.elapsed().as_micros() as i64, &limits);
                 }
             }
         });
         let mut tx = Sampler::default();
         let mut rx = Sampler::default();
-        for (codec, advertised) in [("H264", ""), ("VP8", "vp8"), ("AV1", "av1"), ("H264", "h264,vp8")] {
-            if !advertised.is_empty() {
+        let mut stages = vec![("H264", ""), ("VP8", "vp8"), ("AV1", "av1"), ("H264", "h264,vp8")];
+        if nvenc.contains(&VideoCodec::H264) {
+            stages.push(("H264", "fallback"));
+        }
+        for (codec, advertised) in stages {
+            let fallback = advertised == "fallback";
+            if fallback {
+                source.borrow().as_ref().unwrap().failed.store(true, Ordering::Release);
+            } else if !advertised.is_empty() {
                 remote
                     .local_participant()
                     .set_attributes(std::collections::HashMap::from([(
@@ -110,18 +118,28 @@ async fn live_codec_change_and_measured_streams() {
                 if attempt == 14 {
                     println!("send {sent:?} receive {received:?}");
                 }
-                if sent
-                    .screens
-                    .iter()
-                    .any(|s| s.codec == codec && !s.encoder.is_empty() && s.bps.is_some_and(|b| b > 0.0))
+                let current = source.borrow().as_ref().unwrap().codec;
+                let hardware = nvenc.contains(&current.codec) && !fallback;
+                if current.nvenc == hardware
+                    && sent.screens.iter().any(|s| {
+                        s.codec == codec
+                            && (s.encoder == "NVIDIA NVENC") == hardware
+                            && !s.encoder.is_empty()
+                            && s.bps.is_some_and(|b| b > 0.0)
+                    })
                     && received.screens.iter().any(|s| {
-                        s.codec == codec && s.width > 0 && s.height > 0 && s.fps > 0.0 && s.bps.is_some_and(|b| b > 0.0)
+                        s.codec == codec
+                            && (!hardware || !high || s.height == 1440)
+                            && s.width > 0
+                            && s.height > 0
+                            && s.fps > 0.0
+                            && s.bps.is_some_and(|b| b > 0.0)
                     })
                     && sent.audio_bps.is_some_and(|b| b > 0.0)
                     && received.loss_percent.is_some()
                     && received.jitter_ms.is_some()
                 {
-                    println!("confirmed {codec}, {:?}", received.screens[0]);
+                    println!("confirmed {codec}, {current:?}, {:?}, {:?}", sent.screens, received.screens);
                     break;
                 }
                 assert!(attempt < 14, "missing real {codec} measurements");

@@ -386,6 +386,17 @@ impl ApiClient {
         self.delete(&format!("/guilds/{guild}/bans/{user}")).await
     }
 
+    pub async fn pins(&self, channel: ChannelId) -> Result<Vec<MessageId>, ClientError> {
+        self.get(&format!("/channels/{channel}/pins")).await
+    }
+    pub async fn pinned_message(&self, channel: ChannelId, message: MessageId) -> Result<Vec<Message>, ClientError> {
+        Ok(self.get::<MessagePage>(&format!("/channels/{channel}/pins/{message}")).await?.messages)
+    }
+    pub async fn set_pin(&self, channel: ChannelId, message: MessageId, pin: bool) -> Result<(), ClientError> {
+        let path = format!("/channels/{channel}/pins/{message}");
+        if pin { self.put(&path, &()).await } else { self.delete(&path).await }
+    }
+
     pub async fn delete_message(&self, channel: ChannelId, message: MessageId) -> Result<(), ClientError> {
         self.delete(&format!("/channels/{channel}/messages/{message}")).await
     }

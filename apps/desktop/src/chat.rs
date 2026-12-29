@@ -309,6 +309,30 @@ fn open_history(s: &Session, msg: &Message) -> Option<MessageContent> {
     history::open(&keys, sealed, msg.channel_id, msg.author_id, msg.kind, msg.target_id)
 }
 
+/// Read an older pin using only authenticated history copies. Never advance
+/// the MLS receive state or the local catch-up cursor for this lookup.
+pub async fn older_pin(s: &Session, channel: ChannelId, id: MessageId) -> Option<crate::messages::ChatMessage> {
+    if s.store.history_keys(channel).ok()?.is_empty() {
+        return None;
+    }
+    let messages = s.api.pinned_message(channel, id).await.ok()?;
+    let records = messages
+        .iter()
+        .filter(|msg| msg.channel_id == channel && (msg.id == id || msg.target_id == Some(id)))
+        .filter_map(|msg| {
+            Some(Record {
+                id: msg.id,
+                author: msg.author_id,
+                created_at: msg.created_at.timestamp_millis(),
+                kind: msg.kind,
+                target: msg.target_id,
+                content: Some(open_history(s, msg)?),
+            })
+        })
+        .collect::<Vec<_>>();
+    crate::messages::fold(&records).into_iter().find(|m| m.id == id)
+}
+
 /// Decrypts one record without storing it. Own messages can't be decrypted
 /// by MLS design (the store already has them). History keys in it are kept,
 /// and messages MLS can't open (sent before this device joined) are tried

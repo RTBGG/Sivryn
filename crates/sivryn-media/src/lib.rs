@@ -15,6 +15,8 @@ pub mod camera;
 pub mod codec;
 mod cursor;
 mod hdr_capture;
+#[cfg(windows)]
+mod nvenc;
 pub mod player;
 pub mod screen;
 pub mod screen_audio;

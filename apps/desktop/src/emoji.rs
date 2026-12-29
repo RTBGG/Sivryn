@@ -138,6 +138,12 @@ fn in_link(s: &str) -> bool {
 /// Replace complete codes without changing URLs, times, unknown codes or
 /// backtick-quoted examples. Keep adjacent codes independent.
 pub fn expand(text: &str) -> String {
+    if !text.contains(':') {
+        return text.to_owned();
+    }
+    crate::markdown::map_text(text, expand_plain)
+}
+fn expand_plain(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut from = 0;
     let mut quoted = false;

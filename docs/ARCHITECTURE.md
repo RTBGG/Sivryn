@@ -57,17 +57,21 @@ puts screen sharing quality first, then easy self-hosting, then everything else.
    dedicated thread at the configured frame rate, cursor included.
 2. **Convert**: BGRA → I420 with libyuv, then downscale to the instance limit if needed
    (e.g. 4K → 1440p), keeping the aspect ratio.
-3. **Codec choice** (`sivryn_media::codec`): Media Foundation is asked which hardware
-   encoders exist. The first codec from the server's preference list that is
-   hardware-encodable *and* decodable by all viewers wins. Otherwise H.264 is used.
-4. **Encode and publish**: LiveKit `TrackPublishOptions` with the chosen codec, the hardware
-   encoder backend, the max bitrate and fps from the server, and a degradation preference
-   from the content hint:
-   - *Sharp text* → `MaintainResolution` (drop frames, never blur)
-   - *Smooth motion* → `MaintainFramerate` (lower resolution, keep 60 fps)
+3. **Codec choice** (`sivryn_media::codec`): query the LiveKit WebRTC runtime for
+   encoders and decoders. On Windows, test AV1 and H.264 through the NVIDIA driver
+   where WebRTC exposes passthrough but lacks a built-in hardware encoder. Each
+   successful probe produces a keyframe. Intersect these capabilities with all
+   viewers' decoder lists, preferring hardware in server preference order.
+4. **Encode and publish**: LiveKit `TrackPublishOptions` carry the selected codec,
+   encoder backend, bitrate, frame rate and content hint. The native WebRTC
+   path uses temporal SVC for AV1/VP9 and simulcast for H.264/VP8. The direct
+   NVENC path sends a single layer from I420 through an encoded source, using
+   WebRTC bitrate and keyframe requests. A codec change replaces the track and
+   source while capture, preview and audio continue. A driver or publication
+   error disables direct NVENC for the rest of that share.
+   - *Sharp text* → `MaintainResolution` (reduce frame rate)
+   - *Smooth motion* → `MaintainFramerate` (reduce resolution)
 
-   AV1/VP9 use `L1T3` (temporal SVC only), so weak viewers get fewer fps but full
-   resolution. H.264 uses simulcast.
    **HDR displays**: libwebrtc captures 8-bit frames, which look washed out from an HDR desktop.
    For a screen or window on a display with HDR on (DXGI color space G2084), Sivryn captures
    with Windows Graphics Capture in 16-bit float (scRGB) instead and tone-maps on the GPU with

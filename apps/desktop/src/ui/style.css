@@ -2283,3 +2283,22 @@ h1, h2, h3 { margin: 0; }
 .update-bar .button { background: #ffffff; color: var(--accent); }
 .update-bar .link { color: #ffffff; opacity: 0.85; }
 .update-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; border-radius: 12px; background: var(--bg-2); }
+
+/* Local history and pins */
+.history-dialog { max-width: 94%; }
+.history-dialog > .row .input { flex-grow: 1; width: 0; }
+.history-list { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; gap: 8px; }
+.history-hit { flex-shrink: 0; border-radius: 10px; padding: 12px 14px; background: var(--bg-2); }
+.history-hit.selected { background: var(--accent-soft); border-left: 3px solid var(--accent); }
+.history-hit .button { font-size: 0.8rem; padding: 5px 8px; margin-top: 6px; }
+.history-author { color: var(--text-2); font-weight: 600; margin-bottom: 5px; font-size: 0.85rem; }
+.pin-marker { display: flex; gap: 4px; align-items: center; color: var(--accent-text); font-size: 0.75rem; }
+.md-bold { font-weight: 700; }
+.md-italic { font-style: italic; }
+.md-strike { text-decoration: line-through; }
+.md-quote { border-left: 3px solid var(--border-strong); color: var(--text-2); padding-left: 10px; }
+.md-title { font-weight: 700; font-size: 1.15rem; }
+.md-code, .md-block { background: var(--bg-0); border-radius: 5px; font-family: "Cascadia Mono", "Consolas", monospace; font-size: 0.9rem; }
+.md-code { padding: 1px 4px; }
+.md-block { border: 1px solid var(--border-strong); padding: 10px 12px; margin: 4px 0; }
+.md-bar { display: flex; align-items: center; justify-content: space-between; color: var(--text-2); padding-bottom: 6px; font-size: 0.8rem; }

@@ -176,3 +176,97 @@ pub async fn delete(
     state.events.publish(audience, Event::MessageDelete { channel_id, message_id });
     Ok(StatusCode::NO_CONTENT)
 }
+
+pub async fn pins(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(channel): Path<ChannelId>,
+) -> ApiResult<Json<Vec<MessageId>>> {
+    db::require_channel(&state.db, channel, auth.id, Permissions::VIEW_CHANNEL).await?;
+    let ids = sqlx::query_scalar::<_, Uuid>(
+        "SELECT message_id FROM message_pins WHERE channel_id=$1 ORDER BY pinned_at DESC",
+    )
+    .bind(channel.0)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(ids.into_iter().map(MessageId).collect()))
+}
+
+/// A device with history keys may not have the pinned message in its
+/// local cache. Return the encrypted original and its most recent edits.
+pub async fn pinned_message(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((channel, message)): Path<(ChannelId, MessageId)>,
+) -> ApiResult<Json<MessagePage>> {
+    db::require_channel(&state.db, channel, auth.id, Permissions::VIEW_CHANNEL).await?;
+    let rows: Vec<MessageRow> = sqlx::query_as(
+        "SELECT m.* FROM messages m
+         WHERE m.channel_id=$1 AND (m.id=$2 OR (m.target_id=$2 AND m.kind='edit'))
+           AND EXISTS(SELECT 1 FROM message_pins WHERE channel_id=$1 AND message_id=$2)
+         ORDER BY (m.id=$2) DESC, m.id DESC LIMIT 51",
+    )
+    .bind(channel.0)
+    .bind(message.0)
+    .fetch_all(&state.db)
+    .await?;
+    if rows.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(MessagePage { messages: rows.into_iter().map(Into::into).collect() }))
+}
+
+pub async fn set_pin(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((channel_id, message)): Path<(ChannelId, MessageId)>,
+    method: axum::http::Method,
+) -> ApiResult<StatusCode> {
+    let channel = db::require_channel(&state.db, channel_id, auth.id, Permissions::VIEW_CHANNEL).await?;
+    if channel.guild().is_some()
+        && !db::channel_permissions_of(&state.db, &channel, auth.id)
+            .await?
+            .is_some_and(|p| p.allows(Permissions::MANAGE_MESSAGES))
+    {
+        return Err(ApiError::Forbidden);
+    }
+    let mut tx = state.db.begin().await?;
+    // Serialize the per-channel limit, including concurrent retries.
+    sqlx::query("SELECT id FROM channels WHERE id=$1 FOR UPDATE").bind(channel_id.0).execute(&mut *tx).await?;
+    let changed = if method == axum::http::Method::PUT {
+        sqlx::query("SELECT id FROM messages WHERE id=$1 AND channel_id=$2 AND kind='message' FOR KEY SHARE")
+            .bind(message.0)
+            .bind(channel_id.0)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        let result =
+            sqlx::query("INSERT INTO message_pins(message_id,channel_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+                .bind(message.0)
+                .bind(channel_id.0)
+                .execute(&mut *tx)
+                .await?;
+        if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM message_pins WHERE channel_id=$1")
+            .bind(channel_id.0)
+            .fetch_one(&mut *tx)
+            .await?
+            > 50
+        {
+            return Err(ApiError::BadRequest("At most 50 pins per channel".into()));
+        }
+        result
+    } else {
+        sqlx::query("DELETE FROM message_pins WHERE message_id=$1 AND channel_id=$2")
+            .bind(message.0)
+            .bind(channel_id.0)
+            .execute(&mut *tx)
+            .await?
+    };
+    tx.commit().await?;
+    if changed.rows_affected() != 0 {
+        state
+            .events
+            .publish(db::channel_audience(&state.db, &channel).await?, Event::ChannelPinsChanged { channel_id });
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

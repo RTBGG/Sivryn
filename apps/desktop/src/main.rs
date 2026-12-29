@@ -14,6 +14,7 @@ mod history;
 mod hotkeys;
 mod i18n;
 mod links;
+mod markdown;
 mod mentions;
 mod messages;
 mod native_icon;

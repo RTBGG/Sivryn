@@ -167,6 +167,11 @@ async fn dms_groups_and_who_may_message() {
     assert_eq!(app.get(&path, &carol.token).await.0, StatusCode::NOT_FOUND);
     let page: Value = app.get_ok(&path, &bob.token).await;
     assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    let pins = format!("/channels/{}/pins", dm.channel.id);
+    let pin = format!("{pins}/{}", page["messages"][0]["id"].as_str().unwrap());
+    assert_eq!(app.put(&pin, &bob.token, json!(null)).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(app.get(&pins, &carol.token).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(app.delete(&pin, &alice.token).await.0, StatusCode::NO_CONTENT);
     let members: Vec<User> = app.get_ok(&format!("/channels/{}/members", dm.channel.id), &bob.token).await;
     assert_eq!(names(&members), ["alice", "bob"]);
 
@@ -319,6 +324,10 @@ async fn edits_reactions_and_deletes() {
         send(&app, &alice, a_dev, channel, json!({ "kind": "reaction", "target_id": original.id })).await;
     assert_eq!(status, StatusCode::CREATED);
     let reaction: Message = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        app.put(&format!("/channels/{channel}/pins/{}", reaction.id), &alice.token, json!(null)).await.0,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(send(&app, &alice, a_dev, channel, json!({ "kind": "reaction" })).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(
         send(&app, &alice, a_dev, channel, json!({ "kind": "reaction", "target_id": reaction.id })).await.0,

@@ -617,3 +617,45 @@ async fn servers_keep_the_order_their_member_gave_them() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn pins_enforce_channel_membership_moderation_and_cleanup() {
+    let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
+    let owner = app.register("owner").await;
+    let member = app.register("member").await;
+    let guild = create_guild(&app, &owner, "pins").await;
+    let ch = text_channel(&guild);
+    let list = format!("/channels/{ch}/pins");
+    let device = register_device(&app, &owner, vec![]).await;
+    let msg: Message = app
+        .post_ok(
+            &format!("/channels/{ch}/messages"),
+            &owner.token,
+            json!({"device_id":device,"epoch":1,"ciphertext":"secret"}),
+        )
+        .await;
+    let path = format!("{list}/{}", msg.id);
+    assert_eq!(app.get(&list, &member.token).await.0, StatusCode::NOT_FOUND);
+    join_guild(&app, &owner, &member, &guild).await;
+    assert_eq!(app.put(&path, &member.token, json!(null)).await.0, StatusCode::FORBIDDEN);
+    let other = format!("/channels/{}/pins/{}", voice_channel(&guild), msg.id);
+    assert_eq!(app.put(&other, &owner.token, json!(null)).await.0, StatusCode::NOT_FOUND);
+    let api = ApiClient::new(&app.url).unwrap().with_token(owner.token.clone());
+    let mut gateway = connect_gateway(&api, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async{
+        while !matches!(gateway.events.recv().await.unwrap(),ServerMessage::Ready{..}){}
+        api.set_pin(ch,msg.id,true).await.unwrap();
+        while !matches!(gateway.events.recv().await.unwrap(),ServerMessage::Event(Event::ChannelPinsChanged{channel_id}) if channel_id==ch){}
+    }).await.unwrap();
+    api.set_pin(ch, msg.id, true).await.unwrap();
+    assert_eq!(app.get_ok::<Value>(&list, &member.token).await, json!([msg.id]));
+    assert_eq!(api.pinned_message(ch, msg.id).await.unwrap()[0].id, msg.id);
+    assert_eq!(app.delete(&path, &member.token).await.0, StatusCode::FORBIDDEN);
+    api.set_pin(ch, msg.id, false).await.unwrap();
+    assert_eq!(app.get(&path, &member.token).await.0, StatusCode::NOT_FOUND);
+    assert!(api.pins(ch).await.unwrap().is_empty());
+    api.set_pin(ch, msg.id, true).await.unwrap();
+    api.delete_message(ch, msg.id).await.unwrap();
+    assert!(api.pins(ch).await.unwrap().is_empty());
+    app.cleanup().await;
+}

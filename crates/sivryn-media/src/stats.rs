@@ -100,7 +100,11 @@ impl Sampler {
                         result.width = stream.frame_width;
                         result.height = stream.frame_height;
                         result.fps = stream.frames_per_second;
-                        result.encoder = stream.encoder_implementation.clone();
+                        // Sivryn only feeds pre-encoded frames from NVENC.
+                        result.encoder = match stream.encoder_implementation.as_str() {
+                            "LiveKit pre-encoded passthrough" => "NVIDIA NVENC".into(),
+                            other => other.to_owned(),
+                        };
                         codec_id = &v.stream.codec_id;
                     }
                 }

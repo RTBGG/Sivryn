@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 use livekit::options::{TrackPublishOptions, VideoEncoding};
 use livekit::prelude::{LocalTrack, LocalVideoTrack, Room, TrackSource};
@@ -83,8 +84,7 @@ impl ScreenShare {
     ) -> Result<Self, MediaError> {
         let caps = tokio::task::spawn_blocking(Capabilities::local).await.map_err(|_| MediaError::NoCommonCodec)?;
         let codec = caps.for_room(&room, &limits.codec_preference).ok_or(MediaError::NoCommonCodec)?;
-        let video_source =
-            NativeVideoSource::new(VideoResolution { width: limits.max_width, height: limits.max_height }, true);
+        let (video_source, output) = Output::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let budget = Arc::new(AtomicU32::new(100));
         let (preview_tx, preview_rx) = tokio::sync::watch::channel(None);
@@ -99,16 +99,8 @@ impl ScreenShare {
         // picker mid-start must also stop the underlying capture thread.
         let mut share = Self { stop: stop.clone(), thread: None, publisher: None, preview, interrupted };
         share.thread = Some(
-            spawn_capture(
-                source.clone(),
-                limits.clone(),
-                video_source.clone(),
-                preview_tx,
-                stop.clone(),
-                budget.clone(),
-                hint,
-            )
-            .await?,
+            spawn_capture(source.clone(), limits.clone(), output, preview_tx, stop.clone(), budget.clone(), hint)
+                .await?,
         );
         let publisher = Publisher { room, video_source, limits: limits.clone(), hint, stop, budget };
         let (ready, rx) = tokio::sync::oneshot::channel();
@@ -153,7 +145,7 @@ fn video_source_id() -> u64 {
 /// separate audio track survive a codec switch.
 struct Publisher {
     room: Arc<Room>,
-    video_source: NativeVideoSource,
+    video_source: watch::Sender<Option<Target>>,
     limits: ScreenShareLimits,
     hint: ContentHint,
     stop: Arc<AtomicBool>,
@@ -164,7 +156,13 @@ impl Publisher {
     async fn publish(&self, codec: CodecChoice) -> Result<livekit::id::TrackSid, MediaError> {
         let limits = &self.limits;
         let hint = self.hint;
-        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(self.video_source.clone()));
+        let resolution = VideoResolution { width: limits.max_width, height: limits.max_height };
+        let source = if codec.nvenc {
+            NativeVideoSource::new_encoded(resolution)
+        } else {
+            NativeVideoSource::new(resolution, true)
+        };
+        let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source.clone()));
         let options = TrackPublishOptions {
             source: TrackSource::Screenshare,
             video_codec: codec.livekit_codec(),
@@ -184,8 +182,25 @@ impl Publisher {
             ..Default::default()
         };
         let publication = self.room.local_participant().publish_track(LocalTrack::Video(track), options).await?;
+        self.video_source.send_replace(Some(Target { source, codec, failed: Arc::default() }));
         tracing::info!(?codec, "screen track published");
         Ok(publication.sid())
+    }
+
+    async fn publish_with_fallback(
+        &self,
+        codec: &mut CodecChoice,
+        caps: &mut Capabilities,
+    ) -> Result<livekit::id::TrackSid, MediaError> {
+        match self.publish(*codec).await {
+            Err(error) if codec.nvenc => {
+                tracing::warn!(%error,"encoded publication failed, retrying with WebRTC");
+                caps.nvenc.clear();
+                *codec = caps.for_room(&self.room, &self.limits.codec_preference).ok_or(MediaError::NoCommonCodec)?;
+                self.publish(*codec).await
+            }
+            result => result,
+        }
     }
 
     async fn run(
@@ -193,7 +208,8 @@ impl Publisher {
         mut codec: CodecChoice,
         ready: tokio::sync::oneshot::Sender<Result<(), MediaError>>,
     ) -> Result<(), MediaError> {
-        let mut sid = match self.publish(codec).await {
+        let mut caps = Capabilities::local().clone();
+        let mut sid = match self.publish_with_fallback(&mut codec, &mut caps).await {
             Ok(id) => id,
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -208,7 +224,11 @@ impl Publisher {
             if self.stop.load(Ordering::Acquire) {
                 break;
             }
-            let choice = Capabilities::local().for_room(&self.room, &self.limits.codec_preference);
+            let failed = self.video_source.borrow().as_ref().is_some_and(|t| t.failed.load(Ordering::Acquire));
+            if failed {
+                caps.nvenc.clear();
+            }
+            let choice = caps.for_room(&self.room, &self.limits.codec_preference);
             if candidate == choice {
                 stable += 1;
             } else {
@@ -216,13 +236,13 @@ impl Publisher {
                 stable = 1;
             }
             // Wait for late participant attributes and ignore brief join/leave churn.
-            if choice != Some(codec) && stable >= 2 {
+            if choice != Some(codec) && (failed || stable >= 2) {
                 self.room.local_participant().unpublish_track(&sid).await?;
                 if self.stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 codec = choice.ok_or(MediaError::NoCommonCodec)?;
-                sid = self.publish(codec).await?;
+                sid = self.publish_with_fallback(&mut codec, &mut caps).await?;
             }
             if let Ok(Ok(stats)) = tokio::time::timeout(Duration::from_secs(1), self.room.get_stats()).await {
                 let available = crate::stats::outgoing_capacity(&stats.publisher_stats);
@@ -253,11 +273,63 @@ fn adjust_budget(current: u32, available: Option<f64>, limit: u64) -> u32 {
     if target < current { target } else { (current + 10).min(target) }
 }
 
-/// What happens to every captured picture: scaled to the limits, shown in
-/// the local preview now and then, and handed to the encoder.
+/// A fresh source per publication keeps raw keepalives out of encoded
+/// streams and prevents frames from the previous codec leaking across switches.
+#[derive(Clone)]
+struct Target {
+    source: NativeVideoSource,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    codec: CodecChoice,
+    failed: Arc<AtomicBool>,
+}
+struct Output {
+    target: watch::Receiver<Option<Target>>,
+    #[cfg(windows)]
+    encoder: crate::nvenc::Stream,
+}
+impl Output {
+    fn channel() -> (watch::Sender<Option<Target>>, Self) {
+        let (tx, target) = watch::channel(None);
+        (
+            tx,
+            Self {
+                target,
+                #[cfg(windows)]
+                encoder: Default::default(),
+            },
+        )
+    }
+    fn send(&mut self, buffer: I420Buffer, timestamp_us: i64, _limits: &ScreenShareLimits) {
+        let current = self.target.borrow_and_update();
+        let Some(target) = current.clone() else { return };
+        #[cfg(windows)]
+        let changed = current.has_changed();
+        drop(current);
+        #[cfg(windows)]
+        if changed {
+            self.encoder = Default::default();
+        }
+        #[cfg(windows)]
+        if target.codec.nvenc {
+            if !target.failed.load(Ordering::Acquire)
+                && let Err(error) =
+                    self.encoder.send(&target.source, target.codec.codec, _limits, &buffer, timestamp_us)
+            {
+                tracing::warn!(%error,"NVENC failed, switching screen share to WebRTC");
+                target.failed.store(true, Ordering::Release);
+                self.encoder = Default::default();
+            }
+            return;
+        }
+        let mut out = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
+        out.timestamp_us = timestamp_us;
+        target.source.capture_frame(&out);
+    }
+}
+
 struct Delivery {
     limits: ScreenShareLimits,
-    video_source: NativeVideoSource,
+    video_source: Output,
     preview: tokio::sync::watch::Sender<Option<Arc<crate::RgbaFrame>>>,
     started: Instant,
     last_preview: Instant,
@@ -293,9 +365,7 @@ impl Delivery {
             let _ = self.preview.send(Some(Arc::new(crate::RgbaFrame { width: pw, height: ph, data })));
         }
 
-        let mut out = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
-        out.timestamp_us = self.started.elapsed().as_micros() as i64;
-        self.video_source.capture_frame(&out);
+        self.video_source.send(buffer, self.started.elapsed().as_micros() as i64, &self.limits);
     }
 }
 
@@ -305,7 +375,7 @@ impl Delivery {
 async fn spawn_capture(
     source: ScreenSource,
     limits: ScreenShareLimits,
-    video_source: NativeVideoSource,
+    video_source: Output,
     preview: tokio::sync::watch::Sender<Option<Arc<crate::RgbaFrame>>>,
     stop: Arc<AtomicBool>,
     budget: Arc<AtomicU32>,

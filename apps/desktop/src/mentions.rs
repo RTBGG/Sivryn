@@ -8,7 +8,7 @@
 use sivryn_client_core::protocol::{ChannelId, UserId};
 
 /// A mention token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Token {
     User(UserId),
     Channel(ChannelId),
@@ -65,7 +65,7 @@ pub fn split(text: &str) -> Vec<Result<&str, Token>> {
 
 /// A mention picked in the message box: the text shown there (`@Name`)
 /// and the token it stands for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Picked {
     pub label: String,
     pub token: Token,
