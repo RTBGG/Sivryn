@@ -161,7 +161,7 @@ async fn guild_lifecycle_and_permissions() {
     assert_eq!(bobs_guilds.len(), 1);
 
     // Regular members can't manage channels; the owner can.
-    let body = json!({ "name": "stream", "kind": "voice", "e2ee": true });
+    let body = json!({ "name": "stream", "kind": "voice", "e2ee": false });
     let (status, _) = app.post(&format!("/guilds/{gid}/channels"), &bob.token, body.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, json) = app.post(&format!("/guilds/{gid}/channels"), &alice.token, body).await;
@@ -410,7 +410,7 @@ async fn voice_join_issues_scoped_livekit_token() {
         app.post_ok(&format!("/channels/{voice}/voice/join"), &alice.token, json!(null)).await;
     assert_eq!(join.livekit_url, "wss://livekit.test");
     assert_eq!(join.screen_share.max_height, 1440);
-    assert!(!join.e2ee);
+    assert!(join.e2ee);
 
     let payload = join.token.split('.').nth(1).expect("JWT payload");
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
@@ -657,5 +657,46 @@ async fn pins_enforce_channel_membership_moderation_and_cleanup() {
     api.set_pin(ch, msg.id, true).await.unwrap();
     api.delete_message(ch, msg.id).await.unwrap();
     assert!(api.pins(ch).await.unwrap().is_empty());
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn guild_emojis_and_typing_are_scoped_to_authorized_members() {
+    let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
+    let owner = app.register("owner").await;
+    let member = app.register("member").await;
+    let guild = create_guild(&app, &owner, "icons").await;
+    let id = guild.guild.id;
+    let ch = text_channel(&guild);
+    assert!(guild.channels.iter().all(|c| c.e2ee));
+    let api = ApiClient::new(&app.url).unwrap().with_token(owner.token.clone());
+    let other = ApiClient::new(&app.url).unwrap().with_token(member.token.clone());
+    let mut image = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(32, 32).write_to(&mut image, image::ImageFormat::Png).unwrap();
+    let png = image.into_inner();
+    assert!(api.add_emoji(id, "bad-name", png.clone()).await.is_err());
+    assert!(api.add_emoji(id, "wave", vec![1, 2, 3]).await.is_err());
+    let icon = api.add_emoji(id, "wave", png.clone()).await.unwrap();
+    let path = format!("/files/{}", icon.file_id);
+    assert!(api.add_emoji(id, "wave", png.clone()).await.is_err());
+    assert!(!app.get_bytes(&path, &member.token).await.0.is_success());
+    assert!(other.typing(ch, true).await.is_err());
+    join_guild(&app, &owner, &member, &guild).await;
+    assert!(other.add_emoji(id, "second", png.clone()).await.is_err());
+    assert!(other.delete_emoji(id, icon.file_id).await.is_err());
+    assert_eq!(app.get_bytes(&path, &member.token).await, (StatusCode::OK, png));
+    let list: Vec<GuildWithChannels> = app.get_ok("/guilds", &member.token).await;
+    assert_eq!(list[0].emojis, vec![icon.clone()]);
+    let mut gateway = connect_gateway(&api, None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async{
+        while !matches!(gateway.events.recv().await.unwrap(),ServerMessage::Ready{..}){}
+        for active in [true,false]{
+            other.typing(ch,active).await.unwrap();
+            while !matches!(gateway.events.recv().await.unwrap(),ServerMessage::Event(Event::Typing{channel_id,user_id,active:a}) if channel_id==ch && user_id==member.user.id && a==active){}
+        }
+    }).await.unwrap();
+    api.delete_emoji(id, icon.file_id).await.unwrap();
+    assert_eq!(app.get_bytes(&path, &owner.token).await.0, StatusCode::NOT_FOUND);
+    assert!(app.get_ok::<Vec<GuildWithChannels>>("/guilds", &member.token).await[0].emojis.is_empty());
     app.cleanup().await;
 }

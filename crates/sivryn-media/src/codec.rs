@@ -48,7 +48,8 @@ pub struct CodecChoice {
     pub nvenc: bool,
 }
 
-const ATTRIBUTE: &str = "sivryn.video.decoders";
+// Only peers with the encrypted AV1 OBU adapter may negotiate AV1.
+pub(crate) const ATTRIBUTE: &str = "sivryn.video.decoders.v2";
 const ALL: [VideoCodec; 4] = [VideoCodec::Av1, VideoCodec::H264, VideoCodec::Vp8, VideoCodec::Vp9];
 
 fn name(codec: VideoCodec) -> &'static str {
@@ -138,7 +139,10 @@ pub(crate) async fn announce(room: std::sync::Arc<livekit::Room>) {
         return;
     }
     let list = caps.decode.iter().copied().map(name).collect::<Vec<_>>().join(",");
-    let attributes = std::collections::HashMap::from([(ATTRIBUTE.to_owned(), list)]);
+    let legacy =
+        caps.decode.iter().copied().filter(|codec| *codec != VideoCodec::Av1).map(name).collect::<Vec<_>>().join(",");
+    let attributes =
+        std::collections::HashMap::from([(ATTRIBUTE.to_owned(), list), ("sivryn.video.decoders".to_owned(), legacy)]);
     if let Err(e) = room.local_participant().set_attributes(attributes).await {
         tracing::warn!(error=%e,"could not announce video decoders");
     }

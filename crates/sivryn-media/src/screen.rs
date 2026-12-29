@@ -154,6 +154,7 @@ struct Publisher {
 
 impl Publisher {
     async fn publish(&self, codec: CodecChoice) -> Result<livekit::id::TrackSid, MediaError> {
+        crate::call::require_encrypted(&self.room)?;
         let limits = &self.limits;
         let hint = self.hint;
         let resolution = VideoResolution { width: limits.max_width, height: limits.max_height };

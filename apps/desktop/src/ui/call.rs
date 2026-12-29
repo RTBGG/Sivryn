@@ -258,14 +258,12 @@ async fn connect_inner(
     if *state.voice_generation.peek() != generation {
         return Ok(());
     }
-    let media_key = if join.e2ee {
-        if !chat::ensure_group(&s, channel).await.map_err(|e| (false, e))? {
-            return Err((false, t("call.waiting_for_key").into()));
-        }
-        Some(s.mls.borrow().media_key(channel).map_err(|e| (false, e.to_string()))?)
-    } else {
-        None
-    };
+    if !chat::ensure_group(&s, channel).await.map_err(|e| (false, e))? {
+        return Err((true, t("call.waiting_for_key").into()));
+    }
+    let mut changes = s.mls_changes.subscribe();
+    let media_key = s.mls.borrow().media_key(channel).map_err(|_| (false, t("call.waiting_for_key").to_owned()))?;
+    let mut epoch = s.mls.borrow().epoch(channel);
     if *state.voice_generation.peek() != generation {
         return Ok(());
     }
@@ -295,6 +293,28 @@ async fn connect_inner(
         Ok(Ok(())) => {}
         Ok(Err(e)) => state.report(Err(format!("{}: {e}", t("call.mic_unavailable")))),
         Err(_) => state.toast(t("call.mic_unavailable"), true),
+    }
+    // A group change may have completed while connecting or publishing.
+    let active_room = std::sync::Arc::downgrade(&call.room);
+    let sync_key = move |epoch: &mut Option<u64>| {
+        let Some(room) = active_room.upgrade() else { return false };
+        let mls = s.mls.borrow();
+        let latest = mls.epoch(channel);
+        if latest.is_none() {
+            return false;
+        }
+        if latest != *epoch {
+            let Ok(key) = mls.media_key(channel) else { return false };
+            if VoiceCall::update_media_key(&room, key).is_err() {
+                return false;
+            }
+            *epoch = latest;
+        }
+        true
+    };
+    if !sync_key(&mut epoch) {
+        call.leave().await;
+        return Err((false, t("call.waiting_for_key").into()));
     }
     // The AFK channel keeps the microphone off.
     let silenced = *state.muted.peek() || *state.deafened.peek() || state.is_afk_channel(channel);
@@ -356,7 +376,19 @@ async fn connect_inner(
     });
 
     spawn_forever(async move {
-        while let Some(event) = events.recv().await {
+        loop {
+            let event = tokio::select! {
+                changed=changes.changed()=>{
+                    if changed.is_err()||*state.voice_generation.peek()!=generation{break;}
+                    if !sync_key(&mut epoch){
+                        hang_up(state);
+                        state.toast(t("call.waiting_for_key"),true);
+                        break;
+                    }
+                    continue;
+                }
+                event=events.recv()=>{let Some(event)=event else{break};event}
+            };
             if *state.voice_generation.peek() != generation {
                 break;
             }
@@ -404,6 +436,10 @@ async fn connect_inner(
                     if let Some(p) = c.participants.iter_mut().find(|p| p.identity == identity) {
                         p.sharing = sharing;
                     }
+                }
+                CallEvent::UnencryptedTrack => {
+                    drop(call);
+                    state.toast(t("call.unencrypted"), true);
                 }
                 CallEvent::Reconnecting => state.reconnecting.set(true),
                 CallEvent::Reconnected => {

@@ -182,7 +182,7 @@ pub struct Channel {
     pub name: String,
     pub kind: ChannelKind,
     pub position: i32,
-    /// Voice channels can require end-to-end encrypted media.
+    /// Always true on servers from alpha 28. Retained for older clients.
     pub e2ee: bool,
     /// The category it is listed under (guild channels only).
     #[serde(default)]
@@ -321,6 +321,9 @@ pub struct HistoryKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageContent {
     pub body: String,
+    /// Optional multiple-choice poll. Votes use ordinary encrypted reactions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poll: Vec<String>,
     /// An encrypted edit that may only attach a preview to unchanged text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preview_only: bool,

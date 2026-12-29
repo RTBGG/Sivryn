@@ -355,6 +355,29 @@ fn to_frame(img: image::RgbaImage) -> Arc<RgbaFrame> {
     Arc::new(RgbaFrame { width, height, data: img.into_raw() })
 }
 
+/// Bound decoded animation size before retaining frames from the network.
+pub fn check_gif(bytes: &[u8], max_frames: usize, max_pixels: u64) -> Result<(), String> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let invalid = || crate::i18n::t("gif.invalid").to_owned();
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|_| invalid())?;
+    let (w, h) = decoder.dimensions();
+    let area = u64::from(w) * u64::from(h);
+    if area == 0 || area > max_pixels || w > 2048 || h > 2048 {
+        return Err(invalid());
+    }
+    let mut count = 0;
+    for frame in decoder.into_frames() {
+        count += 1;
+        if frame.is_err() || count > max_frames || area * count as u64 > max_pixels {
+            return Err(invalid());
+        }
+    }
+    if count == 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Decodes an image, scaled down to fit `max_w × max_h` (never up).
 /// Animated GIFs keep their frames and timing.
 pub fn decode(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded, String> {

@@ -542,6 +542,22 @@ impl ApiClient {
         self.get("/users/@me/read-states").await
     }
 
+    pub async fn typing(&self, channel: ChannelId, active: bool) -> Result<(), ClientError> {
+        self.put(&format!("/channels/{channel}/typing"), &active).await
+    }
+
+    pub async fn add_emoji(&self, guild: GuildId, name: &str, bytes: Vec<u8>) -> Result<GuildEmoji, ClientError> {
+        let req = self
+            .authed(Method::POST, &format!("/guilds/{guild}/emojis/{name}"))?
+            .header("content-type", "application/octet-stream")
+            .body(bytes);
+        Self::finish(req).await
+    }
+
+    pub async fn delete_emoji(&self, guild: GuildId, id: FileId) -> Result<(), ClientError> {
+        self.delete(&format!("/guilds/{guild}/emojis/{id}")).await
+    }
+
     /// Marks a channel read up to `message`.
     pub async fn ack(&self, channel: ChannelId, message: MessageId) -> Result<(), ClientError> {
         self.put(&format!("/channels/{channel}/read"), &AckRequest { message_id: message }).await

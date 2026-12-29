@@ -17,6 +17,9 @@ use crate::messages::ChatMessage;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
+    Save(ChannelId, MessageId),
+    Unread(ChannelId, MessageId),
+    Thread(ChannelId, MessageId),
     Pin(ChannelId, MessageId, bool),
     Reply(ChannelId, MessageId),
     Edit(ChannelId, MessageId),
@@ -164,6 +167,13 @@ pub fn message_items(
     if !mine {
         items.push(MenuItem::action(t("menu.reply"), Icon::Reply, MenuAction::Reply(channel, msg.id)));
     }
+    items.push(MenuItem::action(t("thread.title"), Icon::Message, MenuAction::Thread(channel, msg.id)));
+    items.push(MenuItem::action(
+        if state.markers.read().saved.contains(&(channel, msg.id)) { t("saved.remove") } else { t("saved.add") },
+        Icon::Bookmark,
+        MenuAction::Save(channel, msg.id),
+    ));
+    items.push(MenuItem::action(t("mark.unread"), Icon::Bell, MenuAction::Unread(channel, msg.id)));
     if can_moderate || state.channel_kind(channel).is_some_and(|k| k.is_private()) {
         let pinned = super::history_view::pinned(state, channel, msg.id);
         items.push(MenuItem::action(
@@ -172,7 +182,7 @@ pub fn message_items(
             MenuAction::Pin(channel, msg.id, !pinned),
         ));
     }
-    if mine && msg.content.is_some() {
+    if mine && msg.content.as_ref().is_some_and(|c| c.poll.is_empty()) {
         items.push(MenuItem::action(t("menu.edit"), Icon::Pencil, MenuAction::Edit(channel, msg.id)));
     }
     if let Some(selected) = blitz_dom::text_selection::selected() {
@@ -472,6 +482,9 @@ pub fn run(mut state: AppState, action: MenuAction) {
     let Some(s) = state.session.cloned() else { return };
     let done = move |result: Result<(), String>| state.report(result);
     match action {
+        MenuAction::Save(ch, id) => super::comfort::bookmark(state, ch, id),
+        MenuAction::Unread(ch, id) => super::comfort::mark_unread(state, ch, id),
+        MenuAction::Thread(ch, id) => state.modal.set(Some(Modal::Thread(ch, id))),
         MenuAction::Pin(channel, id, pin) => super::history_view::set_pin(state, channel, id, pin),
         MenuAction::Reply(channel, message) => super::chat_view::reply_to(state, channel, message),
         MenuAction::Edit(channel, message) => super::chat_view::start_edit(state, channel, message),

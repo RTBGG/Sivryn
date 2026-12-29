@@ -438,6 +438,12 @@ impl<Rend: WindowRenderer> View<Rend> {
                     let meta = self.keyboard_modifiers.state().super_key();
                     let alt = self.keyboard_modifiers.state().alt_key();
 
+                    if (ctrl || meta) && !alt && !self.keyboard_modifiers.state().shift_key()
+                        && key_code == KeyCode::KeyK && !event.repeat && crate::escape::switch_channel() {
+                        self.request_redraw();
+                        return;
+                    }
+
                     // Ctrl/Super keyboard shortcuts
                     if ctrl | meta {
                         match key_code {

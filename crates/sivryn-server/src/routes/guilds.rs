@@ -76,6 +76,7 @@ async fn guild_for(state: &AppState, guild: Guild, user: UserId) -> ApiResult<Gu
         })
         .collect();
     Ok(GuildWithChannels {
+        emojis: super::emojis::list(state, guild.id).await?,
         channels,
         categories,
         permissions: member.as_ref().map_or(Permissions::empty(), |m| m.permissions),
@@ -414,7 +415,7 @@ pub async fn create_channel(
     .bind(guild_id.0)
     .bind(name)
     .bind(req.kind.as_str())
-    .bind(req.e2ee)
+    .bind(true)
     .bind(req.category_id.map(|c| c.0))
     .fetch_one(&state.db)
     .await?;

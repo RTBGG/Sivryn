@@ -17,3 +17,12 @@ pub fn set_escape_handler(handler: impl Fn() -> bool + Send + Sync + 'static) {
 pub(crate) fn escape() -> bool {
     HANDLER.get().is_some_and(|h| h())
 }
+
+// Ctrl+K must also work in voice rooms without a focused input.
+static SWITCH: OnceLock<Handler> = OnceLock::new();
+pub fn set_switch_handler(handler:impl Fn()->bool+Send+Sync+'static) {
+    let _=SWITCH.set(Box::new(handler));
+}
+pub(crate) fn switch_channel()->bool {
+    SWITCH.get().is_some_and(|h|h())
+}

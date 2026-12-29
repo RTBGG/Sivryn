@@ -219,6 +219,17 @@ impl Store {
         sealed.map(|s| self.open_sealed(&format!("kv:{key}"), &s)).transpose()
     }
 
+    pub fn markers(&self) -> Result<crate::ui::comfort::Markers, StoreError> {
+        match self.get("chat-markers")? {
+            None => Ok(Default::default()),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt),
+        }
+    }
+
+    pub fn save_markers(&self, markers: &crate::ui::comfort::Markers) -> Result<(), StoreError> {
+        self.put("chat-markers", &serde_json::to_vec(markers).map_err(|_| StoreError::Corrupt)?)
+    }
+
     pub fn save_draft(&self, channel: ChannelId, draft: Option<&crate::ui::Composer>) -> Result<(), StoreError> {
         let key = format!("draft:{channel}");
         if let Some(draft) = draft {

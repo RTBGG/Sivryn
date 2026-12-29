@@ -105,7 +105,15 @@ pub fn EmojiPicker() -> Element {
     let mut group = use_signal(|| GROUPS[0].0);
     let Some(target) = *state.picker.read() else { return rsx! {} };
 
+    let channel = match target {
+        PickerTarget::Composer(c) | PickerTarget::React(c, _) => c,
+    };
     let q = query.read().clone();
+    let needle = q.trim().trim_matches(':').to_lowercase();
+    let custom = super::custom_emoji::available(state, channel)
+        .into_iter()
+        .filter(|e| e.name.contains(&needle))
+        .collect::<Vec<_>>();
     let results: Vec<emoji::Emoji> =
         if q.trim().is_empty() { emoji::in_group(*group.read()).collect() } else { emoji::search(&q) };
 
@@ -136,8 +144,14 @@ pub fn EmojiPicker() -> Element {
                 }
             }
             div { class: "emoji-grid",
-                if results.is_empty() {
+                if results.is_empty() && custom.is_empty() {
                     div { class: "muted emoji-empty", {t("emoji.none")} }
+                }
+                for e in custom {
+                    div{key:"{e.file_id}",class:"emoji-cell","data-tooltip":":{e.name}:",
+                        onclick:move |_|choose(state,target,&format!(":{}:",e.name)),
+                        super::custom_emoji::Glyph{file:e.file_id,size:28}
+                    }
                 }
                 for e in results {
                     div {

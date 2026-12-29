@@ -47,6 +47,7 @@ pub(super) fn set_pin(mut state: AppState, channel: ChannelId, id: MessageId, pi
 pub(super) fn HistoryButtons(channel: ChannelId) -> Element {
     let mut state = use_context::<AppState>();
     rsx! {
+        IconButton{icon:Icon::Bookmark,size:18,title:t("saved.title"),onclick:move |_|state.modal.set(Some(Modal::Saved(channel)))}
         IconButton{icon:Icon::Pin,size:18,title:t("pins.title"),onclick:move |_|state.modal.set(Some(Modal::History(channel,true)))}
         IconButton{icon:Icon::Search,size:18,title:t("find.title"),onclick:move |_|state.modal.set(Some(Modal::History(channel,false)))}
     }
@@ -56,6 +57,10 @@ type Hit = (ChannelId, MessageId);
 fn matches_text(msg: &ChatMessage, terms: &[&str], label: impl Fn(crate::mentions::Token) -> String) -> bool {
     let Some(content) = &msg.content else { return false };
     let mut text = crate::mentions::plain(&content.body, label);
+    for option in &content.poll {
+        text.push(' ');
+        text.push_str(option);
+    }
     for a in &content.attachments {
         text.push(' ');
         text.push_str(&a.name);
@@ -123,7 +128,7 @@ async fn search(
 }
 
 #[component]
-pub(super) fn HistoryDialog(channel: ChannelId, pins: bool) -> Element {
+pub(super) fn HistoryDialog(channel: ChannelId, pins: bool, #[props(default)] saved: bool) -> Element {
     let mut state = use_context::<AppState>();
     let mut query = use_signal(String::new);
     let mut all = use_signal(|| false);
@@ -142,6 +147,11 @@ pub(super) fn HistoryDialog(channel: ChannelId, pins: bool) -> Element {
     let mut hits = Vec::new();
     if let Some((ch, id)) = *focus.read() {
         hits.push((ch, id));
+    } else if saved {
+        hits = state.markers.read().saved.clone();
+        if hits.is_empty() {
+            hint = Some(t("saved.none"));
+        }
     } else if pins {
         match state.pins.read().get(&channel) {
             None => hint = Some("…"),
@@ -180,12 +190,12 @@ pub(super) fn HistoryDialog(channel: ChannelId, pins: bool) -> Element {
         div{class:"overlay",onclick:move |_|state.modal.set(None),
             div{class:"dialog wide history-dialog",onclick:move |e|e.stop_propagation(),
                 div{class:"dialog-header",
-                    h2{ {if pins{t("pins.title")}else{t("find.title")}} }
+                    h2{ {if pins{t("pins.title")}else if saved{t("saved.title")}else{t("find.title")}} }
                     IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
                 }
                 if focus.read().is_some(){
                     button{class:"button ghost",onclick:move |_|focus.set(None),{t("find.back")}}
-                }else if !pins{
+                }else if !pins&&!saved{
                     div{class:"row",
                         input{class:"input",autofocus:true,placeholder:t("find.title"),value:"{query}",
                             oninput:move |e|{query.set(e.value());limit.set(40);}
@@ -211,6 +221,11 @@ pub(super) fn HistoryDialog(channel: ChannelId, pins: bool) -> Element {
                             div{class:"row",
                                 if focus.read().is_none(){
                                     button{class:"button ghost",onclick:move |_|focus.set(Some((ch,id))),{t("find.context")}}
+                                }
+                                if state.markers.read().saved.contains(&(ch,id)){
+                                    button{class:"button ghost",onclick:move |_|super::comfort::bookmark(state,ch,id),{t("saved.remove")}}
+                                }else if !saved {
+                                    button{class:"button ghost",onclick:move |_|super::comfort::bookmark(state,ch,id),{t("saved.add")}}
                                 }
                                 if ch==channel && (state.channel_kind(ch).is_some_and(|k|k.is_private())||state.channel_permissions(ch).allows(Permissions::MANAGE_MESSAGES)){
                                     if pinned(state,ch,id){

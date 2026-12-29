@@ -8,6 +8,7 @@ use sivryn_client_core::protocol::{ChannelId, MessageId, UserId};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use super::custom_emoji;
 use super::icons::{Icon, Svg};
 use super::media::{AttachmentView, EmbedView};
 use super::widgets::{Avatar, IconButton};
@@ -145,6 +146,9 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
                                             span { "{day_label(msg.created_at)}" }
                                             div { class: "day-line" }
                                         }
+                                    }
+                                    if state.markers.read().unread.get(&channel)==Some(&msg.id){
+                                        div{class:"manual-unread",onclick:move |_|state.mark_read(channel),{t("mark.from_here")}}
                                     }
                                     MessageView {
                                         channel,
@@ -325,7 +329,7 @@ fn MessageView(
                     Svg { icon: Icon::Reply, size: 18 }
                 }
             }
-            if mine && msg.content.is_some() {
+            if mine && msg.content.as_ref().is_some_and(|c|c.poll.is_empty()) {
                 div { class: "msg-action", title: t("menu.edit"), onclick: move |_| start_edit(state, channel, id),
                     Svg { icon: Icon::Pencil, size: 18 }
                 }
@@ -445,7 +449,9 @@ impl ReactionBadge {
                 "data-animation-end": end_key,
                 "data-tooltip": "{tip}",
                 onclick: move |_| toggle_reaction(state, channel, id, emoji.clone()),
-                span { class: "emoji", "{self.emoji}" }
+                if let Some(file)=custom_emoji::lookup(&custom_emoji::available(state,channel),&self.emoji){
+                    custom_emoji::Glyph{file,size:18}
+                }else{ span { class: "emoji", "{self.emoji}" } }
                 span { class: "reaction-count", "{self.users.len()}" }
             }
         }
@@ -512,6 +518,8 @@ fn use_reaction_badges(reactions: &[(String, Vec<UserId>)]) -> Rc<RefCell<Vec<Re
 
 /// Text with clickable links, attachments, previews and reactions.
 fn formatted_body(state: AppState, channel: ChannelId, body: &str, jumbo: bool, edited: bool) -> Element {
+    let list = if body.contains(':') { custom_emoji::available(state, channel) } else { Vec::new() };
+    let jumbo = jumbo || custom_emoji::jumbo(&list, body);
     let blocks = crate::markdown::blocks(body);
     let count = blocks.len();
     let size = if jumbo { "jumbo" } else { "" };
@@ -537,7 +545,7 @@ fn formatted_body(state: AppState, channel: ChannelId, body: &str, jumbo: bool, 
                         }else{
                             for segment in preview::segments(&run.text){
                                 match segment {
-                                    Segment::Text(text)=>rsx!{span{class:"{run.class}","{text}"}},
+                                    Segment::Text(text)=>custom_emoji::render(&list,text,&run.class,jumbo),
                                     Segment::Mention(token)=>{
                                         let label=state.mention_label(state.guild_of(channel),token);
                                         rsx!{span{class:"link mention {run.class}",onclick:move |_|open_mention(state,token),"{label}"}}
@@ -560,7 +568,14 @@ fn formatted_body(state: AppState, channel: ChannelId, body: &str, jumbo: bool, 
 #[component]
 pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
     let state = use_context::<AppState>();
-    let badges = use_reaction_badges(&msg.reactions);
+    let poll_len = msg.content.as_ref().map_or(0, |c| c.poll.len().min(super::discussion::VOTES.len()));
+    let other = msg
+        .reactions
+        .iter()
+        .filter(|(g, _)| !super::discussion::VOTES[..poll_len].contains(&g.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let badges = use_reaction_badges(&other);
     let badges = badges.borrow();
     let Some(content) = msg.content.clone() else {
         return rsx! { div { class: "msg-body locked", {t("chat.locked")} } };
@@ -577,6 +592,7 @@ pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
         } else if msg.edited {
             span { class: "msg-edited", "({t(\"chat.edited\")})" }
         }
+        if poll_len>0{super::discussion::Poll{channel,msg:msg.clone()}}
         if !content.attachments.is_empty() {
             div { class: "attachments",
                 for a in content.attachments.iter() {
@@ -673,6 +689,8 @@ pub fn toggle_reaction(state: AppState, channel: ChannelId, message: MessageId, 
         .peek()
         .get(&channel)
         .and_then(|l| l.iter().find(|m| m.id == message))
+        .cloned()
+        .or_else(|| s.store.context(channel, message, 0).ok()?.pop())
         .is_some_and(|m| m.reactions.iter().any(|(e, users)| *e == emoji && users.contains(&me)));
     spawn_forever(async move {
         match chat::react(&s, channel, message, &emoji, remove).await {
@@ -694,7 +712,7 @@ pub fn delete(mut state: AppState, channel: ChannelId, message: MessageId) {
     });
 }
 
-fn add_files(mut state: AppState, channel: ChannelId, files: Vec<PendingFile>) {
+pub(super) fn add_files(mut state: AppState, channel: ChannelId, files: Vec<PendingFile>) {
     if files.is_empty() {
         return;
     }
@@ -801,7 +819,7 @@ fn last_own_message(state: AppState, channel: ChannelId) -> Option<MessageId> {
         .get(&channel)?
         .iter()
         .rev()
-        .find(|m| !m.leaving && m.author == me && m.content.is_some())
+        .find(|m| !m.leaving && m.author == me && m.content.as_ref().is_some_and(|c| c.poll.is_empty()))
         .map(|m| m.id)
 }
 
@@ -828,6 +846,7 @@ struct Suggestion {
 enum SuggestionKind {
     Mention(crate::mentions::Token, bool),
     Emoji(&'static str),
+    Custom(sivryn_client_core::protocol::FileId),
 }
 
 fn suggestions(state: AppState, channel: ChannelId, draft: &str) -> Vec<Suggestion> {
@@ -836,17 +855,21 @@ fn suggestions(state: AppState, channel: ChannelId, draft: &str) -> Vec<Suggesti
         return vec![];
     }
     if let Some((typed, _)) = emoji::query(draft) {
-        return emoji::search(typed)
-            .into_iter()
-            .take(6)
-            .filter_map(|entry| {
-                Some(Suggestion {
-                    label: format!(":{}:", emoji::shortcode(entry.emoji)?),
-                    detail: String::new(),
-                    kind: SuggestionKind::Emoji(entry.emoji),
-                })
+        let custom = custom_emoji::available(state, channel);
+        let needle = typed.to_ascii_lowercase();
+        let server = custom.into_iter().filter(|e| e.name.contains(&needle)).map(|e| Suggestion {
+            label: format!(":{}:", e.name),
+            detail: t("custom.title").into(),
+            kind: SuggestionKind::Custom(e.file_id),
+        });
+        let standard = emoji::search(typed).into_iter().filter_map(|entry| {
+            Some(Suggestion {
+                label: format!(":{}:", emoji::shortcode(entry.emoji)?),
+                detail: String::new(),
+                kind: SuggestionKind::Emoji(entry.emoji),
             })
-            .collect();
+        });
+        return server.chain(standard).take(6).collect();
     }
     let Some((trigger, typed, _)) = crate::mentions::query(draft) else { return Vec::new() };
     let typed = typed.to_lowercase();
@@ -902,6 +925,10 @@ fn pick_suggestion(mut state: AppState, channel: ChannelId, suggestion: &Suggest
     let mut all = state.composer.write();
     let c = all.entry(channel).or_default();
     match suggestion.kind {
+        SuggestionKind::Custom(_) => {
+            let Some((_, start)) = emoji::query(&c.draft) else { return };
+            c.draft.replace_range(start.., &suggestion.label);
+        }
         SuggestionKind::Emoji(glyph) => {
             let Some((_, start)) = emoji::query(&c.draft) else { return };
             c.draft.replace_range(start.., glyph);
@@ -927,6 +954,7 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
     let composer = state.composer.read().get(&channel).cloned().unwrap_or_default();
     // Escape dismisses suggestions until the draft changes.
     let mut selected = use_signal(|| 0usize);
+    let last_typing = use_signal(|| None::<std::time::Instant>);
     let mut dismissed = use_signal(|| None::<String>);
     let found = if dismissed.read().as_deref() == Some(composer.draft.as_str()) {
         Vec::new()
@@ -947,6 +975,16 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
             .get(&channel)
             .and_then(|l| l.iter().find(|m| m.id == id))
             .map(|m| state.display_name_in(state.guild_of(channel), m.author))
+            .or_else(|| {
+                state
+                    .session
+                    .peek()
+                    .as_ref()?
+                    .store
+                    .record(id)
+                    .ok()?
+                    .map(|m| state.display_name_in(state.guild_of(channel), m.author))
+            })
     });
     let drag = *state.drag_over.read();
     let mut cancel = move || {
@@ -964,6 +1002,7 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
 
     rsx! {
         div { class: "composer-wrap",
+            super::comfort::TypingLine{channel}
             if let Some(name) = reply_name {
                 div { class: "composer-bar",
                     span { "{t(\"chat.replying_to\")} " strong { "{name}" } }
@@ -1021,6 +1060,7 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                                 }
                             },
                             match sug.kind {
+                                SuggestionKind::Custom(file)=>rsx!{span{"data-tooltip":"{sug.label}",custom_emoji::Glyph{file,size:24}}},
                                 SuggestionKind::Emoji(glyph) => rsx! { span { class: "mention-icon emoji", "{glyph}" } },
                                 SuggestionKind::Mention(crate::mentions::Token::User(id), _) => rsx! {
                                     Avatar { name: sug.label[1..].to_string(), id: Some(id), size: 24 }
@@ -1065,6 +1105,7 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                             // Replacing a textarea value moves the caret to the end in Blitz.
                             // Leave mid-text edits alone until sending.
                             let draft = if text.ends_with(':') { emoji::expand(&text) } else { text };
+                            super::comfort::typing(state,channel,last_typing,!draft.trim().is_empty());
                             state.composer.write().entry(channel).or_default().draft = draft;
                             state.save_draft(channel);
                             selected.set(0);
@@ -1093,6 +1134,7 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                             Key::Enter if !e.modifiers().shift() => {
                                 // Sent, not a new line in the box.
                                 e.prevent_default();
+                                super::comfort::typing(state,channel,last_typing,false);
                                 send(state, channel);
                             }
                             Key::Escape => cancel(),
@@ -1106,10 +1148,14 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                         },
                     }
                 }
+                if composer.editing.is_none(){
+                    div{class:"composer-button",title:t("poll.new"),onclick:move |_|state.modal.set(Some(Modal::Poll(channel))),Svg{icon:Icon::Poll,size:18}}
+                    div{class:"composer-button gif-open",title:t("gif.title"),onclick:move |_|state.modal.set(Some(Modal::Gifs(channel))),"GIF"}
+                }
                 div { class: "composer-button", title: t("emoji.title"), onclick: move |_| emoji_picker::open_for_composer(state, channel),
                     Svg { icon: Icon::Smile, size: 20 }
                 }
-                div { class: "send-button", onclick: move |_| send(state, channel), Svg { icon: Icon::Send, size: 18 } }
+                div { class: "send-button", onclick: move |_| {super::comfort::typing(state,channel,last_typing,false);send(state, channel);}, Svg { icon: Icon::Send, size: 18 } }
             }
         }
     }
@@ -1464,6 +1510,8 @@ mod tests {
             rsx! {
                 style { {super::super::STYLE} }
                 if let Some(channel) = channel { ChatView { channel } }
+                if let Some(Modal::Switcher)=*state.modal.read(){super::super::comfort::Switcher{}}
+                if let Some(Modal::Gifs(ch))=*state.modal.read(){super::super::gifs::GifSearch{channel:ch}}
                 if let Some(Modal::History(ch,pins))=*state.modal.read(){
                     super::super::history_view::HistoryDialog{channel:ch,pins}
                 }
@@ -1500,6 +1548,44 @@ mod tests {
         })
         .await
         .expect("chat did not reach expected state");
+    }
+
+    #[tokio::test]
+    async fn native_poll_emoji_and_personal_markers() {
+        use super::super::comfort;
+        use blitz_dom::Document;
+        use sivryn_client_core::protocol::{FileId, api::GuildEmoji};
+        let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
+        state.guilds.write()[0].emojis.push(GuildEmoji { name: "cat_wave".into(), file_id: FileId::new() });
+        let content = MessageContent {
+            body: "Test :cat_wave:".into(),
+            poll: vec!["One".into(), "Two".into()],
+            ..Default::default()
+        };
+        let msg = chat::send(&s, channel, content, MessageKind::Message, None).await.unwrap();
+        let id = msg.id;
+        state.on_new_records(&s, channel, vec![msg], Delivery::History);
+        comfort::bookmark(state, channel, id);
+        comfort::mark_unread(state, channel, id);
+        let saved = s.store.markers().unwrap();
+        assert_eq!(saved.saved, vec![(channel, id)]);
+        assert_eq!(saved.unread[&channel], id);
+        assert!(last_own_message(state, channel).is_none());
+        while doc.poll(None) {}
+        doc.resolve(0.1);
+        for selector in [".manual-unread", ".poll-option", ".guild-inline[data-tooltip=':cat_wave:']", ".typing-line"] {
+            assert!(doc.query_selector(selector).unwrap().is_some(), "{selector}");
+        }
+        comfort::bookmark(state, channel, id);
+        assert!(s.store.markers().unwrap().saved.is_empty());
+        state.modal.set(Some(Modal::Switcher));
+        while doc.poll(None) {}
+        doc.resolve(0.2);
+        assert!(doc.query_selector(".switcher input").unwrap().is_some());
+        state.modal.set(Some(Modal::Gifs(channel)));
+        while doc.poll(None) {}
+        doc.resolve(0.3);
+        assert!(doc.query_selector(".history-dialog input").unwrap().is_some());
     }
 
     #[tokio::test]

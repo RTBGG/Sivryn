@@ -3,6 +3,35 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.28
+
+### Calls and screen sharing
+
+- Voice, camera, screen video and shared audio always use end-to-end encryption,
+  including in direct and group calls. The client waits for the channel's MLS
+  key and blocks unencrypted tracks. Active calls refresh their media key when
+  the MLS epoch changes.
+- Encrypted AV1 screen sharing works through LiveKit with NVENC and software
+  encoding. The transport preserves AV1 packet boundaries and keyframe markers.
+  Older viewers trigger negotiation of a compatible codec such as H.264 or VP8.
+- Upgrade the server and all clients together. The server migrates existing
+  channels to encrypted media. Rejoin active calls after updating. AV1 requires
+  Alpha 28 or newer on both ends. Signaling and participant metadata remain
+  visible to the service.
+
+### Chat
+
+- Add static or animated server emojis in server settings with Manage Server.
+  Use them in messages and reactions with the picker or type `:name:`.
+- Search GIFs explicitly through Openverse. The search term goes to Openverse
+  and previews load from Wikimedia Commons. Pick a GIF to attach it to the
+  draft and send it as an encrypted file.
+- Create multiple-choice polls with visible votes and follow reply threads in
+  the available chat history. Typing indicators expire automatically.
+- Press Ctrl+K to switch channels or direct messages. Save messages privately
+  or mark them unread from the context menu. Both are stored on this device.
+- Server emojis and typing indicators require the Alpha 28 server.
+
 ## v0.1.0-alpha.27
 
 ### Chat

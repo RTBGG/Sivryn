@@ -22,8 +22,11 @@ server under your own domain with a single `docker compose up`.
   for AV1 and H.264 on supported Windows PCs) and adapts to changes
   in upload capacity. Click the connection status in a call to inspect network quality,
   audio bitrate and the actual video streams.
-- **End-to-end encryption.** Text channels use MLS (RFC 9420). Voice and video can be
-  E2EE per channel, with keys derived from the same MLS group and rotated on every join or leave.
+- **End-to-end encryption.** Text channels use MLS (RFC 9420). Voice, camera, screen
+  video and shared audio require an MLS media key. Keys change with the channel's
+  MLS epoch. Signaling and participant metadata are visible to the service.
+  Upgrade server and clients to Alpha 28 together and rejoin existing calls.
+  Encrypted AV1 requires Alpha 28 or later on all endpoints.
   Servers can let new members read earlier messages through history keys that only travel
   inside MLS.
 - **Chat history.** Search locally decrypted messages and file names from one or
@@ -33,6 +36,13 @@ server under your own domain with a single `docker compose up`.
   Right-click a message to pin it. Shared pins require server 0.1.0-alpha.27
   or later and Manage Messages in guild channels. The server stores pin metadata
   and the original encrypted messages. A pin grants no additional decryption keys.
+- **Chat tools.** Ctrl+K searches channels and DMs. Save messages or mark them
+  unread on this device, view reply threads, create polls and see who is typing.
+  Server administrators can add custom emoji images, visible to guild members.
+  Typing events carry a user, channel and active flag. Server emojis and typing
+  require server Alpha 28 or later. GIF search sends submitted queries to
+  Openverse and requests previews from Wikimedia Commons. Selected GIFs go
+  into the draft and use the encrypted attachment path.
 - **At home on Windows.** Notification area icon with status and speaking indicator, call
   buttons in the taskbar preview, starting with Windows and closing to the notification area.
 - **Familiar model:** servers (guilds) with categories, text and voice channels (voice channels
@@ -205,7 +215,7 @@ key in `apps/desktop/src/updater.rs`. The private key (PEM) lives in the reposit
 
 The GHCR package is private after its first push. Make it public once under
 *Package settings → Change visibility* so servers can pull it without logging in. Until there is
-a non-pre-release, set `SIVRYN_VERSION` (e.g. `0.1.0-alpha.27`) in `deploy/.env` or let compose
+a non-pre-release, set `SIVRYN_VERSION` (e.g. `0.1.0-alpha.28`) in `deploy/.env` or let compose
 build the image itself.
 
 ## Roadmap

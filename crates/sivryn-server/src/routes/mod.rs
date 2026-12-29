@@ -6,6 +6,7 @@ use crate::AppState;
 
 mod auth;
 mod dms;
+mod emojis;
 mod files;
 mod friends;
 mod guilds;
@@ -96,6 +97,11 @@ pub fn api(max_upload_bytes: u64) -> Router<AppState> {
         .route("/channels/{channel_id}/read", put(users::ack))
         .route("/channels/{channel_id}/mute", put(users::mute).delete(users::unmute))
         .route("/channels/{channel_id}/members", get(guilds::channel_members))
+        .route(
+            "/guilds/{guild_id}/emojis/{key}",
+            post(emojis::create).delete(emojis::remove).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route("/channels/{channel_id}/typing", put(messages::typing))
         .route("/channels/{channel_id}/pins", get(messages::pins))
         .route(
             "/channels/{channel_id}/pins/{message_id}",

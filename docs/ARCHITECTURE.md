@@ -86,9 +86,14 @@ puts screen sharing quality first, then easy self-hosting, then everything else.
 5. **Receive**: decoded frames → RGBA → `watch` channel (latest frame only, no lag build-up)
    → `VideoSurface` uploads to a wgpu texture and draws it letterboxed into the canvas.
 
-**Still to verify on real hardware:** that libwebrtc actually picks the hardware AV1 encoder
-when one is detected (otherwise it silently falls back to software AV1, which is
-CPU-intensive at 1440p60), plus end-to-end latency and quality against Discord.
+Encrypted AV1 requires the `sivryn.video.decoders.v2` participant attribute.
+For legacy peers the advertised decoder list omits AV1. The WebRTC binding
+wraps the opaque encrypted access unit in sized AV1 OBUs, including routing
+markers for the RTP packetizer and LiveKit keyframe detection. It removes
+this envelope before handing the frame to the original decryptor. The SDK
+handles frame authentication and encryption. See `vendor/SIVRYN-PATCHES.md`.
+The opt-in LiveKit test in `screen/live_test.rs` exercises codec switches,
+key changes, NVENC where available and software fallback.
 
 ## End-to-end encryption
 
@@ -102,8 +107,15 @@ CPU-intensive at 1440p60), plus end-to-end latency and quality against Discord.
   are encrypted messages of their own kind; files are encrypted with a per-file key carried in
   the message.
 - Voice and video E2EE: `media_key = MLS-Exporter("sivryn media e2ee v1", channel_id, 32)`
-  feeds LiveKit's frame encryption (AES-GCM). A new epoch (someone joins or leaves) means a
-  new key.
+  feeds LiveKit's frame encryption (AES-GCM) for every call, including DMs,
+  camera, screen video and shared audio. The client requires a key even with
+  legacy server settings. New MLS epochs replace the active shared key in slot
+  zero, including after local membership commits. Group membership controls
+  key access. Joining or leaving the call alone does not change the MLS group.
+- Signaling, participant attributes, typing events and pin IDs are service
+  metadata. Guild emoji images are guild assets. Messages, polls, replies and
+  votes are encrypted. Bookmarks and unread markers stay in the local account
+  store. Explicit GIF searches contact Openverse and Wikimedia Commons.
 
 **Client state:** each device's MLS state (identity, signing key, groups, unused key
 packages) is exported after every change into an encrypted SQLite database, next to the

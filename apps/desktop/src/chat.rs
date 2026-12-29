@@ -544,19 +544,20 @@ pub(crate) mod tests {
         bob.api.accept_invite(&code).await.unwrap();
 
         let connect = async |s: &Session| {
-            let join = s.api.join_voice(channel).await.unwrap();
-            let key = if join.e2ee {
-                assert!(ensure_group(s, channel).await.unwrap());
-                Some(s.mls.borrow().media_key(channel).unwrap())
-            } else {
-                None
-            };
+            let mut join = s.api.join_voice(channel).await.unwrap();
+            assert!(join.e2ee);
+            // Even a legacy server flag must not disable media encryption.
+            join.e2ee = false;
+            assert!(ensure_group(s, channel).await.unwrap());
+            let key = s.mls.borrow().media_key(channel).unwrap();
             let engine = AudioEngine::new(AudioConfig { sounds: false, ..Default::default() });
             VoiceCall::join(&join, key, engine).await.unwrap()
         };
         tokio::time::timeout(Duration::from_secs(30), async {
             let (first, mut events) = connect(&alice).await;
             let (second, _) = connect(&bob).await;
+            assert!(first.room.e2ee_manager().enabled() && second.room.e2ee_manager().enabled());
+            assert!(alice.mls.borrow().media_key(channel).unwrap() == bob.mls.borrow().media_key(channel).unwrap());
             let expected = bob.user.id.to_string();
             loop {
                 if let CallEvent::ParticipantJoined { identity, .. } = events.recv().await.unwrap() {

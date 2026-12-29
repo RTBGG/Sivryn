@@ -912,6 +912,7 @@ fn AboutPage() -> Element {
             div { class: "info-label", "Media Foundation" }
             div { {yes_no(media_foundation_available())} }
         }
+        p { class: "muted", {t("about.encrypted_codecs")} }
         p { class: "muted", {t("about.links")} }
         p {
             span { class: "link mono", onclick: move |_| crate::files::open_link("https://github.com/RTBGG/Sivryn"), "github.com/RTBGG/Sivryn" }

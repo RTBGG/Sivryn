@@ -163,6 +163,7 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
 - `src/escape.rs`, `src/window.rs`: Escape goes to an app handler first
   (`blitz_shell::escape::set_escape_handler`). Key events only reach the focused element, so
   overlays without a focused child (image viewer, settings) never saw Escape.
+  Ctrl+K also goes to a window handler to switch channels without a focused input.
 - `src/window.rs` (`View::redraw`): nothing is drawn while the window is minimized. Its size is
   0×0 then, and drawing to the surface panicked ("failed to get surface texture: Outdated"),
   which closed the app on minimize.
@@ -204,3 +205,19 @@ audio processing used for echo cancellation and automatic gain.
 The 11 MB of test audio in `sonora-agc2/tests/` is left out; the crate's own tests aren't run here.
 
 Drop a patch once Sivryn moves to a release that covers it.
+
+## webrtc-sys 0.4.1
+
+Source [LiveKit Rust SDK](https://github.com/livekit/rust-sdks), crates.io
+`webrtc-sys` 0.4.1 (Apache-2.0, see LICENSE-APACHE and NOTICE.md). Upstream
+sources retain the build inputs for all platforms. Trailing whitespace is trimmed.
+
+- `src/frame_cryptor.cpp` wraps the video transformer's RTP-facing side.
+  Audio and non-AV1 video continue through the existing transformer.
+- `src/packet_trailer_av1.cpp` and `include/livekit/packet_trailer_av1.h`
+  add and validate a transport envelope for encrypted AV1. WebRTC expects a
+  sequence OBU for RTP's N bit. LiveKit's [keyframe detector](https://github.com/livekit/mediatransportutil/blob/master/pkg/codec/keyframe.go)
+  also reads the first bits of the frame OBU. Set both markers explicitly and
+  remove them before handing the original payload to LiveKit. This is a Sivryn
+  transport convention negotiated through decoder attributes. Keep compatibility
+  in mind when upgrading to a future SDK with native encrypted AV1 support.

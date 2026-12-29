@@ -45,6 +45,7 @@ pub enum CallEvent {
         identity: String,
         deafened: bool,
     },
+    UnencryptedTrack,
     Reconnecting,
     Reconnected,
     Disconnected {
@@ -93,42 +94,52 @@ pub struct VoiceCall {
     pub room: Arc<Room>,
     mic: Option<LocalAudioTrack>,
     engine: AudioEngine,
-    key_provider: Option<KeyProvider>,
     /// Opus bitrate for the microphone, set by the guild.
     audio_bitrate: u32,
 }
 
+pub(crate) fn require_encrypted(room: &Room) -> Result<(), MediaError> {
+    let manager = room.e2ee_manager();
+    if manager.enabled() && manager.encryption_type() == EncryptionType::Gcm {
+        Ok(())
+    } else {
+        Err(MediaError::Encryption)
+    }
+}
+
+pub(crate) fn encrypted_options(key: Vec<u8>) -> Result<RoomOptions, MediaError> {
+    if key.len() != 32 {
+        return Err(MediaError::Encryption);
+    }
+    let provider = KeyProvider::with_shared_key(KeyProviderOptions::default(), key);
+    if provider.get_shared_key(0).is_none() {
+        return Err(MediaError::Encryption);
+    }
+    let mut options = RoomOptions::default();
+    options.encryption = Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider: provider });
+    Ok(options)
+}
+
 impl VoiceCall {
-    /// Connects to the channel's room. `media_key` comes from the channel's
-    /// MLS group (`MlsDevice::media_key`) and enables frame encryption.
+    /// Every call requires the MLS media key, even when a legacy server
+    /// advertises an unencrypted channel.
     pub async fn join(
         join: &VoiceJoinResponse,
-        media_key: Option<Vec<u8>>,
+        media_key: Vec<u8>,
         engine: AudioEngine,
     ) -> Result<(Self, mpsc::UnboundedReceiver<CallEvent>), MediaError> {
-        let key_provider = match (join.e2ee, media_key) {
-            (true, Some(key)) => Some(KeyProvider::with_shared_key(KeyProviderOptions::default(), key)),
-            (true, None) => {
-                return Err(MediaError::Audio("channel requires E2EE but no media key is available".into()));
-            }
-            (false, _) => None,
-        };
+        let mut options = encrypted_options(media_key)?;
 
-        let mut options = RoomOptions::default();
         options.auto_subscribe = true;
         // Adaptive stream picks layers from the size of the rendering element,
         // which this client doesn't report, so it would stick to the lowest
         // quality. The SFU's bandwidth estimation still adapts per viewer.
         options.adaptive_stream = false;
         options.dynacast = true;
-        options.encryption =
-            key_provider.clone().map(|key_provider| E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider });
-
         let (room, mut room_events) = Room::connect(&join.livekit_url, &join.token, options).await?;
         let room = Arc::new(room);
-        if key_provider.is_some() {
-            room.e2ee_manager().set_enabled(true);
-        }
+        require_encrypted(&room)?;
+        room.e2ee_manager().key_provider().ok_or(MediaError::Encryption)?;
         tokio::spawn(crate::codec::announce(room.clone()));
         engine.set_in_call(true);
         engine.play(Sound::Join);
@@ -168,6 +179,12 @@ impl VoiceCall {
                     RoomEvent::ParticipantDisconnected(p) => {
                         engine.play(Sound::Leave);
                         CallEvent::ParticipantLeft { identity: p.identity().to_string() }
+                    }
+                    RoomEvent::TrackSubscribed { publication, .. }
+                        if publication.encryption_type() != EncryptionType::Gcm =>
+                    {
+                        publication.set_subscribed(false);
+                        CallEvent::UnencryptedTrack
                     }
                     RoomEvent::TrackSubscribed { track: RemoteTrack::Video(video), publication, participant } => {
                         CallEvent::VideoAdded(spawn_feed(
@@ -243,12 +260,13 @@ impl VoiceCall {
             }
         });
 
-        Ok((Self { room, mic: None, engine, key_provider, audio_bitrate: join.audio_bitrate }, rx))
+        Ok((Self { room, mic: None, engine, audio_bitrate: join.audio_bitrate }, rx))
     }
 
     /// Publishes the microphone through Sivryn's audio engine (noise filter,
     /// echo cancellation, voice activity or push-to-talk).
     pub async fn enable_microphone(&mut self) -> Result<(), MediaError> {
+        require_encrypted(&self.room)?;
         if self.mic.is_some() {
             return Ok(());
         }
@@ -296,13 +314,15 @@ impl VoiceCall {
         self.room.local_participant().identity().to_string()
     }
 
-    /// Rotates the frame encryption key after an MLS epoch change.
-    pub fn update_media_key(&self, key: Vec<u8>, epoch: u64) {
-        if let Some(provider) = &self.key_provider {
-            // Key indices wrap; LiveKit keeps a small window of recent keys so
-            // in-flight frames from the previous epoch still decrypt.
-            provider.set_shared_key(key, (epoch % 16) as i32);
+    /// New LiveKit tracks and late joiners start with slot zero. Replace that
+    /// active slot for all tracks when MLS exports a fresh group secret.
+    pub fn update_media_key(room: &Room, key: Vec<u8>) -> Result<(), MediaError> {
+        require_encrypted(room)?;
+        let provider = room.e2ee_manager().key_provider().ok_or(MediaError::Encryption)?;
+        if key.len() != 32 || !provider.set_shared_key(key, 0) {
+            return Err(MediaError::Encryption);
         }
+        Ok(())
     }
 
     /// Changes the microphone bitrate; a published microphone is published
@@ -331,5 +351,12 @@ impl VoiceCall {
             Ok(Err(e)) => tracing::warn!(error = %e, "error while leaving call"),
             Err(_) => tracing::warn!("timed out closing voice room"),
         }
+    }
+}
+
+#[test]
+fn media_encryption_requires_an_mls_export() {
+    for size in [0, 16, 31, 33] {
+        assert!(matches!(encrypted_options(vec![42; size]), Err(MediaError::Encryption)));
     }
 }

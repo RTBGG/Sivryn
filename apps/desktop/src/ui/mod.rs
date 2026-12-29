@@ -34,11 +34,15 @@ mod call;
 mod call_stats;
 mod channels;
 mod chat_view;
+pub(crate) mod comfort;
 mod crop;
+mod custom_emoji;
 mod desktop;
+mod discussion;
 mod dnd;
 mod emoji_picker;
 mod fullscreen;
+mod gifs;
 mod guild_settings;
 mod history_view;
 mod home;
@@ -112,6 +116,11 @@ pub struct CallState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Modal {
+    Switcher,
+    Saved(ChannelId),
+    Thread(ChannelId, MessageId),
+    Poll(ChannelId),
+    Gifs(ChannelId),
     History(ChannelId, bool),
     CreateGuild,
     JoinGuild,
@@ -270,6 +279,9 @@ pub struct AppState {
     outbox: Signal<Vec<outbox::Pending>>,
     /// Channels whose MLS group this device is in.
     pub groups_ready: Signal<HashSet<ChannelId>>,
+    /// Local bookmarks and manually unread messages.
+    pub markers: Signal<comfort::Markers>,
+    pub typing: Signal<comfort::Typing>,
     /// New messages per channel since you last read it.
     pub unread: Signal<HashMap<ChannelId, u32>>,
     /// The newest message acknowledged per channel (so it's sent once).
@@ -387,7 +399,12 @@ impl AppState {
         if self.is_muted(channel) {
             return 0;
         }
-        self.unread.read().get(&channel).copied().unwrap_or(0)
+        self.unread
+            .read()
+            .get(&channel)
+            .copied()
+            .unwrap_or(0)
+            .max(u32::from(self.markers.read().unread.contains_key(&channel)))
     }
 
     pub fn guild_unread(&self, guild: GuildId) -> u32 {
@@ -410,6 +427,11 @@ impl AppState {
 
     /// Marks a channel read here and on the server (up to its newest message).
     pub fn mark_read(mut self, channel: ChannelId) {
+        if self.markers.peek().unread.contains_key(&channel) {
+            comfort::change(self, |m| {
+                m.unread.remove(&channel);
+            });
+        }
         self.unread.write().remove(&channel);
         let Some(s) = self.session.cloned() else { return };
         let newest = self.messages.peek().get(&channel).and_then(|l| l.last().map(|m| m.id));
@@ -805,6 +827,16 @@ impl AppState {
     /// Both the HTTP response and the gateway confirm our own deletes. The
     /// first confirmation starts a single exit, the other must not cut it short.
     fn on_message_deleted(mut self, channel: ChannelId, message: MessageId) {
+        if self.markers.peek().saved.contains(&(channel, message))
+            || self.markers.peek().unread.get(&channel) == Some(&message)
+        {
+            comfort::change(self, |m| {
+                m.saved.retain(|item| *item != (channel, message));
+                if m.unread.get(&channel) == Some(&message) {
+                    m.unread.remove(&channel);
+                }
+            });
+        }
         if self.pins.peek().get(&channel).and_then(Option::as_ref).is_some_and(|ids| ids.contains(&message)) {
             if let Some(Some(ids)) = self.pins.write().get_mut(&channel) {
                 ids.retain(|id| *id != message);
@@ -953,6 +985,9 @@ impl AppState {
         match event {
             Event::MessageCreate { message } => {
                 let channel = message.channel_id;
+                if message.kind == MessageKind::Message {
+                    comfort::received_typing(self, channel, message.author_id, false);
+                }
                 outbox::confirm(self, s, &message);
                 if message.sender_device_id != s.device_id && s.store.record(message.id).ok().flatten().is_some() {
                     return;
@@ -984,6 +1019,9 @@ impl AppState {
                     self.dms.write().insert(0, dm);
                 }
             }
+            Event::Typing { channel_id, user_id, active } => {
+                comfort::received_typing(self, channel_id, user_id, active)
+            }
             Event::ChannelPinsChanged { channel_id } => {
                 if self.pins.peek().contains_key(&channel_id) || *self.channel.peek() == Some(channel_id) {
                     *self.pin_revision.write() += 1;
@@ -994,9 +1032,7 @@ impl AppState {
                 self.on_message_deleted(channel_id, message_id);
             }
             Event::MlsCommit { channel_id, commit, .. } => {
-                if let Some(epoch) = chat::apply_commit(s, channel_id, &commit) {
-                    self.on_epoch_change(s, channel_id, epoch);
-                }
+                chat::apply_commit(s, channel_id, &commit);
             }
             Event::MlsWelcome { .. } => match chat::accept_welcomes(s).await {
                 Ok(joined) => {
@@ -1163,6 +1199,10 @@ impl AppState {
             call::hang_up(self);
         }
         self.outbox.write().retain(|p| p.channel != channel);
+        comfort::change(self, |m| {
+            m.saved.retain(|(ch, _)| *ch != channel);
+            m.unread.remove(&channel);
+        });
         self.pins.write().remove(&channel);
         self.composer.write().remove(&channel);
         self.save_draft(channel);
@@ -1183,15 +1223,6 @@ impl AppState {
         }
     }
 
-    /// A new MLS epoch means a new media key for E2EE calls.
-    fn on_epoch_change(&self, s: &Session, channel: ChannelId, epoch: u64) {
-        let call = self.call.read();
-        let Some(call) = call.as_ref().filter(|c| c.channel == channel && c.join.e2ee) else { return };
-        if let (Ok(key), Some(vc)) = (s.mls.borrow().media_key(channel), call.call.borrow().as_ref()) {
-            vc.update_media_key(key, epoch);
-        }
-    }
-
     /// Called after a successful login or token restore.
     pub fn signed_in(mut self, session: Session) {
         let account = session.account();
@@ -1202,6 +1233,7 @@ impl AppState {
             s.last_instance = Some(instance);
             s.last_username = Some(username);
         });
+        self.markers.set(session.store.markers().unwrap_or_default());
         self.session.set(Some(session));
         // Outlives the login screen, which unmounts now.
         let task = spawn_forever(self.run_gateway());
@@ -1245,6 +1277,8 @@ impl AppState {
         self.composer.set(HashMap::new());
         self.pins.set(HashMap::new());
         self.groups_ready.set(HashSet::new());
+        self.markers.set(Default::default());
+        self.typing.set(Default::default());
         self.unread.set(HashMap::new());
         self.voice.set(HashMap::new());
         self.modal.set(None);
@@ -1388,6 +1422,8 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             composer: root(HashMap::new()),
             outbox: root(Vec::new()),
             groups_ready: root(HashSet::new()),
+            markers: root(Default::default()),
+            typing: root(Default::default()),
             unread: root(HashMap::new()),
             acked: root(HashMap::new()),
             mutes: root(HashMap::new()),
@@ -1424,7 +1460,7 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
 
 #[component]
 pub fn App() -> Element {
-    let state = use_app_state(Settings::load);
+    let mut state = use_app_state(Settings::load);
     use_context_provider(|| state);
     let emoji_tip = emoji_picker::use_tooltip();
 
@@ -1464,6 +1500,21 @@ pub fn App() -> Element {
         spawn_forever(async move {
             while let Some(event) = drops.recv().await {
                 chat_view::handle_file_drop(state, event);
+            }
+        });
+
+        let (jump_tx, mut jumps) = tokio::sync::mpsc::unbounded_channel();
+        blitz_shell::escape::set_switch_handler(move || {
+            !ESCAPABLE.load(std::sync::atomic::Ordering::Relaxed)
+                && !settings_view::RECORDING_KEY.load(std::sync::atomic::Ordering::Relaxed)
+                && jump_tx.send(()).is_ok()
+        });
+        spawn_forever(async move {
+            while jumps.recv().await.is_some() {
+                if state.session.peek().is_some() && state.modal.peek().is_none() {
+                    state.picker.set(None);
+                    state.modal.set(Some(Modal::Switcher));
+                }
             }
         });
 

@@ -100,6 +100,7 @@ impl CameraShare {
         quality: CameraQuality,
         limits: &CameraLimits,
     ) -> Result<Self, MediaError> {
+        crate::call::require_encrypted(&room)?;
         if !crate::media_foundation_available() {
             return Err(MediaError::NoMediaFoundation);
         }

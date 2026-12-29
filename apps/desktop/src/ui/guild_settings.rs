@@ -15,6 +15,7 @@ use crate::i18n::t;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Overview,
+    Emojis,
     Roles,
     Bans,
 }
@@ -53,6 +54,12 @@ pub fn GuildSettings(guild: GuildId) -> Element {
                         span { {t("guild.overview")} }
                     }
                 }
+                if can_manage {
+                    div { class: if current == Page::Emojis { "nav-item active" } else { "nav-item" }, onclick: move |_| page.set(Page::Emojis),
+                        Svg { icon: Icon::Smile, size: 18 }
+                        span { {t("custom.title")} }
+                    }
+                }
                 if can_roles {
                     div { class: if current == Page::Roles { "nav-item active" } else { "nav-item" }, onclick: move |_| page.set(Page::Roles),
                         Svg { icon: Icon::Shield, size: 18 }
@@ -72,6 +79,7 @@ pub fn GuildSettings(guild: GuildId) -> Element {
                     div { class: "settings-content",
                         match p {
                             Page::Overview => rsx! { Overview { guild } },
+                            Page::Emojis=>rsx!{super::custom_emoji::Manage{guild}},
                             Page::Roles => rsx! { super::roles::RolesPage { guild } },
                             Page::Bans => rsx! { Bans { guild } },
                         }

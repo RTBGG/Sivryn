@@ -270,3 +270,20 @@ pub async fn set_pin(
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// Transient presence only. No draft or message content crosses this route.
+pub async fn typing(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(channel_id): Path<ChannelId>,
+    Json(active): Json<bool>,
+) -> ApiResult<StatusCode> {
+    let channel =
+        db::require_channel(&state.db, channel_id, auth.id, Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
+            .await?;
+    state.events.publish(
+        db::channel_audience(&state.db, &channel).await?,
+        Event::Typing { channel_id, user_id: auth.id, active },
+    );
+    Ok(StatusCode::NO_CONTENT)
+}

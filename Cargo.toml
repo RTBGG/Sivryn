@@ -94,6 +94,7 @@ strip = true
 # Patched copies of the Blitz renderer used by Dioxus Native 0.7: caret in text
 # colour, masked password inputs and fonts in text inputs. See vendor/SIVRYN-PATCHES.md.
 [patch.crates-io]
+webrtc-sys = { path = "vendor/webrtc-sys" }
 blitz-paint = { path = "vendor/blitz-paint" }
 blitz-dom = { path = "vendor/blitz-dom" }
 blitz-shell = { path = "vendor/blitz-shell" }

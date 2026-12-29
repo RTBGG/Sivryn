@@ -83,6 +83,7 @@ pub struct CreateGuildRequest {
 pub struct CreateChannelRequest {
     pub name: String,
     pub kind: ChannelKind,
+    /// Legacy input. The server always enables encrypted media.
     #[serde(default)]
     pub e2ee: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,8 +106,23 @@ pub struct CategoryRequest {
     pub name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuildEmoji {
+    pub name: String,
+    pub file_id: FileId,
+}
+
+impl GuildEmoji {
+    pub fn valid_name(name: &str) -> bool {
+        (2..=32).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GuildWithChannels {
+    #[serde(default)]
+    pub emojis: Vec<GuildEmoji>,
     pub guild: Guild,
     pub channels: Vec<Channel>,
     #[serde(default)]

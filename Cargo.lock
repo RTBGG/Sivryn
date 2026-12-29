@@ -8719,6 +8719,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "futures",
+ "image",
  "livekit-api",
  "rand 0.10.5",
  "reqwest 0.13.5",
@@ -11064,8 +11065,6 @@ dependencies = [
 [[package]]
 name = "webrtc-sys"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e73ad7421bc6a3da3173936701d51a14aebad1b2ebd54d52e226a5b67744400"
 dependencies = [
  "cc",
  "cxx",

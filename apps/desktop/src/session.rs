@@ -25,6 +25,7 @@ pub struct Session {
     pub user: User,
     pub device_id: DeviceId,
     pub mls: Rc<RefCell<MlsDevice>>,
+    pub mls_changes: tokio::sync::watch::Sender<()>,
     pub store: Rc<Store>,
     /// Channels of guilds that share their history with new members.
     pub history_channels: Rc<RefCell<std::collections::HashSet<ChannelId>>>,
@@ -100,6 +101,7 @@ impl Session {
                         store: store.clone(),
                         history_channels: Default::default(),
                         history_unlocked: Default::default(),
+                        mls_changes: tokio::sync::watch::channel(()).0,
                     };
                     match session.top_up_key_packages().await {
                         Ok(()) => return Ok(session),
@@ -134,6 +136,7 @@ impl Session {
             store,
             history_channels: Default::default(),
             history_unlocked: Default::default(),
+            mls_changes: tokio::sync::watch::channel(()).0,
         })
     }
 
@@ -157,6 +160,7 @@ impl Session {
 
     /// Saves the MLS state. Call after every operation that changes it.
     pub fn persist_mls(&self) {
+        self.mls_changes.send_replace(());
         if let Err(e) = self.store.save_mls_state(&self.mls.borrow().export()) {
             tracing::error!(error = %e, "could not save MLS state");
         }

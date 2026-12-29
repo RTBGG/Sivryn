@@ -185,7 +185,7 @@ impl Sampler {
             jitter_ms,
             loss_percent,
             audio_bps,
-            encrypted: room.e2ee_manager().encryption_type() != livekit::e2ee::EncryptionType::None,
+            encrypted: crate::call::require_encrypted(room).is_ok(),
             screens,
         })
     }

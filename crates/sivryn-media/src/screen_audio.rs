@@ -59,6 +59,7 @@ pub struct ScreenAudio {
 
 impl ScreenAudio {
     pub async fn start(room: Arc<Room>, target: LoopbackTarget) -> Result<Self, MediaError> {
+        crate::call::require_encrypted(&room)?;
         let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 2, 0);
         let stop = Arc::new(AtomicBool::new(false));
         // The picker can be dismissed while waiting for the audio device or SFU.

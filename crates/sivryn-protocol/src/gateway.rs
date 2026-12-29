@@ -61,6 +61,11 @@ pub enum Event {
     MessageCreate {
         message: Message,
     },
+    Typing {
+        channel_id: ChannelId,
+        user_id: UserId,
+        active: bool,
+    },
     ChannelPinsChanged {
         channel_id: ChannelId,
     },

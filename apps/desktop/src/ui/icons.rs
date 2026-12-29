@@ -59,6 +59,8 @@ pub enum Icon {
     Phone,
     Play,
     Reply,
+    Bookmark,
+    Poll,
     Pin,
     Search,
     Smile,
@@ -231,6 +233,8 @@ fn shapes(icon: Icon) -> &'static [Shape] {
         )],
         Icon::Play => &[Path("m6 3 14 9-14 9V3z")],
         Icon::Reply => &[Path("m9 17-5-5 5-5"), Path("M20 18v-2a4 4 0 0 0-4-4H4")],
+        Icon::Bookmark => &[Path("M5 4Q5 2 7 2H17Q19 2 19 4V22L12 17L5 22Z")],
+        Icon::Poll => &[Path("M4 20V10M12 20V4M20 20V14")],
         Icon::Pin => &[Path("M7 3h10M9 3v7l-4 4v2h14v-2l-4-4V3M12 16v6")],
         Icon::Search => &[Circle(11.0, 11.0, 8.0), Path("m21 21-4.3-4.3")],
         Icon::Smile => {

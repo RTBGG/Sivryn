@@ -2302,3 +2302,28 @@ h1, h2, h3 { margin: 0; }
 .md-code { padding: 1px 4px; }
 .md-block { border: 1px solid var(--border-strong); padding: 10px 12px; margin: 4px 0; }
 .md-bar { display: flex; align-items: center; justify-content: space-between; color: var(--text-2); padding-bottom: 6px; font-size: 0.8rem; }
+
+.guild-glyph { display: inline-block; flex-shrink: 0; position: relative; vertical-align: middle; }
+.guild-inline { display: inline-block; vertical-align: middle; margin: 0 1px; }
+.custom-upload { margin: 14px 0; }
+.custom-upload .input { flex-grow: 1; width: 0; }
+.custom-item { align-items: center; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.custom-item .grow { flex-grow: 1; }
+
+.typing-line { position: absolute; bottom: 1px; left: 22px; right: 12px; height: 17px; font-size: 0.75rem; color: var(--text-2); overflow: hidden; white-space: nowrap; }
+.manual-unread { color: var(--accent-text); border-top: 1px solid var(--accent); margin: 8px 18px; padding-top: 4px; font-size: 0.8rem; cursor: pointer; }
+.jump-item, .poll-option { display: flex; padding: 10px 12px; gap: 10px; align-items: center; border-radius: 8px; background: var(--bg-2); cursor: pointer; }
+.jump-item { justify-content: space-between; }
+.jump-item:hover, .poll-option:hover { background: var(--bg-hover); }
+.jump-item.selected, .poll-option.selected { background: var(--accent-soft); color: var(--accent-text); }
+.poll-input { height: 154px; }
+.poll { display: flex; flex-direction: column; gap: 6px; max-width: 430px; margin: 7px 0; }
+.poll-option { border: 1px solid var(--border-strong); }
+.poll-label { flex-grow: 1; overflow-wrap: anywhere; }
+.gif-open { font-size: 0.78rem; font-weight: 700; height: 32px; align-items: center; }
+.chat.side .composer-wrap { padding-left: 8px; padding-right: 8px; }
+.chat.side .composer-button { padding: 4px; }
+
+.gif-grid { display: flex; flex-wrap: wrap; gap: 8px; overflow-y: auto; min-height: 0; }
+.gif-card { display: flex; align-items: center; justify-content: center; position: relative; width: 140px; height: 96px; border-radius: 8px; background: var(--bg-0); cursor: pointer; overflow: hidden; }
+.gif-card:hover { background: var(--bg-hover); }

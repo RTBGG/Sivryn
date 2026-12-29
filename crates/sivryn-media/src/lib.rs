@@ -65,6 +65,8 @@ pub fn media_foundation_available() -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaError {
+    #[error("end-to-end media encryption unavailable")]
+    Encryption,
     #[error("LiveKit: {0}")]
     LiveKit(#[from] livekit::RoomError),
     #[error("audio device: {0}")]
