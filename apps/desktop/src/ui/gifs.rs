@@ -1,4 +1,4 @@
-//! KLIPY picker and opt-in playback. The message itself is an ordinary MLS
+//! KLIPY picker and inline playback. The message itself is an ordinary MLS
 //! text message, so older clients can show the same clickable page link.
 use super::{
     AppState, chat_view,
@@ -50,7 +50,7 @@ fn choose(mut state: AppState, channel: ChannelId, slug: &str) {
 #[component]
 fn Favorite(slug: String) -> Element {
     let state = use_context::<AppState>();
-    let saved = state.gif_library.read().favorites.contains(&slug);
+    let saved = state.gif_library.read().is_favorite(&slug);
     let class = if saved { "gif-star saved" } else { "gif-star" };
     rsx! {
         button{class,title:if saved{t("gif.remove")}else{t("gif.add")},
@@ -71,7 +71,7 @@ fn Playback(slug: String) -> Element {
             let session = session.ok_or(t("gif.error"))?;
             let key = AppKey::configured(&session).await.ok_or(t("gif.no_key"))?;
             let page = Feed::Saved(vec![slug]).fetch(&key, 1).await.map_err(klipy::Error::label)?;
-            let hit = page.data.first().ok_or(t("gif.invalid"))?;
+            let hit = page.data.first().ok_or(t("gif.unavailable"))?;
             // A large rendition may exceed the local decoding budget.
             for small in [false, true] {
                 if let Some(url) = hit.url(small)
@@ -94,18 +94,55 @@ fn Playback(slug: String) -> Element {
     }
 }
 
+// Reserve the playback area while offscreen. Scrolling past long histories
+// should neither move the scroll anchor nor download every GIF in the list.
+fn use_visibility() -> (u64, Signal<bool>) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = use_hook(|| NEXT.fetch_add(1, Ordering::Relaxed));
+    let events = use_hook(move || {
+        let (tx, rx) = watch::channel(false);
+        blitz_dom::watch_visibility(id.to_string(), move |visible| {
+            tx.send_if_modified(|previous| std::mem::replace(previous, visible) != visible);
+        });
+        rx
+    });
+    use_drop(move || blitz_dom::unwatch_visibility(&id.to_string()));
+    let mut visible = use_signal(|| false);
+    use_future(move || {
+        let mut events = events.clone();
+        async move {
+            while events.changed().await.is_ok() {
+                if *events.borrow_and_update() {
+                    // Ignore rows that only flash by during a fast scroll.
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+                let next = *events.borrow_and_update();
+                if next != *visible.peek() {
+                    visible.set(next);
+                }
+            }
+        }
+    });
+    (id, visible)
+}
+
 #[component]
-pub(super) fn SharedGif(slug: String) -> Element {
-    let mut open = use_signal(|| false);
+pub(super) fn SharedGif(slug: String, automatic: bool) -> Element {
+    let mut open = use_signal(|| automatic);
+    let (id, visible) = use_visibility();
     rsx! {
-        div{class:"gif-shared",
+        div{class:"gif-shared","data-visibility-watch":"{id}",
             div{class:"row",
                 button{class:"button ghost gif-load",onclick:move |_|open.toggle(),
                     {if *open.read(){t("gif.hide")}else{t("gif.load")}}
                 }
                 Favorite{slug:slug.clone()}
             }
-            if *open.read(){Playback{slug}}else{span{class:"muted small",{t("gif.consent")}}}
+            if *open.read(){
+                div{class:"gif-stage",
+                    if *visible.read(){Playback{slug}}
+                }
+            }else{span{class:"muted small",{t("gif.consent")}}}
         }
     }
 }

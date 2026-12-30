@@ -12,6 +12,20 @@ fn identifier(value: &str) -> bool {
     (1..=240).contains(&value.len()) && value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
+// Search appends a per-query token after "--". The items endpoint accepts
+// the full slug but returns the bare one. Compare locally only, keeping
+// the original slug for links and requests and every CDN URL intact.
+fn base_slug(slug: &str) -> &str {
+    match slug.rsplit_once("--") {
+        Some((base, token))
+            if !base.is_empty() && !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            base
+        }
+        _ => slug,
+    }
+}
+
 pub fn link(slug: &str) -> String {
     format!("{LINK}{slug}")
 }
@@ -51,9 +65,12 @@ pub struct Library {
     pub recent: Vec<String>,
 }
 impl Library {
+    pub fn is_favorite(&self, slug: &str) -> bool {
+        self.favorites.iter().any(|v| base_slug(v) == base_slug(slug))
+    }
     pub fn toggle(&mut self, slug: &str) {
-        if let Some(i) = self.favorites.iter().position(|v| v == slug) {
-            self.favorites.remove(i);
+        if self.is_favorite(slug) {
+            self.favorites.retain(|v| base_slug(v) != base_slug(slug));
         } else if identifier(slug) {
             self.favorites.insert(0, slug.into());
         }
@@ -62,7 +79,7 @@ impl Library {
         if !identifier(slug) {
             return;
         }
-        self.recent.retain(|v| v != slug);
+        self.recent.retain(|v| base_slug(v) != base_slug(slug));
         self.recent.insert(0, slug.into());
         self.recent.truncate(48);
     }
@@ -263,8 +280,14 @@ impl Feed {
         if let Self::Saved(ids) = self {
             let mut hits = std::mem::take(&mut result.data);
             for id in ids.iter().skip((page - 1) * PAGE).take(PAGE) {
-                if let Some(i) = hits.iter().position(|h| h.slug == *id) {
-                    result.data.push(hits.swap_remove(i));
+                let index = hits
+                    .iter()
+                    .position(|h| h.slug == *id)
+                    .or_else(|| hits.iter().position(|h| h.slug == base_slug(id)));
+                if let Some(i) = index {
+                    let mut hit = hits.swap_remove(i);
+                    hit.slug.clone_from(id);
+                    result.data.push(hit);
                 }
             }
             result.has_next = page * PAGE < ids.len();
@@ -332,9 +355,14 @@ fn example(url: &Url) -> Vec<u8> {
     } else {
         let page = query.get("page").map(|v| v.parse::<usize>().unwrap()).unwrap_or(1);
         let ids = if let Some(slugs) = query.get("slugs") {
-            slugs.split(',').rev().map(str::to_string).collect::<Vec<_>>()
+            slugs.split(',').rev().map(|s| s.strip_suffix("--abc123XYZ").unwrap_or(s).to_owned()).collect::<Vec<_>>()
         } else {
-            (0..PAGE).map(|i| format!("wave-{}", (page - 1) * PAGE + i)).collect()
+            (0..PAGE)
+                .map(|i| match (page - 1) * PAGE + i {
+                    0 => "wave-0--abc123XYZ".to_owned(),
+                    n => format!("wave-{n}"),
+                })
+                .collect()
         };
         let hits = ids
             .iter()
@@ -393,6 +421,29 @@ mod tests {
         }
         assert!(parse::<Page>(br#"{"result":false,"data":{"data":[]}}"#).is_err());
     }
+    #[test]
+    fn saved_items_match_bare_slugs_without_guessing_by_prefix_or_position() {
+        let saved = Feed::Saved(vec!["wave-1--abc123XYZ".into(), "wave-2--abc123XYZ".into(), "wave-3".into()]);
+        let response =
+            serde_json::from_str::<Page>(r#"{"data":[{"slug":"wave-3"},{"slug":"wave-10"},{"slug":"wave-2"}]}"#)
+                .unwrap();
+        let ordered = saved.ordered(response, 1);
+        assert_eq!(ordered.data.iter().map(|h| h.slug.as_str()).collect::<Vec<_>>(), ["wave-2--abc123XYZ", "wave-3"]);
+    }
+
+    #[test]
+    fn query_tokens_do_not_duplicate_favorites_or_recent_gifs() {
+        let mut library = Library::default();
+        library.toggle("wave-1--abc123XYZ");
+        assert!(library.is_favorite("wave-1"));
+        assert!(!library.is_favorite("wave-10"));
+        library.toggle("wave-1--another42");
+        assert!(library.favorites.is_empty());
+        library.sent("wave-1--abc123XYZ");
+        library.sent("wave-1--another42");
+        assert_eq!(library.recent, ["wave-1--another42"]);
+    }
+
     #[test]
     fn private_lists_are_bounded_and_deduplicated() {
         let mut lib = Library::default();

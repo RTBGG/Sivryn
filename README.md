@@ -42,8 +42,9 @@ server under your own domain with a single `docker compose up`.
   Typing events carry a user, channel and active flag. Server emojis and typing
   require server Alpha 28 or later. The [KLIPY picker](#klipy-gif-search) supports
   trending GIFs, categories, animated previews, favorites and recent shares.
-  Selected GIF links are end-to-end encrypted in chat. Opening a GIF contacts
-  KLIPY directly and reveals your IP address and the requested GIF to KLIPY.
+  Selected GIF links are end-to-end encrypted in chat. Visible GIFs load
+  automatically by default, revealing your IP and the requested GIF to KLIPY.
+  You can switch to click-to-load in Settings → Privacy.
 - **At home on Windows.** Notification area icon with status and speaking indicator, call
   buttons in the taskbar preview, starting with Windows and closing to the notification area.
 - **Familiar model:** servers (guilds) with categories, text and voice channels (voice channels
@@ -130,8 +131,10 @@ The client requests trends on opening the configured picker. Searches send
 the submitted term and UI locale directly to KLIPY. Favorites and the 48 most
 recently shared GIF IDs are stored locally in the encrypted account store.
 Opening a list resolves those IDs with KLIPY. No GIF copies are archived.
-The selected link goes into your draft. Each recipient decides whether to
-fetch it. A deleted GIF may become unavailable. See the [network allowlist](https://docs.klipy.com/network-requirements).
+The selected link goes into your draft. With a configured app key, visible
+GIFs load directly from KLIPY by default. To require a click, turn off
+**Load KLIPY GIFs automatically** in **Settings → Privacy**. This option is
+independent of outgoing link previews. A deleted GIF may become unavailable. See the [network allowlist](https://docs.klipy.com/network-requirements).
 
 ### Coolify
 

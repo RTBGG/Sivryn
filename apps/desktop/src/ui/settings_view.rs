@@ -781,6 +781,12 @@ fn PrivacyPage() -> Element {
             on: settings.link_previews,
             onchange: move |v| state.update_settings(|s| s.link_previews = v),
         }
+        ToggleRow {
+            label: t("privacy.auto_klipy").to_string(),
+            hint: t("privacy.auto_klipy_hint").to_string(),
+            on: settings.auto_load_klipy,
+            onchange: move |v| state.update_settings(|s| s.auto_load_klipy = v),
+        }
         Field { label: t("privacy.blocked").to_string(),
             if blocked.is_empty() {
                 div { class: "muted", {t("privacy.blocked_none")} }

@@ -31,7 +31,9 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
 - `src/stick_bottom.rs` and `src/lib.rs` expose an opt-in scroll observer
   for native wheel and scrollbar movement. The GIF picker loads the next
   page near the bottom and releases offscreen previews. The listener is
-  removed when the grid unmounts.
+  removed when the grid unmounts. The same layout pass indexes boxes with
+  `data-visibility-watch`. After layout or scrolling, the client can check
+  which shared GIFs intersect the scrollport and release offscreen players.
 
 - `Cargo.toml` accepts compatible `image` 0.25 updates so the renderer and client share the decoder.
 - `src/hover.rs`, `src/node/node.rs`, `src/events/driver.rs` and `src/document.rs` expose

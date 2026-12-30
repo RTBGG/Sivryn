@@ -593,7 +593,11 @@ pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
             span { class: "msg-edited", "({t(\"chat.edited\")})" }
         }
         if let Some(slug)=crate::klipy::shared(&content.body){
-            super::gifs::SharedGif{key:"{msg.id}-{slug}",slug:slug.to_owned()}
+            {
+                let automatic=state.settings.read().auto_load_klipy;
+                let id=msg.local_id.unwrap_or(msg.id);
+                rsx!{super::gifs::SharedGif{key:"{id}-{slug}-{automatic}",slug:slug.to_owned(),automatic}}
+            }
         }
         if poll_len>0{super::discussion::Poll{channel,msg:msg.clone()}}
         if !content.attachments.is_empty() {
@@ -1616,7 +1620,7 @@ mod tests {
                 while doc.poll(None) {}
                 doc.resolve(0.5);
                 click(&mut doc, ".gif-card .gif-star");
-                assert_eq!(s.store.gif_library().unwrap().favorites, ["wave-0"]);
+                assert_eq!(s.store.gif_library().unwrap().favorites, ["wave-0--abc123XYZ"]);
                 assert!(state.modal.peek().is_some());
                 click(&mut doc, ".gif-tabs button:nth-child(3)");
                 wait_for(&mut doc, ".gif-card .saved").await;
@@ -1636,13 +1640,16 @@ mod tests {
                 click(&mut doc, ".gif-card");
                 assert!(state.modal.peek().is_none());
                 assert!(s.store.gif_library().unwrap().recent.is_empty());
-                let expected = "hello\nhttps://klipy.com/gifs/wave-0";
+                let expected = "hello\nhttps://klipy.com/gifs/wave-0--abc123XYZ";
                 assert_eq!(state.composer.peek()[&channel].draft, expected);
+                state.settings.write().auto_load_klipy = false;
                 TEST_HTTP.with(|r| r.borrow_mut().clear());
                 doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
                 pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
                 wait_for(&mut doc, ".gif-load").await;
-                assert_eq!(s.store.gif_library().unwrap().recent, ["wave-0"]);
+                assert_eq!(s.store.gif_library().unwrap().recent, ["wave-0--abc123XYZ"]);
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                while doc.poll(None) {}
                 assert!(TEST_HTTP.with(|r| r.borrow().is_empty()));
                 let server = s.api.messages(channel, &MessageQuery::default()).await.unwrap();
                 let wire = serde_json::to_string(&server).unwrap();
@@ -1656,6 +1663,42 @@ mod tests {
                 wait_for(&mut doc, ".gif-playback").await;
                 assert!(TEST_HTTP.with(|r| r.borrow().iter().any(|u| u.path().ends_with("/items"))));
                 click(&mut doc, ".gif-load");
+                assert!(doc.query_selector(".gif-playback").unwrap().is_none());
+                TEST_HTTP.with(|r| r.borrow_mut().clear());
+                // Push the GIF above the viewport and enable automatic playback.
+                // Neither the old row nor quickly scrolling past it should fetch it.
+                let mut filler = state.messages.peek()[&channel][0].clone();
+                filler.local_id = None;
+                filler.arrived = None;
+                filler.content.as_mut().unwrap().body = "plain text".into();
+                for _ in 0..45 {
+                    filler.id = MessageId::new();
+                    state.messages.write().get_mut(&channel).unwrap().push(filler.clone());
+                }
+                state.settings.write().auto_load_klipy = true;
+                wait_for(&mut doc, ".gif-stage").await;
+                let list = doc.query_selector(".messages").unwrap().unwrap();
+                assert!(doc.get_node(list).unwrap().scroll_offset.y > 300.);
+                while doc.poll(None) {}
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                while doc.poll(None) {}
+                assert!(TEST_HTTP.with(|r| r.borrow().is_empty()));
+                doc.scroll_node_by(list, 0., 10000.);
+                while doc.poll(None) {}
+                doc.scroll_node_by(list, 0., -10000.);
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                while doc.poll(None) {}
+                assert!(TEST_HTTP.with(|r| r.borrow().is_empty()));
+                doc.scroll_node_by(list, 0., 10000.);
+                wait_for(&mut doc, ".gif-playback").await;
+                assert!(TEST_HTTP.with(|r| r.borrow().iter().any(|u| u.path().ends_with("/items"))));
+                doc.scroll_node_by(list, 0., -10000.);
+                while doc.poll(None) {}
+                assert!(doc.query_selector(".gif-playback").unwrap().is_none());
+                doc.scroll_node_by(list, 0., 10000.);
+                wait_for(&mut doc, ".gif-playback").await;
+                state.settings.write().auto_load_klipy = false;
+                wait_for(&mut doc, ".gif-load").await;
                 assert!(doc.query_selector(".gif-playback").unwrap().is_none());
                 click(&mut doc, ".gif-open");
                 wait_for(&mut doc, ".gif-tabs").await;

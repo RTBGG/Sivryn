@@ -10,7 +10,7 @@ const ENTER: f64 = 0.205;
 const CLOSE_GAP: f64 = 0.155;
 
 #[derive(Default)]
-pub(crate) struct State(HashMap<usize, List>);
+pub(crate) struct State(HashMap<usize, List>, Vec<usize>);
 
 struct List {
     channel: String,
@@ -154,7 +154,63 @@ pub fn unwatch_scroll(id: &str) {
     WATCHERS.with(|listeners| listeners.borrow_mut().remove(id));
 }
 
+// Sivryn patch: Dioxus Native does not implement intersection events.
+// Reuse the layout walk below and only revisit watched boxes on scroll.
+type VisibilityHandler = Box<dyn Fn(bool)>;
+thread_local! {
+    static VISIBILITY: std::cell::RefCell<HashMap<String, VisibilityHandler>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+pub fn watch_visibility(id: String, handler: impl Fn(bool) + 'static) {
+    VISIBILITY.with(|listeners| listeners.borrow_mut().insert(id, Box::new(handler)));
+}
+
+pub fn unwatch_visibility(id: &str) {
+    VISIBILITY.with(|listeners| listeners.borrow_mut().remove(id));
+}
+
+fn vertically_visible<'a>(doc: &'a BaseDocument, mut node: &'a Node) -> bool {
+    use style::values::computed::Overflow;
+
+    // Use final layout positions so short arrival animations don't trigger
+    // extra downloads. Intersect with each enclosing scrollport.
+    let mut top = 0.0;
+    let mut bottom = node.final_layout.size.height;
+    while let Some(parent) = node.layout_parent.get() {
+        let Some(container) = doc.nodes.get(parent) else { return false };
+        let offset = node.final_layout.location.y - container.scroll_offset.y as f32;
+        top += offset;
+        bottom += offset;
+        if container.primary_styles().is_some_and(|s| s.clone_overflow_y() != Overflow::Visible) {
+            top = top.max(0.0);
+            bottom = bottom.min(container.final_layout.size.height);
+            if top >= bottom {
+                return false;
+            }
+        }
+        node = container;
+    }
+    let y = doc.viewport_scroll().y as f32;
+    bottom > y && top < y + doc.viewport.window_size.1 as f32 / doc.viewport.scale()
+}
+
+fn notify_visibility(doc: &BaseDocument) {
+    VISIBILITY.with(|listeners| {
+        let listeners = listeners.borrow();
+        for &idx in &doc.sticky.1 {
+            let Some(node) = doc.nodes.get(idx) else { continue };
+            let Some(id) = attr(node, "data-visibility-watch") else { continue };
+            if let Some(notify) = listeners.get(id) {
+                let size = node.final_layout.size;
+                notify(size.width > 0.0 && size.height > 0.0 && vertically_visible(doc, node));
+            }
+        }
+    });
+}
+
 pub(crate) fn after_scroll(doc: &mut BaseDocument, node: usize) {
+    notify_visibility(doc);
     let n = &doc.nodes[node];
     if let Some(id) = attr(n, "data-scroll-watch") {
         WATCHERS.with(|listeners| {
@@ -221,6 +277,9 @@ pub(crate) fn tick(doc: &mut BaseDocument, now: f64) {
 
 pub(crate) fn apply(doc: &mut BaseDocument, now: f64) {
     let mut previous = std::mem::take(&mut doc.sticky.0);
+    let mut watched = std::mem::take(&mut doc.sticky.1);
+    watched.clear();
+    let watching = VISIBILITY.with(|listeners| !listeners.borrow().is_empty());
     let mut bars = HashMap::new();
     let lists: Vec<_> = doc
         .nodes
@@ -228,6 +287,9 @@ pub(crate) fn apply(doc: &mut BaseDocument, now: f64) {
         .filter_map(|(id, n)| {
             if !n.flags.is_in_document() {
                 return None;
+            }
+            if watching && attr(n, "data-visibility-watch").is_some() {
+                watched.push(id);
             }
             if let Some(key) = attr(n, "data-reactions") {
                 bars.insert(key.to_owned(), Reactions::measure(doc, n));
@@ -333,4 +395,6 @@ pub(crate) fn apply(doc: &mut BaseDocument, now: f64) {
         }
         doc.sticky.0.insert(id, list);
     }
+    doc.sticky.1 = watched;
+    notify_visibility(doc);
 }

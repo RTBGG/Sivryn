@@ -120,8 +120,11 @@ key changes, NVENC where available and software fallback.
   `GET /api/v1/instance/klipy` returns the optional client app key with
   `Cache-Control: private, no-store`. No Sivryn session or user identifier
   is sent to KLIPY. The picker sends a canonical page link as MLS text.
-  Automatic link previews exclude KLIPY. Playback requires an explicit
-  click and resolves the slug via the Items API. The client accepts HTTPS
+  Sender-side link previews exclude KLIPY. By default, visible GIFs resolve
+  via the Items API after a short scroll delay. Disabling automatic loading
+  in Privacy requires a click for each GIF. Search slugs can have a query
+  suffix missing in Items responses. Matching preserves the original
+  slug for requests and sharing. The client accepts HTTPS
   media URLs from KLIPY's documented static domains, refuses redirects,
   bounds decoding and keeps active previews in memory. Loading reveals
   the viewer's IP and the requested GIF to KLIPY. Favorites and recent

@@ -2341,4 +2341,5 @@ h1, h2, h3 { margin: 0; }
 .gif-shared { display: flex; flex-direction: column; gap: 4px; max-width: 404px; margin: 6px 0; }
 .gif-shared .row { align-items: center; }
 .gif-shared .gif-load { height: 32px; background: var(--bg-0); color: var(--accent-text); }
+.gif-stage { display: flex; flex-direction: column; justify-content: center; height: 240px; width: 100%; }
 .gif-playback { position: relative; height: 240px; width: 100%; background: var(--bg-0); border-radius: 10px; overflow: hidden; }

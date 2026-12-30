@@ -3,6 +3,22 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.30
+
+### KLIPY playback
+
+- Fixed GIFs incorrectly shown as too large or unavailable when KLIPY
+  returned a shorter identifier. Previously shared links work without
+  resending. Favorites and recent GIFs recognize the same GIF across searches.
+- **Visible KLIPY GIFs now load automatically by default**, including after
+  upgrading. Fast scrolling skips downloads and playback stops offscreen.
+  To require a click, turn off **Load KLIPY GIFs automatically** in
+  **Settings → Privacy**.
+- The link stays end-to-end encrypted in chat. Loading a GIF contacts KLIPY
+  directly and reveals your IP address and the requested GIF to KLIPY.
+  In-app playback still requires a [configured app key](https://github.com/RTBGG/Sivryn/blob/v0.1.0-alpha.30/README.md#klipy-gif-search).
+- This is a desktop update. No server update or database migration is required.
+
 ## v0.1.0-alpha.29
 
 ### GIF search

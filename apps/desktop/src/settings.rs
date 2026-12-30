@@ -36,6 +36,8 @@ pub struct Settings {
     pub member_list: bool,
     /// Attach previews of the first link to messages you send.
     pub link_previews: bool,
+    /// Fetch visible KLIPY GIFs directly from the provider in chat.
+    pub auto_load_klipy: bool,
     /// Folded channel categories.
     pub collapsed_categories: std::collections::HashSet<CategoryId>,
     /// Ask before leaving one voice channel for another.
@@ -70,6 +72,7 @@ impl Default for Settings {
             muted_users: Default::default(),
             member_list: true,
             link_previews: true,
+            auto_load_klipy: true,
             collapsed_categories: Default::default(),
             confirm_voice_switch: true,
             auto_update: true,
@@ -313,6 +316,7 @@ mod tests {
         assert_eq!(s.audio, AudioConfig::default());
         assert_eq!(s.appearance.font_size, 15);
         assert!(s.video.screen_audio);
+        assert!(s.auto_load_klipy);
     }
 
     #[test]
