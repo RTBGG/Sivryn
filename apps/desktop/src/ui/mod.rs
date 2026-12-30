@@ -281,6 +281,7 @@ pub struct AppState {
     pub groups_ready: Signal<HashSet<ChannelId>>,
     /// Local bookmarks and manually unread messages.
     pub markers: Signal<comfort::Markers>,
+    pub gif_library: Signal<crate::klipy::Library>,
     pub typing: Signal<comfort::Typing>,
     /// New messages per channel since you last read it.
     pub unread: Signal<HashMap<ChannelId, u32>>,
@@ -1233,6 +1234,7 @@ impl AppState {
             s.last_instance = Some(instance);
             s.last_username = Some(username);
         });
+        self.gif_library.set(session.store.gif_library().unwrap_or_default());
         self.markers.set(session.store.markers().unwrap_or_default());
         self.session.set(Some(session));
         // Outlives the login screen, which unmounts now.
@@ -1278,6 +1280,7 @@ impl AppState {
         self.pins.set(HashMap::new());
         self.groups_ready.set(HashSet::new());
         self.markers.set(Default::default());
+        self.gif_library.set(Default::default());
         self.typing.set(Default::default());
         self.unread.set(HashMap::new());
         self.voice.set(HashMap::new());
@@ -1423,6 +1426,7 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             outbox: root(Vec::new()),
             groups_ready: root(HashSet::new()),
             markers: root(Default::default()),
+            gif_library: root(Default::default()),
             typing: root(Default::default()),
             unread: root(HashMap::new()),
             acked: root(HashMap::new()),

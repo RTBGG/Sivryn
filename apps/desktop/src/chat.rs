@@ -525,6 +525,29 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn klipy_reference_is_only_in_decrypted_history() {
+        let Ok(instance) = std::env::var("SIVRYN_TEST_INSTANCE") else { return };
+        let alice = session(&instance, "klipya").await;
+        let bob = session(&instance, "klipyb").await;
+        let guild = alice.api.create_guild("Test", "Text", "Call").await.unwrap();
+        let channel = guild.channels.iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+        let invite = alice.api.create_invite(guild.guild.id).await.unwrap();
+        bob.api.accept_invite(&invite).await.unwrap();
+        assert!(ensure_group(&alice, channel).await.unwrap());
+        assert!(ensure_group(&bob, channel).await.unwrap());
+        let body = crate::klipy::link("good-morning-123");
+        send(&alice, channel, MessageContent { body: body.clone(), ..Default::default() }, MessageKind::Message, None)
+            .await
+            .unwrap();
+        let messages = bob.api.messages(channel, &MessageQuery::default()).await.unwrap();
+        let wire = serde_json::to_string(&messages).unwrap();
+        assert!(!messages.is_empty() && !wire.contains("klipy") && !wire.contains("good-morning"));
+        catch_up(&bob, channel).await.unwrap();
+        assert_eq!(bodies(&history(&bob, channel)), vec![Some(body)]);
+        assert!(bob.store.gif_library().unwrap().recent.is_empty());
+    }
+
     /// Two real LiveKit clients, without publishing any device tracks.
     #[tokio::test(flavor = "current_thread")]
     async fn voice_join_and_leave_reach_the_other_client() {

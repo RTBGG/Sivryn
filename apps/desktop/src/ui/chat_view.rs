@@ -592,6 +592,9 @@ pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
         } else if msg.edited {
             span { class: "msg-edited", "({t(\"chat.edited\")})" }
         }
+        if let Some(slug)=crate::klipy::shared(&content.body){
+            super::gifs::SharedGif{key:"{msg.id}-{slug}",slug:slug.to_owned()}
+        }
         if poll_len>0{super::discussion::Poll{channel,msg:msg.clone()}}
         if !content.attachments.is_empty() {
             div { class: "attachments",
@@ -1509,11 +1512,13 @@ mod tests {
             let channel = *state.channel.read();
             rsx! {
                 style { {super::super::STYLE} }
+                div{class:"root theme-dark",
                 if let Some(channel) = channel { ChatView { channel } }
                 if let Some(Modal::Switcher)=*state.modal.read(){super::super::comfort::Switcher{}}
                 if let Some(Modal::Gifs(ch))=*state.modal.read(){super::super::gifs::GifSearch{channel:ch}}
                 if let Some(Modal::History(ch,pins))=*state.modal.read(){
                     super::super::history_view::HistoryDialog{channel:ch,pins}
+                }
                 }
             }
         }
@@ -1548,6 +1553,117 @@ mod tests {
         })
         .await
         .expect("chat did not reach expected state");
+    }
+
+    #[tokio::test]
+    async fn klipy_native_picker_and_encrypted_delivery() {
+        use crate::klipy::TEST_HTTP;
+        use blitz_dom::Document;
+        use blitz_traits::events::{BlitzMouseButtonEvent, MouseEventButton, MouseEventButtons, UiEvent};
+        use dioxus_native::DioxusDocument;
+        use sivryn_client_core::protocol::api::MessageQuery;
+        fn click(doc: &mut DioxusDocument, selector: &str) {
+            let id = doc.query_selector(selector).unwrap().expect(selector);
+            let n = doc.get_node(id).unwrap();
+            let size = n.final_layout.size;
+            let pos = n.absolute_position(size.width * 0.5, size.height * 0.5);
+            let mouse = |buttons| BlitzMouseButtonEvent {
+                x: pos.x,
+                y: pos.y,
+                button: MouseEventButton::Main,
+                buttons,
+                mods: Default::default(),
+            };
+            doc.handle_ui_event(UiEvent::MouseMove(mouse(MouseEventButtons::None)));
+            doc.handle_ui_event(UiEvent::MouseDown(mouse(MouseEventButton::Main.into())));
+            doc.handle_ui_event(UiEvent::MouseUp(mouse(MouseEventButtons::None)));
+            while doc.poll(None) {}
+            doc.resolve(0.5);
+        }
+        async fn wait_for(doc: &mut DioxusDocument, selector: &str) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    while doc.poll(None) {}
+                    doc.resolve(0.4);
+                    if doc.query_selector(selector).unwrap().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(selector);
+        }
+        TEST_HTTP
+            .scope(Default::default(), async {
+                let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
+                // Only this fixture paints video frames. Do not initialize a GPU
+                // renderer in every parallel chat test.
+                doc.vdom.in_scope(ScopeId::APP, || {
+                    provide_context(dioxus_native::DioxusNativeWindowRenderer::new());
+                });
+                state.composer.write().entry(channel).or_default().draft = "hello".into();
+                state.modal.set(Some(Modal::Gifs(channel)));
+                wait_for(&mut doc, ".gif-card").await;
+                let grid = doc.query_selector(".gif-grid").unwrap().unwrap();
+                doc.scroll_node_by(grid, 0., -220.);
+                wait_for(&mut doc, ".gif-row:nth-child(4)").await;
+                assert!(
+                    TEST_HTTP
+                        .with(|r| r.borrow().iter().any(|u| u.query_pairs().any(|(k, v)| k == "page" && v == "2")))
+                );
+                doc.scroll_node_by(grid, 0., 220.);
+                while doc.poll(None) {}
+                doc.resolve(0.5);
+                click(&mut doc, ".gif-card .gif-star");
+                assert_eq!(s.store.gif_library().unwrap().favorites, ["wave-0"]);
+                assert!(state.modal.peek().is_some());
+                click(&mut doc, ".gif-tabs button:nth-child(3)");
+                wait_for(&mut doc, ".gif-card .saved").await;
+                assert!(
+                    TEST_HTTP.with(|r| r.borrow().iter().any(|u| u.path().ends_with("/items"))),
+                    "favorites requested"
+                );
+                click(&mut doc, ".gif-tabs button:nth-child(2)");
+                wait_for(&mut doc, ".gif-categories button").await;
+                click(&mut doc, ".gif-categories button");
+                wait_for(&mut doc, ".gif-card").await;
+                assert!(TEST_HTTP.with(|r| {
+                    r.borrow().iter().any(|u| {
+                        u.path().ends_with("/search") && u.query_pairs().any(|(k, v)| k == "q" && v == "good morning")
+                    })
+                }));
+                click(&mut doc, ".gif-card");
+                assert!(state.modal.peek().is_none());
+                assert!(s.store.gif_library().unwrap().recent.is_empty());
+                let expected = "hello\nhttps://klipy.com/gifs/wave-0";
+                assert_eq!(state.composer.peek()[&channel].draft, expected);
+                TEST_HTTP.with(|r| r.borrow_mut().clear());
+                doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+                pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+                wait_for(&mut doc, ".gif-load").await;
+                assert_eq!(s.store.gif_library().unwrap().recent, ["wave-0"]);
+                assert!(TEST_HTTP.with(|r| r.borrow().is_empty()));
+                let server = s.api.messages(channel, &MessageQuery::default()).await.unwrap();
+                let wire = serde_json::to_string(&server).unwrap();
+                assert!(!server.is_empty() && !wire.contains("klipy") && !wire.contains("wave-0"));
+                let messages = state.messages.peek();
+                let content = messages[&channel][0].content.as_ref().unwrap();
+                assert_eq!(content.body, expected);
+                assert!(content.embeds.is_empty() && content.attachments.is_empty());
+                drop(messages);
+                click(&mut doc, ".gif-load");
+                wait_for(&mut doc, ".gif-playback").await;
+                assert!(TEST_HTTP.with(|r| r.borrow().iter().any(|u| u.path().ends_with("/items"))));
+                click(&mut doc, ".gif-load");
+                assert!(doc.query_selector(".gif-playback").unwrap().is_none());
+                click(&mut doc, ".gif-open");
+                wait_for(&mut doc, ".gif-tabs").await;
+                click(&mut doc, ".gif-tabs button:nth-child(4)");
+                wait_for(&mut doc, ".gif-card .saved").await;
+                assert!(doc.query_selector(".gif-card:nth-child(2)").unwrap().is_none());
+            })
+            .await;
     }
 
     #[tokio::test]

@@ -28,6 +28,11 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
 
 ## blitz-dom 0.2.4
 
+- `src/stick_bottom.rs` and `src/lib.rs` expose an opt-in scroll observer
+  for native wheel and scrollbar movement. The GIF picker loads the next
+  page near the bottom and releases offscreen previews. The listener is
+  removed when the grid unmounts.
+
 - `Cargo.toml` accepts compatible `image` 0.25 updates so the renderer and client share the decoder.
 - `src/hover.rs`, `src/node/node.rs`, `src/events/driver.rs` and `src/document.rs` expose
   the Parley text cluster under the pointer, including in editable text. Passwords are excluded.

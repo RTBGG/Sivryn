@@ -13,6 +13,7 @@ mod gpu_test;
 mod history;
 mod hotkeys;
 mod i18n;
+mod klipy;
 mod links;
 mod markdown;
 mod mentions;

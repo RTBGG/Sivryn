@@ -3,6 +3,27 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.29
+
+### GIF search
+
+- KLIPY replaces Openverse. Search for reactions, browse trends and categories,
+  hover to animate previews and scroll for more results. Click a GIF to place
+  its link into the draft. Favorites and the 48 most recently sent GIFs are
+  saved locally as IDs in the encrypted account store.
+- The link is end-to-end encrypted with the chat. Each viewer chooses when
+  to load the GIF. Opening a GIF contacts KLIPY directly and reveals the
+  viewer's IP address and the requested GIF. The picker sends search terms
+  to KLIPY. Sivryn does not archive KLIPY media. Local file uploads continue
+  to use encrypted attachments.
+- **Setup required for in-app search and playback.** No app key is bundled.
+  Without one, use the browser search and paste a KLIPY GIF page link into
+  chat. For an instance-wide default, set `SIVRYN_KLIPY_APP_KEY` on the
+  Alpha 29 server. All signed-in users can read that client key. A local
+  key also works with older servers. See the [setup instructions](https://github.com/RTBGG/Sivryn/blob/v0.1.0-alpha.29/README.md#klipy-gif-search).
+- No database or LiveKit changes are needed. Voice, video and screen sharing
+  continue to require end-to-end encryption.
+
 ## v0.1.0-alpha.28
 
 ### Calls and screen sharing

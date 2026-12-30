@@ -151,6 +151,11 @@ impl ApiClient {
         self.request::<(), _>(Method::GET, "/instance", None, false).await
     }
 
+    /// Optional public client key for direct requests from a signed-in device.
+    pub async fn klipy_app_key(&self) -> Result<Option<String>, ClientError> {
+        self.get("/instance/klipy").await
+    }
+
     /// Registers and stores the session token on success.
     pub async fn register(&mut self, req: &RegisterRequest) -> Result<User, ClientError> {
         let session: SessionResponse = self.request(Method::POST, "/auth/register", Some(req), false).await?;

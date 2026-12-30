@@ -2324,6 +2324,21 @@ h1, h2, h3 { margin: 0; }
 .chat.side .composer-wrap { padding-left: 8px; padding-right: 8px; }
 .chat.side .composer-button { padding: 4px; }
 
-.gif-grid { display: flex; flex-wrap: wrap; gap: 8px; overflow-y: auto; min-height: 0; }
-.gif-card { display: flex; align-items: center; justify-content: center; position: relative; width: 140px; height: 96px; border-radius: 8px; background: var(--bg-0); cursor: pointer; overflow: hidden; }
+/* Four columns with a fixed row height shared with the native scroll observer. */
+.gif-grid { display: flex; flex-direction: column; min-height: 120px; height: 282px; overflow-y: auto; }
+.gif-row { display: flex; gap: 8px; height: 106px; flex-shrink: 0; padding-bottom: 8px; }
+.gif-card { display: flex; flex: 1 1 0; max-width: 24%; min-width: 0; align-items: center; justify-content: center; position: relative; border-radius: 9px; background: var(--bg-0); cursor: pointer; overflow: hidden; }
+.gif-preview { display: flex; width: 100%; height: 100%; align-items: center; justify-content: center; position: relative; }
 .gif-card:hover { background: var(--bg-hover); }
+.gif-star { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; color: white; font-size: 19px; border: none; border-radius: 15px; background: #17181ec9; cursor: pointer; }
+.gif-card .gif-star { position: absolute; z-index: 1; top: 5px; right: 5px; }
+.gif-star.saved, .gif-star:hover { color: #ffce58; }
+.gif-credit { font-weight: 600; font-size: 0.85rem; color: var(--text-2); }
+.gif-tabs, .gif-categories { display: flex; flex-wrap: wrap; gap: 6px; }
+.gif-tabs .button, .gif-categories .button { padding: 0 10px; height: 32px; }
+.gif-categories { overflow-y: auto; min-height: 56px; max-height: 255px; }
+.gif-categories .button { background: var(--bg-2); }
+.gif-shared { display: flex; flex-direction: column; gap: 4px; max-width: 404px; margin: 6px 0; }
+.gif-shared .row { align-items: center; }
+.gif-shared .gif-load { height: 32px; background: var(--bg-0); color: var(--accent-text); }
+.gif-playback { position: relative; height: 240px; width: 100%; background: var(--bg-0); border-radius: 10px; overflow: hidden; }

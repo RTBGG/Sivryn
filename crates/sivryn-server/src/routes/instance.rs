@@ -19,6 +19,14 @@ pub async fn info(State(state): State<AppState>) -> Json<InstanceInfo> {
     })
 }
 
+/// Only hand out the public client key. Searches and media never pass through Sivryn.
+pub async fn klipy(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> ([(axum::http::HeaderName, &'static str); 1], Json<Option<String>>) {
+    ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(state.config.klipy_app_key.clone()))
+}
+
 #[derive(Serialize)]
 pub struct InviteCode {
     pub code: String,

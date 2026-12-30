@@ -61,6 +61,7 @@ pub mod bundled_fonts;
 pub mod caret;
 // Sivryn patch: static text selection and bottom-pinned scrolling.
 mod stick_bottom;
+pub use stick_bottom::{unwatch_scroll, watch_scroll};
 pub mod scrollbar;
 pub mod zoom_anchor;
 pub mod text_selection;

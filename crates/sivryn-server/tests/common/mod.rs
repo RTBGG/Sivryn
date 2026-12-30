@@ -67,6 +67,7 @@ impl TestApp {
         let config = Config {
             bind: addr,
             instance_name: "Test".into(),
+            klipy_app_key: Some("example-client-key".into()),
             database_url,
             registration,
             session_ttl_days: 1,

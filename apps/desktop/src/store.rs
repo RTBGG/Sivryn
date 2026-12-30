@@ -219,6 +219,17 @@ impl Store {
         sealed.map(|s| self.open_sealed(&format!("kv:{key}"), &s)).transpose()
     }
 
+    pub fn gif_library(&self) -> Result<crate::klipy::Library, StoreError> {
+        match self.get("klipy-slugs")? {
+            None => Ok(Default::default()),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt),
+        }
+    }
+
+    pub fn save_gif_library(&self, library: &crate::klipy::Library) -> Result<(), StoreError> {
+        self.put("klipy-slugs", &serde_json::to_vec(library).map_err(|_| StoreError::Corrupt)?)
+    }
+
     pub fn markers(&self) -> Result<crate::ui::comfort::Markers, StoreError> {
         match self.get("chat-markers")? {
             None => Ok(Default::default()),

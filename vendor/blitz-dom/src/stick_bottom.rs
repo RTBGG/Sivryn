@@ -138,7 +138,31 @@ pub(crate) fn can_reuse_row(doc: &BaseDocument, node: &Node) -> bool {
     attr(node, "data-row-key").is_some() && node.layout_children.borrow().is_some() && clean(doc, node)
 }
 
+// Sivryn patch: notify a virtualized list after native wheel or scrollbar
+// movement. Dioxus Native does not dispatch a DOM scroll event here.
+type ScrollHandler = Box<dyn Fn(f32, f32, f32)>;
+thread_local! {
+    static WATCHERS: std::cell::RefCell<std::collections::HashMap<String, ScrollHandler>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn watch_scroll(id: String, handler: impl Fn(f32, f32, f32) + 'static) {
+    WATCHERS.with(|listeners| listeners.borrow_mut().insert(id, Box::new(handler)));
+}
+
+pub fn unwatch_scroll(id: &str) {
+    WATCHERS.with(|listeners| listeners.borrow_mut().remove(id));
+}
+
 pub(crate) fn after_scroll(doc: &mut BaseDocument, node: usize) {
+    let n = &doc.nodes[node];
+    if let Some(id) = attr(n, "data-scroll-watch") {
+        WATCHERS.with(|listeners| {
+            if let Some(notify) = listeners.borrow().get(id) {
+                notify(n.scroll_offset.y as f32, n.final_layout.size.height, n.final_layout.scroll_height());
+            }
+        });
+    }
     let Some(list) = doc.sticky.0.get_mut(&node) else { return };
     let n = &doc.nodes[node];
     list.scroll = n.scroll_offset.y as f32;

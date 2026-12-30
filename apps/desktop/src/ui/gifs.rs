@@ -1,202 +1,361 @@
-//! Explicit Openverse search. Only the search terms leave Sivryn, and
-//! selected files use the ordinary encrypted attachment path.
+//! KLIPY picker and opt-in playback. The message itself is an ordinary MLS
+//! text message, so older clients can show the same clickable page link.
 use super::{
     AppState, chat_view,
     icons::Icon,
     media::{FrameCanvas, Frames},
-    widgets::IconButton,
+    widgets::{IconButton, use_hover},
 };
-use crate::{files, i18n::t};
+use crate::{
+    files,
+    i18n::t,
+    klipy::{self, Feed, Hit, Key as AppKey, Library},
+};
 use dioxus_native::prelude::*;
-use reqwest::{Client, Url};
-use serde::Deserialize;
 use sivryn_client_core::protocol::ChannelId;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::watch;
 
-#[derive(Clone, PartialEq, Deserialize)]
-struct Hit {
-    title: String,
-    url: String,
-    license: String,
-    mature: bool,
-    filesize: Option<u64>,
-}
-
-const MAX: usize = 4 * 1024 * 1024;
-impl Hit {
-    fn allowed(&self) -> bool {
-        !self.mature
-            && matches!(self.license.as_str(), "cc0" | "pdm")
-            && self.filesize.is_none_or(|s| s <= MAX as u64)
-            && self.url.starts_with("https://upload.wikimedia.org/wikipedia/commons/")
-            && self.url.to_ascii_lowercase().ends_with(".gif")
+pub(super) fn change_library(mut state: AppState, edit: impl FnOnce(&mut Library)) {
+    let Some(s) = state.session.peek().clone() else { return };
+    let mut next = state.gif_library.peek().clone();
+    edit(&mut next);
+    if s.store.save_gif_library(&next).is_ok() {
+        state.gif_library.set(next);
+    } else {
+        state.toast(t("gif.save_error"), true);
     }
 }
 
-async fn get(url: Url, limit: usize) -> Option<Vec<u8>> {
-    static CLIENT: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
-    let client = CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .user_agent("Sivryn (+https://github.com/RTBGG/Sivryn)")
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(12))
-                .build()
-                .ok()
-        })
-        .as_ref()?;
-    let mut res = client.get(url).send().await.ok()?;
-    if !res.status().is_success() || res.content_length().is_some_and(|s| s > limit as u64) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await.ok()? {
-        if chunk.len() > limit - bytes.len() {
-            return None;
+fn choose(mut state: AppState, channel: ChannelId, slug: &str) {
+    let link = klipy::link(slug);
+    {
+        let mut composers = state.composer.write();
+        let c = composers.entry(channel).or_default();
+        if let Some(range) = klipy::shared(&c.draft).and_then(|slug| c.draft.substr_range(slug)) {
+            // The slice points at the exact slug outside Markdown code spans.
+            c.draft.replace_range(range, slug);
+        } else {
+            if !c.draft.is_empty() && !c.draft.ends_with('\n') {
+                c.draft.push('\n');
+            }
+            c.draft.push_str(&link);
         }
-        bytes.extend_from_slice(&chunk);
     }
-    Some(bytes)
-}
-
-async fn search(query: &str) -> Option<Vec<Hit>> {
-    #[derive(Deserialize)]
-    struct Response {
-        results: Vec<Hit>,
-    }
-    let mut url = Url::parse("https://api.openverse.org/v1/images/").ok()?;
-    url.query_pairs_mut()
-        .append_pair("q", query)
-        .append_pair("extension", "gif")
-        .append_pair("license", "cc0,pdm")
-        .append_pair("source", "wikimedia")
-        .append_pair("page_size", "12");
-    let result: Response = serde_json::from_slice(&get(url, 1024 * 1024).await?).ok()?;
-    Some(result.results.into_iter().filter(Hit::allowed).take(8).collect())
-}
-
-async fn download(url: &str) -> Option<(Frames, Vec<u8>)> {
-    let bytes = get(Url::parse(url).ok()?, MAX).await?;
-    tokio::task::spawn_blocking(move || {
-        files::check_gif(&bytes, 240, 32_000_000).ok()?;
-        let img =
-            image::load_from_memory_with_format(&bytes, image::ImageFormat::Gif).ok()?.thumbnail(140, 90).to_rgba8();
-        let frame = sivryn_media::RgbaFrame { width: img.width(), height: img.height(), data: img.into_raw() };
-        let (_, rx) = tokio::sync::watch::channel(Some(std::sync::Arc::new(frame)));
-        Some((Frames(rx), bytes))
-    })
-    .await
-    .ok()?
+    state.save_draft(channel);
+    state.modal.set(None);
+    chat_view::focus_composer(channel);
 }
 
 #[component]
-fn Card(hit: Hit, channel: ChannelId) -> Element {
-    let mut state = use_context::<AppState>();
-    let mut preview = use_resource(move || {
-        let url = hit.url.clone();
-        async move { download(&url).await }
-    });
-    let content = preview.read();
-    let Some(Some((frames, _))) = content.as_ref() else {
-        let text = if content.is_none() { t("common.wait") } else { t("gif.invalid") };
-        return rsx! {div{class:"gif-card muted small","{text}"}};
-    };
+fn Favorite(slug: String) -> Element {
+    let state = use_context::<AppState>();
+    let saved = state.gif_library.read().favorites.contains(&slug);
+    let class = if saved { "gif-star saved" } else { "gif-star" };
     rsx! {
-        div{class:"gif-card","data-tooltip":"{hit.title}",
-            onclick:move |_|{
-                let Some(Some((_,bytes)))=preview.write().take() else{return};
-                spawn(async move{
-                    let prepared=tokio::task::spawn_blocking(move||files::prepare("animation.gif".into(),bytes)).await;
-                    if let Ok(file)=prepared{
-                        chat_view::add_files(state,channel,vec![file]);
-                        state.modal.set(None);
-                    }else{state.toast(t("gif.invalid"),true);}
-                });
-            },
-            FrameCanvas{frames:frames.clone()}
+        button{class,title:if saved{t("gif.remove")}else{t("gif.add")},
+            onclick:move |e|{e.stop_propagation();change_library(state,|l|l.toggle(&slug));},
+            if saved{"★"}else{"☆"}
         }
     }
+}
+
+#[component]
+fn Playback(slug: String) -> Element {
+    let state = use_context::<AppState>();
+    let public_link = klipy::link(&slug);
+    let loaded = use_resource(move || {
+        let slug = slug.clone();
+        let session = state.session.peek().clone();
+        async move {
+            let session = session.ok_or(t("gif.error"))?;
+            let key = AppKey::configured(&session).await.ok_or(t("gif.no_key"))?;
+            let page = Feed::Saved(vec![slug]).fetch(&key, 1).await.map_err(klipy::Error::label)?;
+            let hit = page.data.first().ok_or(t("gif.invalid"))?;
+            // A large rendition may exceed the local decoding budget.
+            for small in [false, true] {
+                if let Some(url) = hit.url(small)
+                    && let Ok(decoded) = klipy::animation(url, small).await
+                {
+                    return Ok(Frames(files::play(decoded)));
+                }
+            }
+            Err(t("gif.invalid"))
+        }
+    });
+    let content = loaded.read();
+    match content.as_ref() {
+        Some(Ok(frames)) => rsx! {div{class:"gif-playback",FrameCanvas{frames:frames.clone()}}},
+        Some(Err(message)) => rsx! {
+            p{class:"muted small","{message}"}
+            button{class:"button ghost",onclick:move |_|files::open_link(&public_link),{t("gif.browser_open")}}
+        },
+        None => rsx! {p{class:"muted small",{t("common.wait")}}},
+    }
+}
+
+#[component]
+pub(super) fn SharedGif(slug: String) -> Element {
+    let mut open = use_signal(|| false);
+    rsx! {
+        div{class:"gif-shared",
+            div{class:"row",
+                button{class:"button ghost gif-load",onclick:move |_|open.toggle(),
+                    {if *open.read(){t("gif.hide")}else{t("gif.load")}}
+                }
+                Favorite{slug:slug.clone()}
+            }
+            if *open.read(){Playback{slug}}else{span{class:"muted small",{t("gif.consent")}}}
+        }
+    }
+}
+
+#[component]
+fn Preview(url: String) -> Element {
+    let (active, mark) = use_hover();
+    let gate = use_hook(|| std::rc::Rc::new(watch::channel(false)));
+    let changed = *gate.0.borrow() != active;
+    if changed {
+        gate.0.send_replace(active);
+    }
+    let rx = gate.1.clone();
+    let loaded = use_resource(move || {
+        let url = url.clone();
+        let rx = rx.clone();
+        async move { klipy::animation(&url, true).await.map(|d| Frames(files::play_gated(d, rx))) }
+    });
+    let content = loaded.read();
+    rsx! {
+        div{class:"gif-preview",onmousemove:mark,
+            match content.as_ref(){
+                None=>rsx!{"…"},
+                Some(Ok(frames))=>rsx!{FrameCanvas{frames:frames.clone()}},
+                Some(Err(_))=>rsx!{span{class:"muted small",{t("gif.invalid")}}},
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Results {
+    items: Vec<Hit>,
+    page: usize,
+    busy: bool,
+    end: bool,
+    error: Option<klipy::Error>,
+}
+fn load_page(mut results: Signal<Results>, api_key: AppKey, feed: Feed) {
+    let page = {
+        let mut r = results.write();
+        if r.busy || r.end {
+            return;
+        }
+        r.busy = true;
+        r.error = None;
+        r.page + 1
+    };
+    spawn(async move {
+        let response = feed.fetch(&api_key, page).await;
+        let mut r = results.write();
+        r.busy = false;
+        match response {
+            Ok(data) => {
+                r.page = page;
+                r.end = !data.has_next;
+                r.items.extend(data.data);
+            }
+            Err(error) => r.error = Some(error),
+        }
+    });
+}
+
+const ROW: f32 = 106.;
+const COLUMNS: usize = 4;
+
+#[component]
+fn Grid(api_key: AppKey, feed: Feed, channel: ChannelId) -> Element {
+    let state = use_context::<AppState>();
+    let results = use_signal(Results::default);
+    let mut top = use_signal(|| 0usize);
+    let load = move || load_page(results, api_key.clone(), feed.clone());
+    let first = load.clone();
+    use_effect(first);
+
+    // Keep placeholder rows for native scrolling. Unmount offscreen
+    // decoders and cancel obsolete page requests when the query changes.
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = use_hook(|| NEXT.fetch_add(1, Ordering::Relaxed));
+    let events = use_hook(move || {
+        let (tx, rx) = watch::channel((0., 0., 0.));
+        blitz_dom::watch_scroll(id.to_string(), move |offset, height, max| {
+            tx.send_replace((offset, height, max));
+        });
+        rx
+    });
+    use_drop(move || blitz_dom::unwatch_scroll(&id.to_string()));
+    let more = load.clone();
+    use_future(move || {
+        let mut events = events.clone();
+        let more = more.clone();
+        async move {
+            while events.changed().await.is_ok() {
+                let (offset, _, max) = *events.borrow_and_update();
+                let row = (offset / ROW) as usize;
+                if row != *top.peek() {
+                    top.set(row);
+                }
+                if offset + ROW >= max && results.peek().error.is_none() && !results.peek().busy && !results.peek().end
+                {
+                    more();
+                }
+            }
+        }
+    });
+    let r = results.read();
+    let row = *top.read();
+    rsx! {
+        div{class:"gif-grid","data-scroll-watch":"{id}",
+            for (i,hits) in r.items.chunks(COLUMNS).enumerate(){
+                div{class:"gif-row",key:"{i}",
+                    if i>=row.saturating_sub(1)&&i<=row+3{
+                        for (j,hit) in hits.iter().enumerate(){
+                            {
+                                let slug=hit.slug.clone();
+                                let usable=hit.usable();
+                                rsx!{
+                                    div{key:"{j}-{hit.slug}",class:"gif-card","data-tooltip":"{hit.title}",
+                                        onclick:move |_|if usable{choose(state,channel,&slug)},
+                                        if let Some(url)=hit.url(true){
+                                            Preview{url:url.to_owned()}
+                                        }else{span{class:"muted small","{hit.title}"}}
+                                        if usable{Favorite{slug:hit.slug.clone()}}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if r.busy {p{class:"muted",{t("common.wait")}}}
+            else if !r.end{
+                if let Some(err)=r.error{p{class:"muted",{err.label()}}}
+                button{class:"button ghost",onclick:move |_|load(),{if r.error.is_some(){t("gif.retry")}else{t("find.more")}}}
+            }else if r.items.is_empty(){p{class:"muted",{t("find.none")}}}
+        }
+    }
+}
+
+#[component]
+fn Categories(api_key: AppKey, onpick: EventHandler<String>) -> Element {
+    let data = use_resource(move || {
+        let key = api_key.clone();
+        async move { klipy::categories(&key).await }
+    });
+    let value = data.read();
+    match value.as_ref() {
+        Some(Ok(categories)) => rsx! {
+            div{class:"gif-categories",
+                for category in categories{
+                    {
+                        let query=category.query.clone();
+                        rsx!{button{class:"button ghost",onclick:move |_|onpick.call(query.clone()),"{category.category}"}}
+                    }
+                }
+            }
+        },
+        Some(Err(e)) => rsx! {p{class:"muted",{e.label()}}},
+        None => rsx! {p{{t("common.wait")}}},
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Tab {
+    Trending,
+    Categories,
+    Favorites,
+    Recent,
+    Search(String),
 }
 
 #[component]
 pub(super) fn GifSearch(channel: ChannelId) -> Element {
     let mut state = use_context::<AppState>();
     let mut query = use_signal(String::new);
-    let mut submitted = use_signal(String::new);
-    let results = use_resource(move || {
-        let q = submitted.read().clone();
-        async move { if q.is_empty() { Some(Vec::new()) } else { search(&q).await } }
+    let mut tab = use_signal(|| Tab::Trending);
+    let mut generation = use_signal(|| 0u64);
+    let configured = use_resource(move || {
+        let session = state.session.peek().clone();
+        async move { AppKey::configured(&session?).await }
     });
-    let mut submit = move || submitted.set(query.read().trim().chars().take(100).collect());
-    let list = results.read();
+    let loaded = configured.read();
+    let api_key = loaded.as_ref().and_then(Clone::clone);
+    let mut select = move |new_tab: Tab| {
+        tab.set(new_tab);
+        generation += 1;
+    };
+    let mut submit = move || {
+        let q = query.read().trim().chars().take(100).collect::<String>();
+        if configured.peek().as_ref().is_some_and(Option::is_some) {
+            select(if q.is_empty() { Tab::Trending } else { Tab::Search(q) });
+        } else if configured.peek().is_some() {
+            files::open_link(&klipy::explore(&q));
+        }
+    };
+    let current = tab.read().clone();
+    let feed = match &current {
+        Tab::Trending => Feed::Trending,
+        Tab::Search(term) => Feed::Search(term.clone()),
+        Tab::Favorites => Feed::Saved(state.gif_library.peek().favorites.clone()),
+        Tab::Recent => Feed::Saved(state.gif_library.peek().recent.clone()),
+        Tab::Categories => Feed::Trending,
+    };
     rsx! {
         div{class:"overlay",onclick:move |_|state.modal.set(None),
             div{class:"dialog wide history-dialog",onclick:move |e|e.stop_propagation(),
                 div{class:"dialog-header",
                     h2{{t("gif.title")}}
+                    span{class:"gif-credit","Powered by KLIPY"}
                     IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
                 }
-                p{class:"muted",{t("gif.privacy")}}
+                p{class:"muted small",{t("gif.privacy")}}
                 div{class:"row",
-                    input{class:"input",autofocus:"true",value:"{query}",maxlength:"100",oninput:move |e|query.set(e.value()),onkeydown:move |e|if e.key()==Key::Enter{submit()} }
-                    button{class:"button primary",onclick:move |_|submit(),{t("gif.search")}}
+                    input{class:"input",autofocus:"true",placeholder:"Search KLIPY",value:"{query}",maxlength:"100",
+                        oninput:move |e|query.set(e.value()),onkeydown:move |e|if e.key()==Key::Enter{e.prevent_default();submit()} }
+                    button{class:if loaded.is_none(){"button primary busy"}else{"button primary"},onclick:move |_|submit(),
+                        {if loaded.is_some()&&api_key.is_none(){t("gif.browser")}else{t("gif.search")}}
+                    }
                 }
-                if !submitted.read().is_empty(){
-                    if results.pending()||list.is_none(){p{{t("common.wait")}}}
-                    else if let Some(Some(hits))=list.as_ref(){
-                        if hits.is_empty(){p{{t("find.none")}}}
-                        div{class:"gif-grid",for hit in hits{Card{key:"{hit.url}",hit:hit.clone(),channel}}}
-                    }else{p{{t("gif.error")}}}
-                }
+                if let Some(key)=api_key{
+                    div{class:"gif-tabs",
+                        for (destination,label) in [(Tab::Trending,"gif.trends"),(Tab::Categories,"gif.categories"),(Tab::Favorites,"gif.favorites"),(Tab::Recent,"gif.recent")]{
+                            button{class:if current==destination{"button primary"}else{"button ghost"},
+                                onclick:move |_|{query.set(String::new());select(destination.clone())},{t(label)}
+                            }
+                        }
+                    }
+                    if current==Tab::Categories{
+                        Categories{api_key:key,onpick:move|q:String|{query.set(q.clone());select(Tab::Search(q))}}
+                    }else{
+                        Grid{key:"{generation}",api_key:key,feed,channel}
+                    }
+                }else if loaded.is_some(){
+                    p{class:"muted",{t("gif.no_key")}}
+                    p{class:"muted small",{t("gif.setup")}}
+                    for (label,list) in [("gif.favorites",state.gif_library.read().favorites.clone()),("gif.recent",state.gif_library.read().recent.clone())]{
+                        if !list.is_empty(){
+                            h3{{t(label)}}
+                            div{class:"gif-categories",
+                                for slug in list{
+                                    div{class:"row",
+                                        button{class:"button ghost",onclick:{let value=slug.clone();move |_|choose(state,channel,&value)},"{slug}"}
+                                        Favorite{slug:slug.clone()}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }else{p{{t("common.wait")}}}
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn restrict_preview_sources_and_sizes() {
-        let mut hit = Hit {
-            title: "test".into(),
-            url: "https://upload.wikimedia.org/wikipedia/commons/a/ab/test.gif".into(),
-            license: "cc0".into(),
-            mature: false,
-            filesize: Some(MAX as u64),
-        };
-        assert!(hit.allowed());
-        hit.mature = true;
-        assert!(!hit.allowed());
-        hit.mature = false;
-        hit.filesize = Some(MAX as u64 + 1);
-        assert!(!hit.allowed());
-        hit.filesize = None;
-        hit.license = "by".into();
-        assert!(!hit.allowed());
-        hit.license = "pdm".into();
-        for url in [
-            "https://upload.wikimedia.org.example.org/wikipedia/commons/test.gif",
-            "http://upload.wikimedia.org/wikipedia/commons/test.gif",
-            "https://upload.wikimedia.org/wikipedia/commons/test.svg",
-        ] {
-            hit.url = url.into();
-            assert!(!hit.allowed());
-        }
-    }
-
-    #[tokio::test]
-    async fn openverse_search_and_preview() {
-        if std::env::var("SIVRYN_TEST_GIFS").as_deref() != Ok("1") {
-            return;
-        }
-        sivryn_client_core::install_crypto_provider();
-        let hits = search("fox dance").await.unwrap();
-        for hit in hits {
-            if download(&hit.url).await.is_some() {
-                return;
-            }
-        }
-        panic!("no usable GIF");
     }
 }

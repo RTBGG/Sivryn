@@ -26,6 +26,7 @@ pub fn api(max_upload_bytes: u64) -> Router<AppState> {
     let upload_limit = DefaultBodyLimit::max(max_upload_bytes as usize + UPLOAD_OVERHEAD);
     Router::new()
         .route("/instance", get(instance::info))
+        .route("/instance/klipy", get(instance::klipy))
         .route("/instance/invites", post(instance::create_invite))
         .route("/auth/register", post(auth::register))
         .route("/auth/login", post(auth::login))

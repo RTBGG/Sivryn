@@ -115,7 +115,17 @@ key changes, NVENC where available and software fallback.
 - Signaling, participant attributes, typing events and pin IDs are service
   metadata. Guild emoji images are guild assets. Messages, polls, replies and
   votes are encrypted. Bookmarks and unread markers stay in the local account
-  store. Explicit GIF searches contact Openverse and Wikimedia Commons.
+  store.
+- KLIPY queries originate in the desktop client. An authenticated
+  `GET /api/v1/instance/klipy` returns the optional client app key with
+  `Cache-Control: private, no-store`. No Sivryn session or user identifier
+  is sent to KLIPY. The picker sends a canonical page link as MLS text.
+  Automatic link previews exclude KLIPY. Playback requires an explicit
+  click and resolves the slug via the Items API. The client accepts HTTPS
+  media URLs from KLIPY's documented static domains, refuses redirects,
+  bounds decoding and keeps active previews in memory. Loading reveals
+  the viewer's IP and the requested GIF to KLIPY. Favorites and recent
+  slugs are local, sealed per account. The server stores neither list.
 
 **Client state:** each device's MLS state (identity, signing key, groups, unused key
 packages) is exported after every change into an encrypted SQLite database, next to the

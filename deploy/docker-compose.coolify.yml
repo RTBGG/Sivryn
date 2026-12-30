@@ -32,6 +32,7 @@ services:
       - SIVRYN_LIVEKIT_API_URL=http://livekit:7880
       - LIVEKIT_API_KEY=sivryn
       - LIVEKIT_API_SECRET=${SERVICE_PASSWORD_64_LIVEKIT}
+      - SIVRYN_KLIPY_APP_KEY=${SIVRYN_KLIPY_APP_KEY:-}
       - SIVRYN_INSTANCE_NAME=${SIVRYN_INSTANCE_NAME:-Sivryn}
       # open | invite_only | closed. The first account always becomes admin.
       - SIVRYN_REGISTRATION=${SIVRYN_REGISTRATION:-invite_only}

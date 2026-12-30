@@ -11,6 +11,8 @@ use sivryn_protocol::media::{CameraLimits, ScreenShareLimits, VideoCodec};
 pub struct Config {
     pub bind: SocketAddr,
     pub instance_name: String,
+    /// A distributable client app key, available to authenticated users.
+    pub klipy_app_key: Option<String>,
     pub database_url: String,
     pub registration: RegistrationMode,
     pub session_ttl_days: i64,
@@ -89,6 +91,7 @@ impl Config {
 
         Ok(Self {
             bind: var_or("SIVRYN_BIND", "0.0.0.0:8080").parse().context("SIVRYN_BIND is not a valid socket address")?,
+            klipy_app_key: env::var("SIVRYN_KLIPY_APP_KEY").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
             instance_name: var_or("SIVRYN_INSTANCE_NAME", "Sivryn"),
             database_url: required("SIVRYN_DATABASE_URL")?,
             registration,

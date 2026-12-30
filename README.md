@@ -40,9 +40,10 @@ server under your own domain with a single `docker compose up`.
   unread on this device, view reply threads, create polls and see who is typing.
   Server administrators can add custom emoji images, visible to guild members.
   Typing events carry a user, channel and active flag. Server emojis and typing
-  require server Alpha 28 or later. GIF search sends submitted queries to
-  Openverse and requests previews from Wikimedia Commons. Selected GIFs go
-  into the draft and use the encrypted attachment path.
+  require server Alpha 28 or later. The [KLIPY picker](#klipy-gif-search) supports
+  trending GIFs, categories, animated previews, favorites and recent shares.
+  Selected GIF links are end-to-end encrypted in chat. Opening a GIF contacts
+  KLIPY directly and reveals your IP address and the requested GIF to KLIPY.
 - **At home on Windows.** Notification area icon with status and speaking indicator, call
   buttons in the taskbar preview, starting with Windows and closing to the notification area.
 - **Familiar model:** servers (guilds) with categories, text and voice channels (voice channels
@@ -104,6 +105,33 @@ travel inside the encrypted messages). `SIVRYN_MAX_UPLOAD_MB` limits the size pe
 If you already run a reverse proxy, remove `caddy` from `COMPOSE_PROFILES` and proxy
 `/rtc*` and `/twirp*` to `127.0.0.1:7880` (LiveKit) and everything else to
 `127.0.0.1:8080` (Sivryn).
+
+### KLIPY GIF search
+
+Without an app key, the GIF button opens a search dialog with a browser option.
+Copy a `https://klipy.com/gifs/…` page link into chat to share it. Recipients
+can open the link in a browser. Local GIF files still use encrypted attachments.
+
+To enable in-app search and playback, obtain a **client app key** in the
+[KLIPY Partner Panel](https://partner.klipy.com/) and follow the
+[KLIPY integration requirements](https://docs.klipy.com/integration-requirements).
+Use an approved production key for a live deployment. Configure one of these
+locations, listed in priority order.
+
+1. Set `SIVRYN_KLIPY_APP_KEY` in the desktop process environment.
+2. On Windows, place just the key in `%LOCALAPPDATA%\Sivryn\klipy.key` on
+   the device, outside the project. Reopen the GIF picker after changing it.
+3. For an instance-wide default, set `SIVRYN_KLIPY_APP_KEY` in `deploy/.env`
+   or the Sivryn service environment in Coolify and recreate the Alpha 29 server.
+   **All signed-in users can read this key.** Never use a private credential.
+   No database migration or LiveKit setting is required for this feature.
+
+The client requests trends on opening the configured picker. Searches send
+the submitted term and UI locale directly to KLIPY. Favorites and the 48 most
+recently shared GIF IDs are stored locally in the encrypted account store.
+Opening a list resolves those IDs with KLIPY. No GIF copies are archived.
+The selected link goes into your draft. Each recipient decides whether to
+fetch it. A deleted GIF may become unavailable. See the [network allowlist](https://docs.klipy.com/network-requirements).
 
 ### Coolify
 
@@ -215,7 +243,7 @@ key in `apps/desktop/src/updater.rs`. The private key (PEM) lives in the reposit
 
 The GHCR package is private after its first push. Make it public once under
 *Package settings → Change visibility* so servers can pull it without logging in. Until there is
-a non-pre-release, set `SIVRYN_VERSION` (e.g. `0.1.0-alpha.28`) in `deploy/.env` or let compose
+a non-pre-release, set `SIVRYN_VERSION` (e.g. `0.1.0-alpha.29`) in `deploy/.env` or let compose
 build the image itself.
 
 ## Roadmap

@@ -209,6 +209,11 @@ fn complete(mut state: AppState, s: &Session, item: Pending, msg: Message) {
     let target = item.editing.unwrap_or(msg.id);
     let body = item.content.body.clone();
     let preview_needed = item.previews && item.content.embeds.is_empty() && preview::first_link(&body).is_some();
+    if item.editing.is_none()
+        && let Some(slug) = crate::klipy::shared(&body)
+    {
+        super::gifs::change_library(state, |library| library.sent(slug));
+    }
     let record = chat::store_own(s, msg, item.content);
     state.on_new_records(s, channel, vec![record], Delivery::Live);
     if item.editing.is_none()

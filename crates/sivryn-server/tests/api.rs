@@ -700,3 +700,16 @@ async fn guild_emojis_and_typing_are_scoped_to_authorized_members() {
     assert!(app.get_ok::<Vec<GuildWithChannels>>("/guilds", &member.token).await[0].emojis.is_empty());
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn klipy_key_is_only_available_to_members_of_the_instance() {
+    let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
+    let anonymous = ApiClient::new(&app.url).unwrap();
+    assert!(anonymous.klipy_app_key().await.is_err());
+    let owner = app.register("owner").await;
+    let api = anonymous.with_token(owner.token);
+    let response = reqwest::Client::new().get(format!("{}/api/v1/instance", app.url)).send().await.unwrap();
+    assert!(!response.text().await.unwrap().contains("example-client-key"));
+    assert_eq!(api.klipy_app_key().await.unwrap().as_deref(), Some("example-client-key"));
+    app.cleanup().await;
+}
