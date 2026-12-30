@@ -207,8 +207,19 @@ pub async fn upload(
     channel: ChannelId,
     file: &PendingFile,
 ) -> Result<Attachment, sivryn_client_core::ClientError> {
-    let (key, sealed) = encrypt(&file.bytes);
-    let uploaded = s.api.upload_attachment(channel, sealed.clone()).await?;
+    upload_progress(s, channel, file, |_| {}).await
+}
+
+pub async fn upload_progress(
+    s: &Session,
+    channel: ChannelId,
+    file: &PendingFile,
+    progress: impl Fn(u64) + Send + Sync + 'static,
+) -> Result<Attachment, sivryn_client_core::ClientError> {
+    let bytes = file.bytes.clone();
+    let (key, sealed) = tokio::task::spawn_blocking(move || encrypt(&bytes)).await.expect("attachment encryption task");
+    let sealed = Arc::new(sealed);
+    let uploaded = s.api.upload_with_progress(channel, sealed.clone(), progress).await?;
     // Big files don't stay in memory: keep the sender's copy on disk, so a
     // restart doesn't download it again.
     disk_write(uploaded.id, &sealed).await;
@@ -298,6 +309,96 @@ async fn disk_write(file: FileId, data: &[u8]) {
     }
 }
 
+pub fn rate_label(start: std::time::Instant, got: u64, total: u64) -> String {
+    let rate = (got as f64 / start.elapsed().as_secs_f64().max(0.1)) as u64;
+    format!("{}% · {}/s", (got.saturating_mul(100) / total.max(1)).min(99), human_size(rate))
+}
+
+pub fn memory_used(s: &Session) -> usize {
+    s.files.borrow().bytes + s.images.borrow().bytes
+}
+pub fn clear_memory(s: &Session) {
+    *s.files.borrow_mut() = Cache::default();
+    *s.images.borrow_mut() = Images::default();
+}
+
+/// Only UUID-named, complete media objects are ours. Never traverse subdirectories.
+pub fn disk_usage(clear: bool) -> std::io::Result<u64> {
+    let Some(dir) = disk_dir() else { return Ok(0) };
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || entry.file_name().to_string_lossy().parse::<FileId>().is_err() {
+            continue;
+        }
+        if clear {
+            std::fs::remove_file(entry.path())?;
+        } else {
+            total += entry.metadata()?.len();
+        }
+    }
+    Ok(total)
+}
+
+/// Drop EXIF segments without recompressing image data or flattening APNG.
+pub fn without_exif(mut file: PendingFile) -> Result<PendingFile, String> {
+    let bytes = file.bytes.as_slice();
+    let mut ranges = vec![];
+    let invalid = || crate::i18n::t("transfer.invalid").to_owned();
+    if bytes.starts_with(&[255, 216]) {
+        let mut i = 2;
+        while i < bytes.len() {
+            let start = i;
+            if bytes[i] != 255 {
+                return Err(invalid());
+            }
+            while bytes.get(i) == Some(&255) {
+                i += 1;
+            }
+            let marker = *bytes.get(i).ok_or_else(invalid)?;
+            i += 1;
+            if matches!(marker, 0xda | 0xd9) {
+                break;
+            }
+            if matches!(marker, 0x01 | 0xd0..=0xd7) {
+                continue;
+            }
+            let len = u16::from_be_bytes(bytes.get(i..i + 2).ok_or_else(invalid)?.try_into().unwrap()) as usize;
+            if len < 2 || i + len > bytes.len() {
+                return Err(invalid());
+            }
+            if marker == 0xe1 && bytes[i + 2..i + len].starts_with(b"Exif") {
+                ranges.push(start..i + len);
+            }
+            i += len;
+        }
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut i = 8;
+        while i < bytes.len() {
+            let len = u32::from_be_bytes(bytes.get(i..i + 4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
+            let end = i.checked_add(len + 12).filter(|end| *end <= bytes.len()).ok_or_else(invalid)?;
+            if &bytes[i + 4..i + 8] == b"eXIf" {
+                ranges.push(i..end);
+            }
+            i = end;
+        }
+    }
+    if !ranges.is_empty() {
+        let mut clean = Vec::with_capacity(bytes.len());
+        let mut offset = 0;
+        for r in ranges {
+            clean.extend_from_slice(&bytes[offset..r.start]);
+            offset = r.end;
+        }
+        clean.extend_from_slice(&bytes[offset..]);
+        file.bytes = Arc::new(clean);
+    }
+    Ok(file)
+}
+
 /// Deletes the least recently used cached files above the size limit.
 pub fn prune_disk_cache() {
     let Some(dir) = disk_dir() else { return };
@@ -305,6 +406,9 @@ pub fn prune_disk_cache() {
     let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|e| {
+            if !e.file_type().ok()?.is_file() || e.file_name().to_string_lossy().parse::<FileId>().is_err() {
+                return None;
+            }
             let meta = e.metadata().ok()?;
             Some((meta.modified().ok()?, meta.len(), e.path()))
         })
@@ -709,6 +813,20 @@ pub fn human_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exif_removal_preserves_image_data_and_refuses_truncated_segments() {
+        let mut png = Vec::new();
+        image::RgbaImage::new(4, 4).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut tagged = png.clone();
+        tagged.splice(33..33, b"\x00\x00\x00\x04eXIfabcd1234".iter().copied());
+        let stripped = without_exif(prepare("screen.png".into(), tagged)).unwrap();
+        assert_eq!(*stripped.bytes, png);
+        let jpeg = b"\xff\xd8\xff\xe1\x00\x08Exif\0\0\xff\xe2\0\x04ab\xff\xda\xff\xd9";
+        let stripped = without_exif(prepare("a.jpg".into(), jpeg.to_vec())).unwrap();
+        assert_eq!(stripped.bytes.as_slice(), b"\xff\xd8\xff\xe2\0\x04ab\xff\xda\xff\xd9");
+        assert!(without_exif(prepare("a.jpg".into(), jpeg[..6].to_vec())).is_err());
+    }
+
     #[test]
     fn draft_crop_is_lossless_and_chat_cache_is_bounded() {
         let original = image::RgbaImage::from_fn(30, 10, |x, y| image::Rgba([x as u8, y as u8, 1, 255]));

@@ -102,6 +102,29 @@ handles frame authentication and encryption. See `vendor/SIVRYN-PATCHES.md`.
 The opt-in LiveKit test in `screen/live_test.rs` exercises codec switches,
 key changes, live quality changes, hardware where available and software fallback.
 
+### Viewer and sender controls
+
+The shell maps a visible feed to a large view or tile and suspends hidden video. Screen
+reception preferences belong to the broadcaster within the active call, so a codec
+republish can replace a track without resetting the viewer's choice. Only subscribed
+GCM publications are eligible. Pausing a share also disables its associated share
+audio. Microphone subscriptions are independent. Camera simulcast allows dimension
+requests. Single-layer shares scale with libyuv before conversion to RGBA. A returned
+watch buffer is reusable only after all rendering references have gone away.
+
+The Windows player has a dedicated Win32 message thread and borrows the same decoded
+RGBA frame as the main window. The pointer is valid only through the synchronous
+paint step. A channel change can open the player automatically. Leaving the call
+drops the player. Sender pause replaces the outgoing picture with black and discards
+loopback samples. The capture devices remain open until sharing stops. A fresh
+connection requires the user to select the source again.
+
+The performance panel counts successful presentations of the main surface, including
+idle periods in the FPS denominator. Active gap excludes intervals of 250 ms or more.
+Codec timings are WebRTC cumulative averages where available. Hardware
+passthrough time is omitted because it excludes the actual encoder. Network charts
+retain up to 30 samples while the call statistics dialog is open.
+
 ## End-to-end encryption
 
 - Every channel is one MLS group whose members are **devices**.

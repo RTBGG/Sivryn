@@ -175,6 +175,9 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
   0×0 then, and drawing to the surface panicked ("failed to get surface texture: Outdated"),
   which closed the app on minimize.
 
+- `src/escape.rs` and `src/window.rs` forward horizontal arrow keys to the
+  open image viewer. Normal text editing retains its key events outside the viewer.
+
 ## anyrender_vello 0.6.2
 
 From [Dioxus AnyRender](https://github.com/DioxusLabs/anyrender/tree/86c9551ba24afc9c3bd9901066da418b67c5f04c/crates/anyrender_vello)
@@ -183,6 +186,7 @@ From [Dioxus AnyRender](https://github.com/DioxusLabs/anyrender/tree/86c9551ba24
 - `src/window_renderer.rs` uses the window-specific context below, compiles only the
   selected antialiasing method (MSAA 16 by default) and logs Vello initialization time.
   The selected method is fixed for the lifetime of the renderer.
+  It also records elapsed render time through presentation and device polling.
 
 ## wgpu_context 0.1.2
 
@@ -197,6 +201,8 @@ From [Dioxus AnyRender](https://github.com/DioxusLabs/anyrender/tree/03ae9a42045
   initialization can time out on the OpenGL context lock.
 - `src/surface_renderer.rs` records the first presentation for startup error handling,
   retries a lost or outdated surface once and skips transient timeouts after startup.
+  `src/performance.rs` aggregates successful presents, intervals below 250 ms and render
+  durations. The desktop samples these on demand and shows the selected adapter/backend.
 
 ## sonora-agc2 0.3.0 and sonora-common-audio 0.3.0
 

@@ -36,6 +36,7 @@ pub struct Settings {
     pub member_list: bool,
     /// Attach previews of the first link to messages you send.
     pub link_previews: bool,
+    pub remove_exif: bool,
     /// Fetch visible KLIPY GIFs directly from the provider in chat.
     pub auto_load_klipy: bool,
     /// Folded channel categories.
@@ -72,6 +73,7 @@ impl Default for Settings {
             muted_users: Default::default(),
             member_list: true,
             link_previews: true,
+            remove_exif: false,
             auto_load_klipy: true,
             collapsed_categories: Default::default(),
             confirm_voice_switch: true,
@@ -104,6 +106,7 @@ pub struct VideoSettings {
     pub screen_codec: Option<VideoCodec>,
     pub screen_sharpness: u8,
     pub stream_overlay: bool,
+    pub auto_pip: bool,
     /// Share the shared window's (or the system's) sound along with the picture.
     pub screen_audio: bool,
     /// The share picker's last tab: windows (`true`) or screens.
@@ -122,6 +125,7 @@ impl Default for VideoSettings {
             screen_codec: None,
             screen_sharpness: 50,
             stream_overlay: false,
+            auto_pip: false,
             screen_audio: true,
             share_windows_tab: false,
         }

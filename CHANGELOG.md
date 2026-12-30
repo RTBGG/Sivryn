@@ -3,6 +3,43 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.32
+
+### Streams and calls
+
+- Pop out a remote stream into a resizable Windows player. Move it to another monitor,
+  double-click for fullscreen, scroll for volume, press M to mute or T to toggle always
+  on top. Automatic picture-in-picture on channel changes is optional under Settings → Video.
+- Choose Auto, Original, 1080p, 720p, Audio only or Pause per broadcaster. Voice stays
+  connected. Auto reduces small tiles and suspends hidden video. Single-layer shares
+  scale locally at the original network bitrate. Multiple available layers can be
+  selected through LiveKit.
+- Switch sources, change shared audio or pause picture and sound from the sharing gear.
+  Confirm resuming after reconnecting. A fresh call requires selecting the source again.
+- Reuse video buffers, limit preview work and avoid converting invisible frames.
+  About and connection statistics show GPU, renderer, presentation rate, frame intervals,
+  rendering time, memory and cache usage. Calls add capture and codec timings where
+  available, dropped frames and a recent history of jitter and packet loss.
+
+### Chat and files
+
+- Browse media, files, links and pins by chat. Find the original message with surrounding
+  context, browse image sets with the arrow keys, copy images or save attachments.
+- Combine local search filters such as `from:alex in:general has:image after:2026-01-01`.
+  German equivalents include `von:`, `hat:`, `vor:` and `nach:`.
+- View transfer progress and speed, cancel a transfer or retry a failed file. Completed
+  attachments in the same outgoing message are kept for retries. Privacy settings let
+  you clear the media cache and optionally strip EXIF from JPEG and PNG uploads.
+- Shared KLIPY GIFs now show their favorite star inside the top-right corner. GIFs and
+  images follow their own aspect ratio without a dark frame. Picker thumbnails fill their
+  tiles, while the chat keeps the complete picture.
+
+### Privacy and compatibility
+
+- No server migration is required for these client features on Alpha 31. MLS chat and
+  encrypted call media remain mandatory. Search stays on this device. Existing KLIPY
+  loading preferences also apply to the media drawer. Loading a GIF contacts KLIPY.
+
 ## v0.1.0-alpha.31
 
 ### Screen sharing

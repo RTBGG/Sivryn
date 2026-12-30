@@ -11,6 +11,7 @@ use sivryn_media::{MediaPlayer, RgbaFrame};
 use tokio::sync::watch;
 
 use super::icons::{Icon, Svg};
+use super::widgets::IconButton;
 use super::{AppState, Services, ViewerImage, menu};
 use crate::files;
 use crate::i18n::t;
@@ -123,12 +124,15 @@ pub fn ImageAttachment(
         });
     });
 
+    let album = try_consume_context::<Album>().unwrap_or_default();
     let open = {
         let attachment = attachment.clone();
         let url = url.clone();
-        move |_| open_viewer(state, attachment.clone(), url.clone())
+        move |_| open_viewer(state, attachment.clone(), url.clone(), album.clone())
     };
     let title = attachment.name.clone();
+    let (rw, rh) =
+        frames.read().as_ref().and_then(|f| f.borrow().as_ref().map(|f| (f.width, f.height))).unwrap_or((w, h));
     // The canvas binds its frames once, so the real image needs a new one.
     // Keys only take effect in lists, hence the one-item list.
     let shown = match (frames.read().clone(), placeholder) {
@@ -138,7 +142,7 @@ pub fn ImageAttachment(
     };
 
     rsx! {
-        div { class: "chat-image", "data-visibility-watch":"{watch_id}", style: "width: {w}px; aspect-ratio: {w} / {h};", title: "{title}", onclick: open,
+        div { class: "chat-image", "data-visibility-watch":"{watch_id}", style: "width: {w}px; aspect-ratio: {rw} / {rh};", title: "{title}", onclick: open,
             onmousedown: move |e| {
                 if let Some((x, y)) = menu::right_click(&e) {
                     e.stop_propagation();
@@ -158,7 +162,31 @@ pub fn ImageAttachment(
     }
 }
 
-fn open_viewer(mut state: AppState, attachment: Attachment, url: Option<String>) {
+#[derive(Clone, Default)]
+pub struct Album(pub Rc<std::cell::RefCell<Vec<Attachment>>>);
+pub(super) fn album_images(content: &sivryn_client_core::protocol::model::MessageContent) -> Vec<Attachment> {
+    content
+        .attachments
+        .iter()
+        .filter(|a| a.mime.starts_with("image/"))
+        .chain(content.embeds.iter().filter(|e| e.image_only).filter_map(|e| e.image.as_ref()))
+        .cloned()
+        .collect()
+}
+pub(super) fn navigate(state: AppState, forward: bool) {
+    let Some(current) = state.viewer.peek().clone() else { return };
+    let entries = current.album.0.borrow();
+    let Some(index) = entries.iter().position(|a| Some(a) == current.attachment.as_ref()) else { return };
+    if entries.len() < 2 {
+        return;
+    }
+    let next = if forward { index + 1 } else { index + entries.len() - 1 } % entries.len();
+    open_viewer(state, entries[next].clone(), None, current.album.clone());
+}
+fn open_viewer(mut state: AppState, attachment: Attachment, url: Option<String>, album: Album) {
+    *state.viewer_request.write() += 1;
+    let token = *state.viewer_request.peek();
+    let navigating = state.viewer.peek().is_some();
     let Some(s) = state.session.cloned() else { return };
     spawn_forever(async move {
         let bytes = match files::fetch(&s, &attachment).await {
@@ -167,10 +195,17 @@ fn open_viewer(mut state: AppState, attachment: Attachment, url: Option<String>)
         };
         // Full resolution up to a sane maximum for the GPU texture.
         let decoded = tokio::task::spawn_blocking(move || files::decode(&bytes, 8192, 8192)).await;
+        if *state.viewer_request.peek() != token
+            || (navigating && state.viewer.peek().is_none())
+            || !state.session.peek().as_ref().is_some_and(|active| Rc::ptr_eq(&active.store, &s.store))
+        {
+            return;
+        }
         match decoded {
             Ok(Ok(d)) => {
                 let (width, height) = (d.width, d.height);
                 state.viewer.set(Some(ViewerImage {
+                    album,
                     frames: files::play(d),
                     width,
                     height,
@@ -259,10 +294,22 @@ pub fn ImageViewer() -> Element {
                             menu::open(state, x, y, menu::image_items(a));
                         }
                     },
-                    FrameCanvas { frames: Frames(image.frames.clone()) }
+                    for frame in [image.frames.clone()]{
+                        FrameCanvas {key:"{image.attachment.as_ref().map(|a|a.file_id):?}",frames:Frames(frame)}
+                    }
                 }
             }
             div { class: "viewer-bar", onclick: move |e| e.stop_propagation(),
+                if image.album.0.borrow().len()>1{
+                    div{class:"viewer-nav",
+                        button{class:"button ghost",title:t("library.previous"),onclick:move |_|navigate(state,false),"←"}
+                        button{class:"button ghost",title:t("library.next"),onclick:move |_|navigate(state,true),"→"}
+                    }
+                }
+                if let Some(a)=image.attachment.clone(){
+                    IconButton{icon:Icon::Copy,size:17,title:t("media.copy_image"),onclick:{let a=a.clone();move |_|menu::run(state,menu::MenuAction::CopyImage(a.clone()))}}
+                    DownloadButton{attachment:a}
+                }
                 span { class: "viewer-name", "{image.name}" }
                 span { class: "muted", "{image.width} × {image.height} · {percent} %" }
                 span { class: "muted small", {t("media.zoom_hint")} }
@@ -666,21 +713,48 @@ use std::rc::Rc;
 #[component]
 pub fn DownloadButton(attachment: Attachment) -> Element {
     let state = use_context::<AppState>();
+    let mut status = use_signal(String::new);
+    let mut cancel = use_signal(|| None::<watch::Sender<bool>>);
     let save = move |_| {
         let Some(s) = state.session.cloned() else { return };
+        if let Some(tx) = cancel.peek().as_ref() {
+            tx.send_replace(true);
+            return;
+        }
         let attachment = attachment.clone();
-        spawn_forever(async move {
-            match files::fetch(&s, &attachment).await {
-                Ok(bytes) => match files::save_as(&attachment.name, bytes).await {
+        let (tx, mut rx) = watch::channel(false);
+        cancel.set(Some(tx));
+        status.set(t("common.wait").to_owned());
+        spawn(async move {
+            let start = std::time::Instant::now();
+            let mut last = None;
+            let result = tokio::select! {
+                biased;
+                _=rx.changed()=>None,
+                result=files::fetch_with_progress(&s,&attachment,|got,total|{
+                    if last.is_none_or(|t:std::time::Instant|t.elapsed().as_millis()>120){
+                        status.set(files::rate_label(start,got,total.unwrap_or(attachment.size)));last=Some(std::time::Instant::now());
+                    }
+                })=>Some(result)
+            };
+            cancel.set(None);
+            status.set(String::new());
+            match result {
+                Some(Ok(bytes)) => match files::save_as(&attachment.name, bytes).await {
                     Ok(true) => state.toast(t("media.saved"), false),
                     Ok(false) => {}
                     Err(e) => state.report(Err(e)),
                 },
-                Err(e) => state.report(Err(e)),
+                Some(Err(e)) => state.report(Err(e)),
+                None => {}
             }
         });
     };
-    rsx! { div { class: "icon-button", title: t("media.download"), onclick: save, Svg { icon: Icon::Download, size: 16 } } }
+    let active = cancel.read().is_some();
+    rsx! {
+        if active{span{class:"small","{status}"}}
+        div{class:"icon-button",title:if active{t("common.cancel")}else{t("media.download")},onclick:save,Svg{icon:if active{Icon::X}else{Icon::Download},size:16}}
+    }
 }
 
 /// Any other file: name, size and a download button.

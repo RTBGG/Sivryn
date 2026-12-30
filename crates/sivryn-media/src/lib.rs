@@ -21,6 +21,8 @@ mod direct;
 mod hdr_capture;
 #[cfg(windows)]
 mod nvenc;
+#[cfg(windows)]
+pub mod pip;
 pub mod player;
 pub mod screen;
 pub mod screen_audio;

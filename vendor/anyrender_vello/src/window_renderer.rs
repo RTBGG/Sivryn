@@ -207,6 +207,7 @@ impl WindowRenderer for VelloWindowRenderer {
 
         debug_timer!(timer, feature = "log_frame_times");
 
+        let started = std::time::Instant::now();
         // Regenerate the vello scene
         draw_fn(&mut VelloScenePainter {
             inner: &mut self.scene,
@@ -236,6 +237,7 @@ impl WindowRenderer for VelloWindowRenderer {
         timer.record_time("present");
 
         render_surface.device().poll(wgpu::PollType::Wait).unwrap();
+        wgpu_context::performance::rendered(started.elapsed());
 
         timer.record_time("wait");
         timer.print_times("vello: ");

@@ -193,6 +193,7 @@ fn begin(mut state: AppState, channel: ChannelId, engine: sivryn_media::AudioEng
     state.connecting.set(Some(channel));
     state.reconnecting.set(mode == JoinMode::Recover);
     let old = state.call.take();
+    let repick = mode == JoinMode::Recover && old.as_ref().is_some_and(|c| c.sharing);
     let lock = state.voice_lock.peek().clone();
     spawn_forever(async move {
         if let Some(old) = old {
@@ -216,6 +217,10 @@ fn begin(mut state: AppState, channel: ChannelId, engine: sivryn_media::AudioEng
                 Ok(()) => {
                     state.connecting.set(None);
                     state.reconnecting.set(false);
+                    if repick && state.modal.peek().is_none() {
+                        state.toast(t("share.restore"), false);
+                        state.modal.set(Some(Modal::PickScreen));
+                    }
                     match mode {
                         JoinMode::User { camera: true } => toggle_camera(state),
                         JoinMode::Afk => state.toast(t("call.moved_afk"), false),
@@ -348,6 +353,8 @@ async fn connect_inner(
         focus: None,
         auto_focus: true,
         strip_hidden: false,
+        receive: Default::default(),
+        audio_busy: false,
     }));
     spawn_forever(state.refresh_voice());
 
@@ -421,7 +428,10 @@ async fn connect_inner(
                         });
                     }
                 }
-                CallEvent::ParticipantLeft { identity } => c.participants.retain(|p| p.identity != identity),
+                CallEvent::ParticipantLeft { identity } => {
+                    c.participants.retain(|p| p.identity != identity);
+                    c.receive.remove(&identity);
+                }
                 CallEvent::MuteChanged { identity, muted } => {
                     if let Some(p) = c.participants.iter_mut().find(|p| p.identity == identity) {
                         p.muted = muted;
@@ -441,10 +451,19 @@ async fn connect_inner(
                     drop(call);
                     state.toast(t("call.unencrypted"), true);
                 }
-                CallEvent::Reconnecting => state.reconnecting.set(true),
+                CallEvent::Reconnecting => {
+                    if c.sharing {
+                        pause(c, true);
+                    }
+                    state.reconnecting.set(true)
+                }
                 CallEvent::Reconnected => {
                     state.reconnecting.set(false);
+                    let resume = c.sharing;
                     drop(call);
+                    if resume && state.modal.peek().is_none() {
+                        state.modal.set(Some(Modal::StreamQuality));
+                    }
                     spawn_forever(state.refresh_voice());
                 }
                 CallEvent::Disconnected { retry } => {
@@ -494,8 +513,8 @@ pub fn hang_up(mut state: AppState) {
     }
 }
 
-pub fn stop_share(mut state: AppState) {
-    let parts = state.call.write().as_mut().map(|c| {
+fn take_share(mut state: AppState) -> Option<(Option<ScreenShare>, Option<ScreenAudio>)> {
+    state.call.write().as_mut().map(|c| {
         c.sharing = false;
         if let Some(share) = c.share.borrow().as_ref() {
             let sid = share.preview.track_sid.clone();
@@ -506,7 +525,10 @@ pub fn stop_share(mut state: AppState) {
             p.sharing = false;
         }
         (c.share.borrow_mut().take(), c.share_audio.borrow_mut().take())
-    });
+    })
+}
+pub fn stop_share(state: AppState) {
+    let parts = take_share(state);
     if let Some((share, audio)) = parts {
         if share.is_some() {
             super::use_services_engine().play(Sound::ShareStop);
@@ -579,6 +601,22 @@ pub fn toggle_camera(mut state: AppState) {
     });
 }
 
+pub(super) fn stage_focus(c: &CallState) -> Option<Focus> {
+    c.focus
+        .clone()
+        .filter(|f| match f {
+            Focus::Screen(sid) => c.feeds.iter().any(|s| &s.track_sid == sid),
+            Focus::User(id) => c.participants.iter().any(|p| &p.identity == id),
+        })
+        // Others' screens come up large by themselves, your own preview doesn't.
+        .or_else(|| {
+            c.feeds
+                .iter()
+                .find(|s| s.source == TrackSource::Screenshare && s.participant != c.identity)
+                .filter(|_| c.auto_focus)
+                .map(|s| Focus::Screen(s.track_sid.clone()))
+        })
+}
 /// The call grid with controls. `compact` is the version above a DM's chat.
 #[component]
 pub fn CallView(#[props(default)] compact: bool) -> Element {
@@ -591,21 +629,7 @@ pub fn CallView(#[props(default)] compact: bool) -> Element {
     // One screen share or participant can be shown large; the rest go into
     // a strip below (which can be hidden).
     let screens: Vec<VideoFeed> = c.feeds.iter().filter(|f| f.source == TrackSource::Screenshare).cloned().collect();
-    let focus = c
-        .focus
-        .clone()
-        .filter(|f| match f {
-            Focus::Screen(sid) => screens.iter().any(|s| &s.track_sid == sid),
-            Focus::User(id) => c.participants.iter().any(|p| &p.identity == id),
-        })
-        // Others' screens come up large by themselves, your own preview doesn't.
-        .or_else(|| {
-            screens
-                .iter()
-                .find(|s| s.participant != c.identity)
-                .filter(|_| c.auto_focus)
-                .map(|s| Focus::Screen(s.track_sid.clone()))
-        });
+    let focus = stage_focus(c);
     let participants = c.participants.clone();
     let speakers = c.speakers.clone();
     let cameras: Vec<VideoFeed> = c.feeds.iter().filter(|f| f.source == TrackSource::Camera).cloned().collect();
@@ -1075,13 +1099,18 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
         (v1 - v0) * map_h
     );
     let minimap_feed = feed.clone();
+    let mode = super::streams::mode(state, &sid);
+    let showing = !matches!(mode, sivryn_media::video::Receive::Audio | sivryn_media::video::Receive::Paused);
+    let controls = full_sid.clone();
+    let paused = Some(feed_owner.as_str()) == own_identity.as_deref()
+        && state.call.read().as_ref().is_some_and(|c| c.share.borrow().as_ref().is_some_and(|s| s.paused()));
 
     rsx! {
         div {
             class: if large { "tile screen large" } else { "tile screen" },
             onmousemove: mark,
             onclick: move |_| toggle_focus(state, Focus::Screen(sid.clone())),
-            VideoCanvas { feed, view: Some(shared.clone()) }
+            if paused {span{{t("share.paused")}}}else if showing {VideoCanvas { feed, view: Some(shared.clone()) }} else {span{{super::streams::label(mode)}}}
             if state.settings.read().video.stream_overlay{
                 super::call_stats::Metrics{owner:feed_owner.clone()}
             }
@@ -1093,14 +1122,14 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
                 div { class: "tile-controls",
                     // The sound of someone else's stream (one's own isn't played).
                     if Some(feed_owner.as_str()) != own_identity.as_deref() {
-                        StreamVolume { identity: feed_owner.clone() }
+                        super::streams::Controls{sid:controls} StreamVolume { identity: feed_owner.clone() }
                     }
-                    FullscreenButton { sid: full_sid }
+                    if showing && !paused{FullscreenButton { sid: full_sid }}
                 }
             }
             // While zoomed: the whole picture with a frame for the shown part,
             // which can be dragged around.
-            if current.zoom > 1.0 {
+            if showing && !paused && current.zoom > 1.0 {
                 div {
                     class: "minimap",
                     style: "width: {map_w:.0}px; height: {map_h:.0}px;",
@@ -1228,10 +1257,72 @@ pub(super) fn QualityControls(#[props(default)] draft: Option<Signal<crate::sett
     }
 }
 
+fn pause(c: &CallState, value: bool) {
+    if let Some(audio) = c.share_audio.borrow().as_ref() {
+        audio.paused.store(value, std::sync::atomic::Ordering::Release);
+    }
+    if let Some(share) = c.share.borrow().as_ref() {
+        share.set_paused(value);
+    }
+}
+
+fn switch_audio(mut state: AppState) {
+    let Some(c) = state.call.peek().clone() else { return };
+    if c.audio_busy {
+        return;
+    }
+    let Some(room) = c.call.borrow().as_ref().map(|vc| vc.room.clone()) else { return };
+    let Some((sid, target, source)) =
+        c.share.borrow().as_ref().map(|s| (s.preview.track_sid.clone(), s.audio_target, s.source.clone()))
+    else {
+        return;
+    };
+    let previous = c.share_audio.borrow_mut().take();
+    if let Some(call) = state.call.write().as_mut() {
+        call.audio_busy = true;
+    }
+    spawn_forever(async move {
+        if let Some(audio) = previous {
+            audio.stop().await;
+        } else if let Some(target) = target.filter(|target| match target {
+            LoopbackTarget::Process(pid) => window_process(source.id) == Some(*pid),
+            LoopbackTarget::AllExcept(_) => true,
+        }) {
+            match ScreenAudio::start_paused(room, target).await {
+                Ok(audio) => {
+                    let current = state.call.peek().as_ref().filter(|a| Rc::ptr_eq(&a.call, &c.call)).and_then(|a| {
+                        a.share.borrow().as_ref().filter(|s| s.preview.track_sid == sid).map(|s| s.paused())
+                    });
+                    if let Some(paused) = current {
+                        audio.paused.store(paused, std::sync::atomic::Ordering::Release);
+                        *c.share_audio.borrow_mut() = Some(audio);
+                    } else {
+                        audio.stop().await;
+                    }
+                }
+                Err(e) => state.toast(format!("{}: {e}", t("share.audio_failed")), true),
+            }
+        } else {
+            state.toast(t("share.audio_failed"), true);
+        }
+        if let Some(active) = state.call.write().as_mut().filter(|a| Rc::ptr_eq(&a.call, &c.call)) {
+            active.audio_busy = false;
+        }
+    });
+}
+
 #[component]
 pub(super) fn StreamQuality() -> Element {
     let mut state = use_context::<AppState>();
     let draft = use_signal(|| state.settings.peek().video.clone());
+    let (paused, audio, busy) = state
+        .call
+        .read()
+        .as_ref()
+        .map(|c| {
+            (c.share.borrow().as_ref().is_some_and(|s| s.paused()), c.share_audio.borrow().is_some(), c.audio_busy)
+        })
+        .unwrap_or_default();
     let original = use_hook(|| {
         state.call.peek().as_ref().and_then(|c| c.share.borrow().as_ref().map(|s| s.preview.track_sid.clone()))
     });
@@ -1239,6 +1330,13 @@ pub(super) fn StreamQuality() -> Element {
         div{class:"overlay",onclick:move |_|state.modal.set(None),
             div{class:"dialog wide",onclick:move |e|e.stop_propagation(),
                 div{class:"dialog-header",h2{{t("share.change")}} IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}}
+                div{class:"dialog-actions",
+                    button{class:"button ghost",disabled:busy,onclick:move |_|state.modal.set(Some(Modal::PickScreen)),{t("share.switch")}}
+                    button{class:"button ghost",disabled:busy,onclick:move |_|switch_audio(state),{t(if audio{"share.audio_off"}else{"share.audio_on"})}}
+                    button{class:"button primary",onclick:move |_|{
+                        if let Some(c)=state.call.write().as_ref(){pause(c,!paused)}
+                    },{t(if paused{"share.resume"}else{"share.pause"})}}
+                }
                 div{class:"share-options",QualityControls{draft:Some(draft)}}
                 div{class:"dialog-actions",
                     button{class:"button ghost",onclick:move |_|state.modal.set(None),{t("common.cancel")}}
@@ -1290,7 +1388,26 @@ pub fn ScreenPicker() -> Element {
         let engine = services.engine.clone();
         starting.set(true);
         error.set(None);
+        let previous = if c.sharing { take_share(state) } else { None };
+        let (done, wait) = tokio::sync::oneshot::channel();
+        spawn_forever(async move {
+            if let Some((share, audio)) = previous {
+                if let Some(audio) = audio {
+                    audio.stop().await;
+                }
+                if let Some(share) = share {
+                    share.stop().await;
+                }
+            }
+            let _ = done.send(());
+        });
         spawn(async move {
+            if wait.await.is_err()
+                || !state.call.peek().as_ref().is_some_and(|active| Rc::ptr_eq(&active.call, &c.call))
+            {
+                starting.set(false);
+                return;
+            }
             let result =
                 ScreenShare::start(room.clone(), &source, &limits, video.screen_hint, video.screen_codec).await;
             match result {
@@ -1304,12 +1421,12 @@ pub fn ScreenPicker() -> Element {
                     let preview_id = share.preview.track_sid.clone();
                     let preview = share.preview.clone();
                     if video.screen_audio {
-                        let target = match source.kind {
-                            SourceKind::Window => window_process(source.id).map(LoopbackTarget::Process),
-                            SourceKind::Screen => Some(LoopbackTarget::AllExcept(std::process::id())),
-                        };
+                        let target = share.audio_target.filter(|target| match target {
+                            LoopbackTarget::Process(pid) => window_process(source.id) == Some(*pid),
+                            LoopbackTarget::AllExcept(_) => true,
+                        });
                         if let Some(target) = target {
-                            match ScreenAudio::start(room, target).await {
+                            match ScreenAudio::start_paused(room, target).await {
                                 Ok(audio)
                                     if state
                                         .call
@@ -1317,6 +1434,7 @@ pub fn ScreenPicker() -> Element {
                                         .as_ref()
                                         .is_some_and(|active| Rc::ptr_eq(&active.call, &c.call)) =>
                                 {
+                                    audio.paused.store(false, std::sync::atomic::Ordering::Release);
                                     *c.share_audio.borrow_mut() = Some(audio)
                                 }
                                 Ok(audio) => {
@@ -1734,9 +1852,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 while doc.poll(None) {}
-                if let Some(id) = doc.query_selector(".stat-group").unwrap() {
+                if let Some(id) = doc.query_selector(".stat-group.network").unwrap() {
                     let text = doc.get_node(id).unwrap().text_content();
                     assert!(text.contains("Ping") && text.contains(t("stats.encryption")));
+                    assert!(doc.query_selector(".network-history").unwrap().is_some());
+                    let perf = doc.query_selector(".stat-group.performance").unwrap().unwrap();
+                    let perf = doc.get_node(perf).unwrap().text_content();
+                    assert!(perf.contains(t("perf.frames")) && perf.contains(t("perf.cache")));
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

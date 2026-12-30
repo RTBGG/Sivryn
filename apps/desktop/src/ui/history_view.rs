@@ -47,6 +47,7 @@ pub(super) fn set_pin(mut state: AppState, channel: ChannelId, id: MessageId, pi
 pub(super) fn HistoryButtons(channel: ChannelId) -> Element {
     let mut state = use_context::<AppState>();
     rsx! {
+        IconButton{icon:Icon::Image,size:18,title:t("library.title"),onclick:move |_|state.modal.set(Some(Modal::Gallery(channel)))}
         IconButton{icon:Icon::Bookmark,size:18,title:t("saved.title"),onclick:move |_|state.modal.set(Some(Modal::Saved(channel)))}
         IconButton{icon:Icon::Pin,size:18,title:t("pins.title"),onclick:move |_|state.modal.set(Some(Modal::History(channel,true)))}
         IconButton{icon:Icon::Search,size:18,title:t("find.title"),onclick:move |_|state.modal.set(Some(Modal::History(channel,false)))}
@@ -54,37 +55,123 @@ pub(super) fn HistoryButtons(channel: ChannelId) -> Element {
 }
 
 type Hit = (ChannelId, MessageId);
-fn matches_text(msg: &ChatMessage, terms: &[&str], label: impl Fn(crate::mentions::Token) -> String) -> bool {
-    let Some(content) = &msg.content else { return false };
-    let mut text = crate::mentions::plain(&content.body, label);
-    for option in &content.poll {
-        text.push(' ');
-        text.push_str(option);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Image,
+    Video,
+    Media,
+    File,
+    Link,
+    Pins,
+}
+impl Kind {
+    fn matches(self, c: &sivryn_client_core::protocol::model::MessageContent) -> bool {
+        match self {
+            Self::Image => {
+                c.attachments.iter().any(|a| a.mime.starts_with("image/"))
+                    || c.embeds.iter().any(|e| e.image_only && e.image.is_some())
+                    || crate::klipy::shared(&c.body).is_some()
+            }
+            Self::Video => c.attachments.iter().any(|a| a.mime.starts_with("video/")),
+            Self::Media => Self::Image.matches(c) || Self::Video.matches(c),
+            Self::File => !c.attachments.is_empty(),
+            Self::Link => links(&c.body).next().is_some(),
+            Self::Pins => true,
+        }
     }
-    for a in &content.attachments {
-        text.push(' ');
-        text.push_str(&a.name);
-    }
-    let text = text.to_lowercase();
-    terms.iter().all(|term| text.contains(term))
 }
 
+fn links(body: &str) -> impl Iterator<Item = &str> {
+    crate::markdown::outside_code(body).into_iter().flat_map(crate::preview::segments).filter_map(|s| match s {
+        crate::preview::Segment::Link(link) => Some(link),
+        _ => None,
+    })
+}
+
+#[derive(Default)]
+struct Query<'a> {
+    words: Vec<&'a str>,
+    author: Option<&'a str>,
+    room: Option<&'a str>,
+    kinds: Vec<Kind>,
+    before: Option<chrono::NaiveDate>,
+    after: Option<chrono::NaiveDate>,
+}
+impl<'a> Query<'a> {
+    fn parse(text: &'a str) -> Result<Self, String> {
+        let mut q = Self::default();
+        let invalid = || t("find.invalid").to_owned();
+        for token in text.split_whitespace() {
+            let Some((key, value)) = token.split_once(':') else {
+                q.words.push(token);
+                continue;
+            };
+            match key {
+                "von" | "from" => q.author = Some(value.trim_start_matches('@')),
+                "in" => q.room = Some(value.trim_start_matches('#')),
+                "vor" | "before" => q.before = Some(value.parse().map_err(|_| invalid())?),
+                "nach" | "after" => q.after = Some(value.parse().map_err(|_| invalid())?),
+                "hat" | "has" => q.kinds.push(match value {
+                    "bild" | "image" => Kind::Image,
+                    "video" => Kind::Video,
+                    "datei" | "file" => Kind::File,
+                    "link" => Kind::Link,
+                    _ => return Err(invalid()),
+                }),
+                _ => q.words.push(token),
+            }
+        }
+        if q.author == Some("") || q.room == Some("") {
+            return Err(invalid());
+        }
+        Ok(q)
+    }
+    fn matches(&self, msg: &ChatMessage, label: impl Fn(crate::mentions::Token) -> String) -> bool {
+        let Some(c) = &msg.content else { return false };
+        if !self.kinds.iter().all(|kind| kind.matches(c)) {
+            return false;
+        }
+        if self.before.is_some() || self.after.is_some() {
+            let Some(day) = chrono::DateTime::from_timestamp_millis(msg.created_at)
+                .map(|d| d.with_timezone(&chrono::Local).date_naive())
+            else {
+                return false;
+            };
+            if self.before.is_some_and(|end| day >= end) || self.after.is_some_and(|start| day <= start) {
+                return false;
+            }
+        }
+        if self.words.is_empty() {
+            return true;
+        }
+        let mut text = crate::mentions::plain(&c.body, label);
+        for term in c.poll.iter().chain(c.attachments.iter().map(|a| &a.name)) {
+            text.push(' ');
+            text.push_str(term);
+        }
+        let text = text.to_lowercase();
+        self.words.iter().all(|word| text.contains(word))
+    }
+}
 async fn search(
     state: AppState,
     channel: ChannelId,
     all: bool,
     query: String,
     limit: usize,
+    category: Option<Kind>,
 ) -> Result<Vec<Hit>, String> {
     let Some(s) = state.session.peek().clone() else { return Ok(vec![]) };
     let query = crate::emoji::expand(&query).to_lowercase();
-    let terms = query.split_whitespace().collect::<Vec<_>>();
-
-    if terms.is_empty() {
+    let mut terms = Query::parse(&query)?;
+    if let Some(kind) = category {
+        terms.kinds.push(kind);
+    }
+    if query.trim().is_empty() && category.is_none() {
         return Ok(vec![]);
     }
     tokio::time::sleep(Duration::from_millis(180)).await;
-    let channels = if all {
+    let channels = if all || (category.is_none() && terms.room.is_some()) {
         state
             .guilds
             .peek()
@@ -100,6 +187,9 @@ async fn search(
         if !state.channel_permissions(channel).allows(Permissions::VIEW_CHANNEL) {
             continue;
         }
+        if terms.room.is_some_and(|room| state.channel_name(channel).to_lowercase() != room) {
+            continue;
+        }
         let guild = state.guild_of(channel);
         let mut before = None;
         loop {
@@ -111,7 +201,13 @@ async fn search(
             before = rows.last().map(|m| m.id);
             let short = rows.len() < 32;
             for msg in rows {
-                if matches_text(&msg, &terms, |token| state.mention_label(guild, token)) {
+                if terms.author.is_some_and(|name| {
+                    state.username(msg.author).to_lowercase() != name
+                        && state.display_name_in(guild, msg.author).to_lowercase() != name
+                }) {
+                    continue;
+                }
+                if terms.matches(&msg, |token| state.mention_label(guild, token)) {
                     hits.push((channel, msg.id));
                     if hits.len() > limit {
                         return Ok(hits);
@@ -128,9 +224,19 @@ async fn search(
 }
 
 #[component]
-pub(super) fn HistoryDialog(channel: ChannelId, pins: bool, #[props(default)] saved: bool) -> Element {
+pub(super) fn HistoryDialog(
+    channel: ChannelId,
+    pins: bool,
+    #[props(default)] saved: bool,
+    #[props(default)] gallery: bool,
+) -> Element {
     let mut state = use_context::<AppState>();
     let mut query = use_signal(String::new);
+    let mut category = use_signal(|| Kind::Media);
+    let tab = *category.read();
+    let pins = pins || gallery && tab == Kind::Pins;
+    let album = use_hook(super::media::Album::default);
+    use_context_provider(|| album.clone());
     let mut all = use_signal(|| false);
     let mut limit = use_signal(|| 40usize);
     let mut focus = use_signal(|| None::<Hit>);
@@ -139,7 +245,9 @@ pub(super) fn HistoryDialog(channel: ChannelId, pins: bool, #[props(default)] sa
         let all = *all.read();
         let limit = *limit.read();
         let _ = state.messages.read();
-        search(state, channel, all, text, limit)
+        let tab = *category.read();
+        let kind = (gallery && tab != Kind::Pins).then_some(tab);
+        search(state, channel, all, text, limit, kind)
     });
     let Some(s) = state.session.cloned() else { return rsx! {} };
     let completed = result.read();
@@ -159,7 +267,7 @@ pub(super) fn HistoryDialog(channel: ChannelId, pins: bool, #[props(default)] sa
             Some(Some(ids)) if ids.is_empty() => hint = Some(t("pins.none")),
             Some(Some(ids)) => hits.extend(ids.iter().map(|id| (channel, *id))),
         }
-    } else if query.read().trim().is_empty() {
+    } else if !gallery && query.read().trim().is_empty() {
         hint = Some(t("find.hint"));
     } else if result.pending() {
         hint = Some("…");
@@ -167,6 +275,7 @@ pub(super) fn HistoryDialog(channel: ChannelId, pins: bool, #[props(default)] sa
         match completed.as_ref() {
             Some(Ok(found)) if found.is_empty() => hint = Some(t("find.none")),
             Some(Ok(found)) => hits = found.clone(),
+            Some(Err(_)) => hint = Some(t("find.invalid")),
             _ => hint = Some(t("find.missing")),
         }
     }
@@ -186,29 +295,58 @@ pub(super) fn HistoryDialog(channel: ChannelId, pins: bool, #[props(default)] sa
             rows.push((ch, id, None));
         }
     }
+    let mut previous = None;
+    let mut months = std::collections::HashMap::new();
+    let mut images = Vec::new();
+    for (_, id, msg) in &rows {
+        let Some(msg) = msg else { continue };
+        if let Some(c) = &msg.content {
+            images.extend(super::media::album_images(c));
+        }
+        if gallery
+            && focus.read().is_none()
+            && let Some(date) = chrono::DateTime::from_timestamp_millis(msg.created_at)
+        {
+            let month = date.with_timezone(&chrono::Local).format("%m / %Y").to_string();
+            if previous.as_ref() != Some(&month) {
+                months.insert(*id, month.clone());
+                previous = Some(month);
+            }
+        }
+    }
+    *album.0.borrow_mut() = images;
     rsx! {
         div{class:"overlay",onclick:move |_|state.modal.set(None),
-            div{class:"dialog wide history-dialog",onclick:move |e|e.stop_propagation(),
+            div{class:if gallery{"dialog history-dialog gallery-drawer"}else{"dialog wide history-dialog"},onclick:move |e|e.stop_propagation(),
                 div{class:"dialog-header",
-                    h2{ {if pins{t("pins.title")}else if saved{t("saved.title")}else{t("find.title")}} }
+                    h2{ {if gallery{t("library.title")}else if pins{t("pins.title")}else if saved{t("saved.title")}else{t("find.title")}} }
                     IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
+                }
+                if gallery && focus.read().is_none(){
+                    div{class:"gallery-tabs",
+                        for (k,name) in [(Kind::Media,"library.media"),(Kind::File,"library.files"),(Kind::Link,"library.links"),(Kind::Pins,"pins.title")]{
+                            button{class:if tab==k{"button primary"}else{"button ghost"},onclick:move |_|{category.set(k);limit.set(40);query.set(String::new());},{t(name)}}
+                        }
+                    }
                 }
                 if focus.read().is_some(){
                     button{class:"button ghost",onclick:move |_|focus.set(None),{t("find.back")}}
                 }else if !pins&&!saved{
                     div{class:"row",
-                        input{class:"input",autofocus:true,placeholder:t("find.title"),value:"{query}",
+                        input{class:"input",autofocus:!gallery,placeholder:if gallery{t("library.filter")}else{t("find.title")},value:"{query}",
                             oninput:move |e|{query.set(e.value());limit.set(40);}
                         }
-                        button{class:"button ghost",onclick:move |_|{all.toggle();limit.set(40);},
+                        if !gallery{button{class:"button ghost",onclick:move |_|{all.toggle();limit.set(40);},
                             {if *all.read(){t("find.all").to_owned()}else{state.channel_name(channel)}}
-                        }
+                        }}
                     }
                 }
+                if !gallery && !pins && !saved && focus.read().is_none(){span{class:"hint",{t("find.syntax")}}}
                 if let Some(hint)=hint{p{class:"muted","{hint}"}}
                 div{class:"history-list",
                     for (ch,id,msg) in rows{
                         div{key:"{ch}-{id}",class:if *focus.read()==Some((ch,id)){"history-hit selected"}else{"history-hit"},
+                            if let Some(month)=months.get(&id){div{class:"gallery-month","{month}"}}
                             if pins && pinned(state,ch,id) && msg.as_ref().is_none_or(|m|m.content.is_none()){
                                 OlderPin{channel:ch,id}
                             }else if let Some(msg)=msg{
@@ -216,11 +354,33 @@ pub(super) fn HistoryDialog(channel: ChannelId, pins: bool, #[props(default)] sa
                                     {state.display_name_in(state.guild_of(ch),msg.author)}
                                     span{class:"muted","  ·  {state.channel_name(ch)}  ·  {chat_view::day_label(msg.created_at)} {chat_view::time_label(msg.created_at)}"}
                                 }
-                                chat_view::MessageBody{channel:ch,msg}
+                                if gallery && focus.read().is_none() && !pins {
+                                    if let Some(c)=msg.content.as_ref(){
+                                        if tab==Kind::File{
+                                            for a in &c.attachments{super::media::FileAttachment{key:"{a.file_id}",attachment:a.clone()}}
+                                        }else if tab==Kind::Link{
+                                            for link in links(&c.body){
+                                                {let url=link.to_string();rsx!{div{class:"link",onclick:move |_|crate::files::open_link(&url),"{link}"}}}
+                                            }
+                                        }else{
+                                            div{class:"gallery-grid",
+                                                for a in super::media::album_images(c){
+                                                    super::media::ImageAttachment{key:"{a.file_id}",attachment:a}
+                                                }
+                                            }
+                                            for a in c.attachments.iter().filter(|a|a.mime.starts_with("video/")){
+                                                super::media::VideoAttachment{key:"{a.file_id}",attachment:a.clone()}
+                                            }
+                                            if let Some(slug)=crate::klipy::shared(&c.body){
+                                                super::gifs::SharedGif{key:"{id}-{slug}-{state.settings.read().auto_load_klipy}",slug:slug.to_string(),automatic:state.settings.read().auto_load_klipy,onready:move |_|{}}
+                                            }
+                                        }
+                                    }
+                                }else{chat_view::MessageBody{channel:ch,msg}}
                             }else{p{class:"muted",{t("find.missing")}}}
                             div{class:"row",
                                 if focus.read().is_none(){
-                                    button{class:"button ghost",onclick:move |_|focus.set(Some((ch,id))),{t("find.context")}}
+                                    button{class:"button ghost",onclick:move |_|focus.set(Some((ch,id))),{if gallery{t("library.goto")}else{t("find.context")}}}
                                 }
                                 if state.markers.read().saved.contains(&(ch,id)){
                                     button{class:"button ghost",onclick:move |_|super::comfort::bookmark(state,ch,id),{t("saved.remove")}}
@@ -261,5 +421,45 @@ fn OlderPin(channel: ChannelId, id: MessageId) -> Element {
         },
         Some(None) => rsx! {p{class:"muted",{t("find.missing")}}},
         None => rsx! {p{class:"muted","…"}},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sivryn_client_core::protocol::{UserId, model::MessageContent};
+
+    #[test]
+    fn filter_ten_thousand_rows_with_reactions_and_gif_links() {
+        let q = Query::parse("von:@alice in:#lobby hat:bild hat:link vor:2026-01-03 nach:2025-12-30 morning").unwrap();
+        assert_eq!((q.author, q.room), (Some("alice"), Some("lobby")));
+        for invalid in ["von:", "in:#", "hat:nichts", "nach:2025-02-29", "before:today"] {
+            assert!(Query::parse(invalid).is_err());
+        }
+        let author = UserId::new();
+        let mut count = 0;
+        for i in 0..10_000 {
+            let msg = ChatMessage {
+                id: MessageId::new(),
+                author,
+                created_at: 1767268800000,
+                edited: false,
+                leaving: false,
+                arrived: None,
+                local_id: None,
+                reactions: vec![("🙂".to_owned(), vec![author])],
+                content: Some(MessageContent {
+                    body: if i % 3 == 0 {
+                        "https://klipy.com/gifs/good-morning-morning-104--k6YGvbOs0"
+                    } else {
+                        "morning https://example.test"
+                    }
+                    .to_owned(),
+                    ..Default::default()
+                }),
+            };
+            count += usize::from(q.matches(&msg, |_| String::new()));
+        }
+        assert_eq!(count, 3334);
     }
 }

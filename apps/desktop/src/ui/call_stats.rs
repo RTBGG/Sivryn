@@ -4,6 +4,65 @@ use dioxus_native::prelude::*;
 use sivryn_media::stats::{CallStats, ConnectionQuality, QualityLimitationReason, Sampler};
 use std::time::Duration;
 
+#[cfg(windows)]
+fn working_set() -> Option<usize> {
+    use windows::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut info = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: pseudo-handle of this process and a correctly sized counters structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut info, info.cb) }
+        .as_bool()
+        .then_some(info.WorkingSetSize)
+}
+#[cfg(not(windows))]
+fn working_set() -> Option<usize> {
+    None
+}
+
+#[component]
+pub(super) fn Performance() -> Element {
+    use wgpu_context::performance;
+    let state = use_context::<AppState>();
+    let mut values = use_signal(|| (0., Duration::ZERO, Duration::ZERO));
+    use_future(move || async move {
+        performance::sample();
+        let mut start = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (n, gap, render) = performance::sample();
+            values.set((n as f64 / start.elapsed().as_secs_f64(), gap, render));
+            start = std::time::Instant::now();
+        }
+    });
+    let (fps, gap, render) = *values.read();
+    let cache = state.session.peek().as_ref().map(crate::files::memory_used).unwrap_or_default();
+    let ram = metric(working_set().map(|n| n as f64), 1048576., "MiB", 0);
+    let gpu = performance::ADAPTER.get().cloned().unwrap_or_default();
+    rsx! {
+        div{class:"stat-group performance",
+            strong{{t("perf.title")}}
+            {row("GPU",gpu)}
+            {row(t("perf.frames"),format!("{fps:.1} · {:.1} ms",gap.as_secs_f64()*1000.))}
+            {row(t("perf.render"),format!("{:.1} ms",render.as_secs_f64()*1000.))}
+            {row(t("perf.cache"),format!("{ram} · {} MiB",cache/1048576))}
+            span{class:"hint",{t("perf.idle")}}
+        }
+    }
+}
+
+fn history(label: &str, values: impl Iterator<Item = Option<f64>>, scale: f64, unit: &str) -> Element {
+    rsx! {div{class:"stat-row",span{class:"muted","{label}"}
+        div{class:"network-history",
+            for v in values{
+                {let size=v.unwrap_or_default().clamp(0.,scale)*26./scale+2.;
+                let hint=metric(v,1.,unit,2);
+                rsx!{div{class:"network-bar",style:"height:{size}px",title:"{hint}"}}}
+            }
+        }
+    }}
+}
 fn metric(value: Option<f64>, divisor: f64, unit: &str, precision: usize) -> String {
     match value.filter(|v| v.is_finite() && *v >= 0.0) {
         Some(n) => format!("{:.*} {unit}", precision, n / divisor),
@@ -83,7 +142,7 @@ fn report(snapshot: Option<&CallStats>) -> serde_json::Value {
                 let codec = ["AV1", "H264", "VP8", "VP9"].into_iter().find(|c| *c == v.codec);
                 json!({"outgoing":v.sender.is_none(),"width":v.width,"height":v.height,"fps":v.fps,
             "bitrate_bps":v.bps,"target_bps":v.target_bps,"codec":codec,"encoder":implementation(&v.encoder),
-            "decoder":implementation(&v.decoder),"limitation":v.limitation.map(|l|format!("{l:?}"))})
+            "dropped":v.dropped,"processing_ms":v.processing_ms,"decoder":implementation(&v.decoder),"limitation":v.limitation.map(|l|format!("{l:?}"))})
             })
             .collect::<Vec<_>>();
         json!({"encrypted":s.encrypted,"ping_ms":s.ping_ms,"jitter_ms":s.jitter_ms,"loss_percent":s.loss_percent,
@@ -126,6 +185,7 @@ pub(super) fn Export() -> Element {
 pub fn Statistics() -> Element {
     let mut state = use_context::<AppState>();
     let mut data = use_signal(|| None::<CallStats>);
+    let mut samples = use_signal(std::collections::VecDeque::new);
     let mut error = use_signal(|| false);
     // Closing the dialog cancels the sampler. A new call gets fresh counters.
     use_future(move || async move {
@@ -144,6 +204,13 @@ pub fn Statistics() -> Element {
                     break;
                 }
                 error.set(snapshot.is_none());
+                if let Some(s) = snapshot.as_ref() {
+                    let mut list = samples.write();
+                    if list.len() >= 30 {
+                        list.pop_front();
+                    }
+                    list.push_back((s.jitter_ms, s.loss_percent));
+                }
                 data.set(snapshot);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -151,19 +218,21 @@ pub fn Statistics() -> Element {
     });
     let reconnecting = *state.reconnecting.read();
     let limit = state.call.read().as_ref().map(|c| c.join.screen_share.max_bitrate_bps as f64);
+    let capture = state.call.peek().as_ref().and_then(|c| c.share.borrow().as_ref().and_then(|s| s.capture_ms()));
+    let samples = samples.read();
     let data = data.read();
     rsx! {
         div {class:"overlay",onclick:move |_|state.modal.set(None),
-            div {class:"dialog call-stats", onclick:move |e|e.stop_propagation(),
+            div {class:"dialog wide call-stats", onclick:move |e|e.stop_propagation(),
                 div {class:"dialog-header",
                     h2 {{t("stats.title")}}
                     IconButton {icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
                 }
-                Export{}
+                Export{} Performance{}
                 if reconnecting {
                     span {class:"muted",{t("call.reconnecting")}}
                 } else if let Some(s)=data.as_ref(){
-                    div {class:"stat-group",
+                    div {class:"stat-group network",
                         div {class:"stat-row",
                             span {class:"muted",{t("stats.quality")}}
                             span {class:if matches!(s.quality,ConnectionQuality::Good|ConnectionQuality::Excellent) {"gate-open"} else {"mic-warning"},
@@ -178,6 +247,9 @@ pub fn Statistics() -> Element {
                         {row("Ping",metric(s.ping_ms,1.0,"ms",0))}
                         {row("Audio-Jitter",metric(s.jitter_ms,1.0,"ms",1))}
                         {row(t("stats.loss"),metric(s.loss_percent,1.0,"%",1))}
+                        span{class:"hint",{t("perf.network")}}
+                        {history("Jitter",samples.iter().map(|v|v.0),50.,"ms")}
+                        {history(t("stats.loss"),samples.iter().map(|v|v.1),10.,"%")}
                         {row(t("stats.mic"),metric(s.audio_bps,1000.0,"kbit/s",1))}
                         {row(t("stats.encryption"),t(if s.encrypted {"common.yes"}else{"common.no"}).into())}
                     }
@@ -192,8 +264,10 @@ pub fn Statistics() -> Element {
                             {row(t("share.resolution"),if screen.width>0 {format!("{} × {}",screen.width,screen.height)} else {String::new()})}
                             {row(t("share.fps"),metric((screen.width>0).then_some(screen.fps),1.0,"FPS",0))}
                             {row("Codec",screen.codec.clone())}
+                            {row(if screen.sender.is_none(){"Encoder Ø"}else{"Decoder Ø"},metric(screen.processing_ms,1.,"ms",2))}
+                            if let Some(n)=screen.dropped{{row(t("perf.loss"),n.to_string())}}
                             if screen.sender.is_none(){
-                                {row("Encoder",screen.encoder.clone())}
+                                {row(t("perf.capture"),metric(capture,1.,"ms",2))}{row("Encoder",screen.encoder.clone())}
                                 {row(t("stats.limit"),metric(limit,1e6,"Mbit/s",2))}
                                 {row(t("stats.target"),metric(screen.target_bps,1e6,"Mbit/s",2))}
                                 {row(t("stats.total"),metric(screen.bps,1e6,"Mbit/s",2))}

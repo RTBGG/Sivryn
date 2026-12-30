@@ -66,6 +66,20 @@ pub fn client_size() -> Option<(f64, f64)> {
     None
 }
 
+pub fn minimized() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{IsIconic, IsWindowVisible},
+        };
+        if let Some(h) = blitz_shell::window_control::native_handles().first() {
+            let h = HWND(*h as *mut _);
+            return unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() };
+        }
+    }
+    false
+}
 #[cfg(windows)]
 mod imp {
     use windows::Win32::Foundation::RECT;
@@ -89,7 +103,15 @@ mod imp {
         // SAFETY: plain window queries; `found` points to a live Vec below.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == std::process::id() && IsWindowVisible(hwnd).as_bool() {
+            if pid == std::process::id()
+                && IsWindowVisible(hwnd).as_bool()
+                && windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                ) as u32
+                    & windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW.0
+                    == 0
+            {
                 (*(found.0 as *mut Vec<HWND>)).push(hwnd);
             }
         }

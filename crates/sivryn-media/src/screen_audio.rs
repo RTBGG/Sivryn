@@ -51,6 +51,7 @@ pub fn window_process(source_id: u64) -> Option<u32> {
 
 /// A running screen audio capture. Dropping it stops capture.
 pub struct ScreenAudio {
+    pub paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     room: Arc<Room>,
@@ -59,6 +60,12 @@ pub struct ScreenAudio {
 
 impl ScreenAudio {
     pub async fn start(room: Arc<Room>, target: LoopbackTarget) -> Result<Self, MediaError> {
+        Self::start_inner(room, target, false).await
+    }
+    pub async fn start_paused(room: Arc<Room>, target: LoopbackTarget) -> Result<Self, MediaError> {
+        Self::start_inner(room, target, true).await
+    }
+    async fn start_inner(room: Arc<Room>, target: LoopbackTarget, initially_paused: bool) -> Result<Self, MediaError> {
         crate::call::require_encrypted(&room)?;
         let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 2, 0);
         let stop = Arc::new(AtomicBool::new(false));
@@ -73,7 +80,8 @@ impl ScreenAudio {
             }
         }
         let mut guard = Starting(Some(stop.clone()));
-        let thread = spawn_loopback(target, source.clone(), stop.clone()).await?;
+        let paused = Arc::new(AtomicBool::new(initially_paused));
+        let thread = spawn_loopback(target, source.clone(), stop.clone(), paused.clone()).await?;
 
         let track = LocalAudioTrack::create_audio_track("screen-audio", RtcAudioSource::Native(source));
         let options = TrackPublishOptions {
@@ -93,7 +101,7 @@ impl ScreenAudio {
             }
         };
         guard.0.take();
-        Ok(Self { stop, thread: Some(thread), room, track_sid: publication.sid() })
+        Ok(Self { paused, stop, thread: Some(thread), room, track_sid: publication.sid() })
     }
 
     pub async fn stop(mut self) {
@@ -127,7 +135,7 @@ pub fn capture_probe(target: LoopbackTarget, seconds: u64) -> Result<Vec<i16>, M
     *PROBE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
     let source = NativeAudioSource::new(AudioSourceOptions::default(), RATE, 2, 0);
     let stop = Arc::new(AtomicBool::new(false));
-    let thread = futures::executor::block_on(spawn_loopback(target, source, stop.clone()))?;
+    let thread = futures::executor::block_on(spawn_loopback(target, source, stop.clone(), Arc::default()))?;
     std::thread::sleep(std::time::Duration::from_secs(seconds));
     stop.store(true, Ordering::Relaxed);
     let _ = thread.join();
@@ -138,6 +146,7 @@ async fn spawn_loopback(
     target: LoopbackTarget,
     source: NativeAudioSource,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, MediaError> {
     // Awaited, not blocked on: callers run on the UI thread.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -145,7 +154,7 @@ async fn spawn_loopback(
         .name("sivryn-screen-audio".into())
         .spawn(move || {
             #[cfg(windows)]
-            wasapi::run(target, source, stop, ready_tx);
+            wasapi::run(target, source, stop, paused, ready_tx);
             #[cfg(not(windows))]
             {
                 let _ = (target, source, stop);
@@ -302,6 +311,7 @@ mod wasapi {
         target: LoopbackTarget,
         source: NativeAudioSource,
         stop: Arc<AtomicBool>,
+        paused: Arc<AtomicBool>,
         ready: tokio::sync::oneshot::Sender<Result<(), MediaError>>,
     ) {
         // SAFETY: balanced by CoUninitialize at the end of this thread.
@@ -375,7 +385,9 @@ mod wasapi {
                     break;
                 }
                 let count = frames as usize * 2;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                if paused.load(Ordering::Acquire) {
+                    framer.pending.clear();
+                } else if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     framer.push(&vec![0i16; count]);
                 } else {
                     let samples = unsafe { std::slice::from_raw_parts(data as *const i16, count) };

@@ -61,9 +61,10 @@ fn Favorite(slug: String) -> Element {
 }
 
 #[component]
-fn Playback(slug: String, onready: EventHandler<bool>) -> Element {
+fn Playback(slug: String, onready: EventHandler<bool>, size: Signal<Option<(u32, u32)>>) -> Element {
     let state = use_context::<AppState>();
     let public_link = klipy::link(&slug);
+    let favorite = slug.clone();
     let loaded = use_resource(move || {
         let slug = slug.clone();
         let session = state.session.peek().clone();
@@ -77,7 +78,8 @@ fn Playback(slug: String, onready: EventHandler<bool>) -> Element {
                 if let Some(url) = hit.url(small)
                     && let Ok(decoded) = klipy::animation(url, small).await
                 {
-                    return Ok(Frames(files::play(decoded)));
+                    let dims = (decoded.width, decoded.height);
+                    return Ok((Frames(files::play(decoded)), dims));
                 }
             }
             Err(t("gif.invalid"))
@@ -85,12 +87,20 @@ fn Playback(slug: String, onready: EventHandler<bool>) -> Element {
     });
     use_effect(move || {
         if let Some(result) = loaded.read().as_ref() {
+            if let Ok((_, dimensions)) = result {
+                let mut size = size;
+                if *size.peek() != Some(*dimensions) {
+                    size.set(Some(*dimensions));
+                }
+            }
             onready.call(result.is_ok());
         }
     });
     let content = loaded.read();
     match content.as_ref() {
-        Some(Ok(frames)) => rsx! {div{class:"gif-playback",FrameCanvas{frames:frames.clone()}}},
+        Some(Ok((frames, _))) => {
+            rsx! {div{class:"gif-playback",FrameCanvas{frames:frames.clone()} Favorite{slug:favorite}}}
+        }
         Some(Err(message)) => rsx! {
             p{class:"muted small","{message}"}
             button{class:"button ghost",onclick:move |_|files::open_link(&public_link),{t("gif.browser_open")}}
@@ -139,17 +149,20 @@ fn use_visibility() -> (u64, Signal<bool>) {
 pub(super) fn SharedGif(slug: String, automatic: bool, onready: EventHandler<bool>) -> Element {
     let mut open = use_signal(|| automatic);
     let (id, visible) = use_visibility();
+    // Keep only the aspect ratio when offscreen so scroll anchors stay stable.
+    let size = use_signal(|| None::<(u32, u32)>);
+    let (w, h) = size.read().unwrap_or((404, 240));
+    let width = (240. * f64::from(w) / f64::from(h.max(1))).clamp(1., 404.);
     rsx! {
         div{class:"gif-shared","data-visibility-watch":"{id}",
-            div{class:"row",
-                if !*open.read(){button{class:"button ghost gif-load",onclick:move |_|open.set(true),{t("gif.load")}}}
-                Favorite{slug:slug.clone()}
-            }
             if *open.read(){
-                div{class:"gif-stage",
-                    if *visible.read(){Playback{slug,onready}}
+                div{class:"gif-stage",style:"width:{width}px; aspect-ratio:{w} / {h};",
+                    if *visible.read(){Playback{slug,onready,size}}
                 }
-            }else{span{class:"muted small",{t("gif.consent")}}}
+            }else{
+                div{class:"row",button{class:"button ghost gif-load",onclick:move |_|open.set(true),{t("gif.load")}} Favorite{slug}}
+                span{class:"muted small",{t("gif.consent")}}
+            }
         }
     }
 }
@@ -173,7 +186,7 @@ fn Preview(url: String) -> Element {
         div{class:"gif-preview",onmousemove:mark,
             match content.as_ref(){
                 None=>rsx!{"…"},
-                Some(Ok(frames))=>rsx!{FrameCanvas{frames:frames.clone()}},
+                Some(Ok(frames))=>rsx!{FrameCanvas{frames:frames.clone(),cover:true}},
                 Some(Err(_))=>rsx!{span{class:"muted small",{t("gif.invalid")}}},
             }
         }

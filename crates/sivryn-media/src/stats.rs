@@ -14,6 +14,8 @@ pub struct ScreenStats {
     pub fps: f64,
     pub codec: String,
     pub encoder: String,
+    pub processing_ms: Option<f64>,
+    pub dropped: Option<u32>,
     pub decoder: String,
     /// Measured across all transmitted layers, or the layer received.
     pub bps: Option<f64>,
@@ -113,6 +115,8 @@ impl Sampler {
                         result.width = stream.frame_width;
                         result.height = stream.frame_height;
                         result.fps = stream.frames_per_second;
+                        result.processing_ms = (stream.frames_encoded > 0)
+                            .then(|| 1000. * stream.total_encode_time / stream.frames_encoded as f64);
                         result.encoder = stream.encoder_implementation.clone();
                         codec_id = &v.stream.codec_id;
                     }
@@ -123,6 +127,9 @@ impl Sampler {
                     result.width = v.inbound.frame_width;
                     result.height = v.inbound.frame_height;
                     result.fps = v.inbound.frames_per_second;
+                    result.processing_ms = (v.inbound.frames_decoded > 0)
+                        .then(|| 1000. * v.inbound.total_decode_time / v.inbound.frames_decoded as f64);
+                    result.dropped = Some(v.inbound.frames_dropped);
                     result.decoder = v.inbound.decoder_implementation.clone();
                     codec_id = &v.stream.codec_id;
                 }
@@ -138,6 +145,8 @@ impl Sampler {
                 result.codec = c.codec.mime_type.rsplit('/').next().unwrap_or_default().to_uppercase();
                 if result.encoder == "LiveKit pre-encoded passthrough" {
                     let caps = crate::codec::Capabilities::local();
+                    // WebRTC passthrough time excludes the hardware encoder.
+                    result.processing_ms = None;
                     result.encoder =
                         if caps.amf.iter().any(|codec| format!("{codec:?}").eq_ignore_ascii_case(&result.codec)) {
                             "AMD AMF"

@@ -63,6 +63,10 @@ pub fn list_sources() -> Vec<ScreenSource> {
 
 /// A running screen share. Dropping it stops capture and unpublishes.
 pub struct ScreenShare {
+    capture_micros: Arc<std::sync::atomic::AtomicU64>,
+    pub source: ScreenSource,
+    pub audio_target: Option<crate::LoopbackTarget>,
+    paused: Arc<AtomicBool>,
     quality: watch::Sender<(ScreenShareLimits, ContentHint, Option<VideoCodec>)>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -77,6 +81,17 @@ pub struct ScreenShare {
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(33);
 
 impl ScreenShare {
+    pub fn capture_ms(&self) -> Option<f64> {
+        let us = self.capture_micros.load(Ordering::Relaxed);
+        (us > 0).then_some(us as f64 / 1000.)
+    }
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
     /// Queue the most recent request. Capture and audio stay alive across
     /// the video track replacement and the publisher rechecks E2EE.
     pub fn reconfigure(&self, limits: ScreenShareLimits, hint: ContentHint, codec: Option<VideoCodec>) {
@@ -105,7 +120,11 @@ impl ScreenShare {
         let budget = Arc::new(AtomicU32::new(100));
         let (preview_tx, preview_rx) = tokio::sync::watch::channel(None);
         let (failed, interrupted) = tokio::sync::watch::channel(false);
+        let render = Arc::new(AtomicU32::new(65535));
+        let paused = Arc::new(AtomicBool::new(false));
         let preview = crate::VideoFeed {
+            original: (limits.max_width, limits.max_height),
+            render: render.clone(),
             participant: room.local_participant().identity().to_string(),
             source: TrackSource::Screenshare,
             track_sid: format!("local-screen-{}", video_source_id()),
@@ -114,10 +133,42 @@ impl ScreenShare {
         // Own the stop flag before the first cancellable await. Closing the
         // picker mid-start must also stop the underlying capture thread.
         let (quality, updates) = watch::channel((limits.clone(), hint, preferred));
-        let mut share = Self { quality, stop: stop.clone(), thread: None, publisher: None, preview, interrupted };
+        let audio_target = match source.kind {
+            SourceKind::Window => crate::window_process(source.id).map(crate::LoopbackTarget::Process),
+            SourceKind::Screen => Some(crate::LoopbackTarget::AllExcept(std::process::id())),
+        };
+        let capture_micros = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut share = Self {
+            capture_micros: capture_micros.clone(),
+            source: source.clone(),
+            audio_target,
+            paused: paused.clone(),
+            quality,
+            stop: stop.clone(),
+            thread: None,
+            publisher: None,
+            preview,
+            interrupted,
+        };
         share.thread = Some(
-            spawn_capture(source.clone(), limits.clone(), output, preview_tx, stop.clone(), budget.clone(), hint)
-                .await?,
+            spawn_capture(
+                source.clone(),
+                stop.clone(),
+                Delivery {
+                    limits: limits.clone(),
+                    hint,
+                    video_source: output,
+                    preview: preview_tx,
+                    started: Instant::now(),
+                    last_preview: Instant::now() - PREVIEW_INTERVAL,
+                    budget: budget.clone(),
+                    capture_micros,
+                    paused,
+                    render,
+                    pixels: Default::default(),
+                },
+            )
+            .await?,
         );
         let mut publisher = Publisher { preferred, room, video_source, limits: limits.clone(), hint, stop, budget };
         let (ready, rx) = tokio::sync::oneshot::channel();
@@ -390,6 +441,10 @@ impl Output {
 }
 
 struct Delivery {
+    capture_micros: Arc<std::sync::atomic::AtomicU64>,
+    paused: Arc<AtomicBool>,
+    render: Arc<AtomicU32>,
+    pixels: crate::video::Pixels,
     limits: ScreenShareLimits,
     video_source: Output,
     preview: tokio::sync::watch::Sender<Option<Arc<crate::RgbaFrame>>>,
@@ -417,19 +472,31 @@ impl Delivery {
             ((w.min(self.limits.max_width) as f64 * scale) as u32).max(2),
             ((h.min(self.limits.max_height) as f64 * scale) as u32).max(2),
         );
-        let buffer = if (tw, th) != (w, h) { i420.scale(tw as i32, th as i32) } else { i420 };
+        let mut buffer = if (tw, th) != (w, h) { i420.scale(tw as i32, th as i32) } else { i420 };
 
-        // The local preview shows exactly what is sent (libyuv does the
-        // scaling and the colour conversion).
-        if self.last_preview.elapsed() >= PREVIEW_INTERVAL && self.preview.receiver_count() > 0 {
+        if self.paused.load(Ordering::Acquire) {
+            let (y, u, v) = buffer.data_mut();
+            y.fill(16);
+            u.fill(128);
+            v.fill(128);
+        }
+        let flags = self.render.load(Ordering::Relaxed);
+        let preview_interval = if flags > 65535 { Duration::from_millis(100) } else { PREVIEW_INTERVAL };
+        if flags & 65535 != 0 && self.last_preview.elapsed() >= preview_interval && self.preview.receiver_count() > 0 {
             self.last_preview = Instant::now();
-            let (pw, ph, source) = (tw, th, &buffer);
-            let mut data = vec![0u8; (pw * ph * 4) as usize];
+            let (pw, ph) = if flags > 65535 { fit(tw, th, 640, 360) } else { (tw, th) };
+            let scaled;
+            let source = if (pw, ph) == (tw, th) {
+                &buffer
+            } else {
+                scaled = buffer.scale(pw as i32, ph as i32);
+                &scaled
+            };
             let (y, u, v) = source.data();
             let (sy, su, sv) = source.strides();
-            // libyuv's "ABGR" is R, G, B, A in memory.
-            yuv_helper::i420_to_abgr(y, sy, u, su, v, sv, &mut data, pw * 4, pw as i32, ph as i32);
-            let _ = self.preview.send(Some(Arc::new(crate::RgbaFrame { width: pw, height: ph, data })));
+            self.pixels.publish(&self.preview, pw, ph, |data| {
+                yuv_helper::i420_to_abgr(y, sy, u, su, v, sv, data, pw * 4, pw as i32, ph as i32)
+            });
         }
 
         self.video_source.send(buffer, self.started.elapsed().as_micros() as i64);
@@ -441,12 +508,8 @@ impl Delivery {
 /// HDR display use Sivryn's own capture with tone mapping instead.
 async fn spawn_capture(
     source: ScreenSource,
-    limits: ScreenShareLimits,
-    video_source: Output,
-    preview: tokio::sync::watch::Sender<Option<Arc<crate::RgbaFrame>>>,
     stop: Arc<AtomicBool>,
-    budget: Arc<AtomicU32>,
-    hint: ContentHint,
+    mut delivery: Delivery,
 ) -> Result<JoinHandle<()>, MediaError> {
     // Awaited, not blocked on: callers run on the UI thread.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -454,23 +517,19 @@ async fn spawn_capture(
     let thread = std::thread::Builder::new()
         .name("sivryn-screen-capture".into())
         .spawn(move || {
-            let cadence = budget.clone();
-            let target = video_source.target.clone();
-            let initial_fps = limits.max_fps;
+            let cadence = delivery.budget.clone();
+            let paused = delivery.paused.clone();
+            let target = delivery.video_source.target.clone();
+            let initial_fps = delivery.limits.max_fps;
+            let hint = delivery.hint;
             let interval = move || {
+                if paused.load(Ordering::Acquire) {
+                    return Duration::from_millis(200);
+                }
                 let (fps, hint) =
                     target.borrow().as_ref().map(|t| (t.limits.max_fps, t.hint)).unwrap_or((initial_fps, hint));
                 let percent = if hint == ContentHint::Detail { cadence.load(Ordering::Relaxed) } else { 100 };
                 Duration::from_secs_f64(100.0 / (fps.max(1) as f64 * percent as f64))
-            };
-            let mut delivery = Delivery {
-                limits: limits.clone(),
-                budget,
-                hint,
-                video_source,
-                preview,
-                started: Instant::now(),
-                last_preview: Instant::now() - PREVIEW_INTERVAL,
             };
             let mut pointer = crate::cursor::CursorOverlay::new(&source);
 
@@ -489,12 +548,15 @@ async fn spawn_capture(
                         while !stop.load(Ordering::Relaxed) {
                             // Without a new picture, the last one goes out again
                             // when only the pointer moved (Windows sends no frame then).
+                            let begin = Instant::now();
                             let fresh = hdr.next_frame();
                             let is_fresh = fresh.is_some();
                             if is_fresh {
                                 last = fresh;
                             }
-                            let current = last.as_ref().filter(|(_, w, h)| is_fresh || pointer.moved(*w, *h));
+                            let current = last.as_ref().filter(|(_, w, h)| {
+                                is_fresh || delivery.paused.load(Ordering::Acquire) || pointer.moved(*w, *h)
+                            });
                             if let Some((data, w, h)) = current {
                                 let (w, h) = (*w, *h);
                                 let (ew, eh) = (w & !1, h & !1);
@@ -506,6 +568,9 @@ async fn spawn_capture(
                                     yuv_helper::abgr_to_i420(data, w * 4, y, sy, u, su, v, sv, ew as i32, eh as i32);
                                     pointer.draw(&mut i420);
                                     delivery.frame(i420, ew, eh);
+                                    delivery
+                                        .capture_micros
+                                        .store(begin.elapsed().as_micros() as u64, Ordering::Relaxed);
                                 }
                             }
                             next += interval();
@@ -529,6 +594,8 @@ async fn spawn_capture(
                 return;
             };
 
+            let begin = Arc::new(std::sync::Mutex::new(Instant::now()));
+            let started = begin.clone();
             capturer.start_capture(Some(target), move |result| match result {
                 Ok(frame) => {
                     let (w, h) = (frame.width() & !1, frame.height() & !1);
@@ -542,6 +609,9 @@ async fn spawn_capture(
                     yuv_helper::argb_to_i420(frame.data(), frame.stride(), y, sy, u, su, v, sv, w, h);
                     pointer.draw(&mut i420);
                     delivery.frame(i420, w as u32, h as u32);
+                    if let Ok(start) = started.lock() {
+                        delivery.capture_micros.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
                 }
                 Err(e) => tracing::trace!(?e, "capture frame failed"),
             });
@@ -549,6 +619,9 @@ async fn spawn_capture(
 
             let mut next = Instant::now();
             while !stop.load(Ordering::Relaxed) {
+                if let Ok(mut start) = begin.lock() {
+                    *start = Instant::now();
+                }
                 capturer.capture_frame();
                 next += interval();
                 match next.checked_duration_since(Instant::now()) {
@@ -579,7 +652,46 @@ mod live_test;
 
 #[cfg(test)]
 mod tests {
-    use super::{adjust_budget, fit};
+    use super::*;
+    #[test]
+    fn paused_share_blanks_picture_before_delivery() {
+        let (_tx, video_source) = Output::channel();
+        let (preview, rx) = watch::channel(None);
+        let mut delivery = Delivery {
+            preview,
+            video_source,
+            limits: ScreenShareLimits {
+                max_width: 320,
+                max_height: 240,
+                max_fps: 20,
+                max_bitrate_bps: 500_000,
+                codec_preference: vec![VideoCodec::H264],
+            },
+            hint: ContentHint::Detail,
+            started: Instant::now(),
+            last_preview: Instant::now(),
+            budget: Arc::new(AtomicU32::new(100)),
+            paused: Arc::new(AtomicBool::new(true)),
+            capture_micros: Default::default(),
+            render: Arc::new(AtomicU32::new(65535)),
+            pixels: Default::default(),
+        };
+        for paused in [true, false, true] {
+            delivery.paused.store(paused, Ordering::Release);
+            delivery.last_preview = Instant::now() - Duration::from_secs(1);
+            let mut input = I420Buffer::new(320, 240);
+            let (y, u, v) = input.data_mut();
+            y.fill(235);
+            u.fill(128);
+            v.fill(128);
+            delivery.frame(input, 320, 240);
+            assert!(rx.borrow().as_ref().unwrap().data.as_chunks::<4>().0.iter().all(|p| if paused {
+                p[..3] == [0; 3]
+            } else {
+                p[0] >= 250
+            }));
+        }
+    }
 
     #[test]
     fn budget_responds_to_congestion_and_recovers_gradually() {

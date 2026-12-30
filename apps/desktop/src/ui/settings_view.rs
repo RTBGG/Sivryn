@@ -512,56 +512,57 @@ fn VideoPage() -> Element {
     };
 
     rsx! {
-        h1 { class: "section-title", {t("settings.video")} }
-        if !media_foundation_available() {
-            div { class: "callout warning", Svg { icon: Icon::Info, size: 18 } span { {t("video.no_mf")} } }
-        }
-        h2 { class: "subsection", {t("video.camera")} }
-        div { class: "two-col",
-            Field { label: t("video.camera_device").to_string(),
-                if cameras.is_empty() {
-                    div { class: "muted", {t("video.no_camera")} }
-                } else {
-                    Select {
-                        value: video.camera.clone().unwrap_or_default(),
-                        options: camera_options,
-                        onchange: move |v: String| state.update_settings(|s| s.video.camera = Some(v).filter(|v| !v.is_empty())),
+            h1 { class: "section-title", {t("settings.video")} }
+            if !media_foundation_available() {
+                div { class: "callout warning", Svg { icon: Icon::Info, size: 18 } span { {t("video.no_mf")} } }
+            }
+            h2 { class: "subsection", {t("video.camera")} }
+            div { class: "two-col",
+                Field { label: t("video.camera_device").to_string(),
+                    if cameras.is_empty() {
+                        div { class: "muted", {t("video.no_camera")} }
+                    } else {
+                        Select {
+                            value: video.camera.clone().unwrap_or_default(),
+                            options: camera_options,
+                            onchange: move |v: String| state.update_settings(|s| s.video.camera = Some(v).filter(|v| !v.is_empty())),
+                        }
+                    }
+                }
+                Field { label: t("video.camera_quality").to_string(),
+                    Segmented {
+                        value: quality.to_string(),
+                        options: vec![
+                            opt("720", "720p · 30"),
+                            opt("720-60", "720p · 60"),
+                            opt("1080", "1080p · 30"),
+                            opt("1080-60", "1080p · 60"),
+                        ],
+                        onchange: move |v: String| state.update_settings(|s| s.video.camera_quality = match v.as_str() {
+                            "720" => CameraQuality::P720_30,
+                            "720-60" => CameraQuality::P720_60,
+                            "1080-60" => CameraQuality::P1080_60,
+                            _ => CameraQuality::P1080_30,
+                        }),
                     }
                 }
             }
-            Field { label: t("video.camera_quality").to_string(),
-                Segmented {
-                    value: quality.to_string(),
-                    options: vec![
-                        opt("720", "720p · 30"),
-                        opt("720-60", "720p · 60"),
-                        opt("1080", "1080p · 30"),
-                        opt("1080-60", "1080p · 60"),
-                    ],
-                    onchange: move |v: String| state.update_settings(|s| s.video.camera_quality = match v.as_str() {
-                        "720" => CameraQuality::P720_30,
-                        "720-60" => CameraQuality::P720_60,
-                        "1080-60" => CameraQuality::P1080_60,
-                        _ => CameraQuality::P1080_30,
-                    }),
-                }
+            div { class: "divider" }
+            h2 { class: "subsection", {t("video.screen")} }
+            div{class:"share-options",super::call::QualityControls{}}
+            p{class:"hint",{t("share.profile_hint")}}
+            Field{label:format!("{} · {}%",t("video.sharpness"),video.screen_sharpness),hint:t("video.sharpness_hint").to_owned(),
+                Slider{value:video.screen_sharpness as f32,min:0.,max:100.,steps:20,onchange:move |v:f32|state.update_settings(|s|s.video.screen_sharpness=v as u8)}
+            }
+            if cfg!(windows){ToggleRow{label:t("pip.auto").to_owned(),hint:t("pip.help").to_owned(),on:video.auto_pip,onchange:move |v|state.update_settings(|s|s.video.auto_pip=v)}}
+    ToggleRow{label:t("video.overlay").to_owned(),hint:t("video.overlay_hint").to_owned(),on:video.stream_overlay,onchange:move |v|state.update_settings(|s|s.video.stream_overlay=v)}
+            ToggleRow {
+                label: t("share.audio").to_string(),
+                hint: t("video.screen_audio_hint").to_string(),
+                on: video.screen_audio,
+                onchange: move |v| state.update_settings(|s| s.video.screen_audio = v),
             }
         }
-        div { class: "divider" }
-        h2 { class: "subsection", {t("video.screen")} }
-        div{class:"share-options",super::call::QualityControls{}}
-        p{class:"hint",{t("share.profile_hint")}}
-        Field{label:format!("{} · {}%",t("video.sharpness"),video.screen_sharpness),hint:t("video.sharpness_hint").to_owned(),
-            Slider{value:video.screen_sharpness as f32,min:0.,max:100.,steps:20,onchange:move |v:f32|state.update_settings(|s|s.video.screen_sharpness=v as u8)}
-        }
-        ToggleRow{label:t("video.overlay").to_owned(),hint:t("video.overlay_hint").to_owned(),on:video.stream_overlay,onchange:move |v|state.update_settings(|s|s.video.stream_overlay=v)}
-        ToggleRow {
-            label: t("share.audio").to_string(),
-            hint: t("video.screen_audio_hint").to_string(),
-            on: video.screen_audio,
-            onchange: move |v| state.update_settings(|s| s.video.screen_audio = v),
-        }
-    }
 }
 
 /// Set while a keybind button records, so Escape clears the binding instead
@@ -709,6 +710,34 @@ fn AppearancePage() -> Element {
 }
 
 #[component]
+fn CacheControls() -> Element {
+    use crate::files;
+    let state = use_context::<AppState>();
+    let mut refresh = use_signal(|| 0u64);
+    let mut clearing = use_signal(|| false);
+    let disk = use_resource(move || {
+        let _ = *refresh.read();
+        async move { tokio::task::spawn_blocking(|| files::disk_usage(false)).await.ok().and_then(Result::ok) }
+    });
+    let memory = state.session.peek().as_ref().map(files::memory_used).unwrap_or_default();
+    let disk = disk.read().as_ref().copied().flatten().map(files::human_size).unwrap_or_else(|| "—".into());
+    rsx! {
+        Field{label:t("cache.title").to_string(),hint:t("cache.hint").to_string(),
+            div{class:"row",span{{t("cache.memory")} " · {files::human_size(memory as u64)}"}span{{t("cache.disk")} " · {disk}"}
+                button{class:"button ghost",disabled:*clearing.read(),onclick:move |_|{
+                    clearing.set(true);
+                    if let Some(s)=state.session.peek().as_ref(){files::clear_memory(s);}
+                    spawn(async move{
+                        if let Ok(Err(e))=tokio::task::spawn_blocking(||files::disk_usage(true)).await{state.report(Err(e.to_string()));}
+                        clearing.set(false);refresh+=1;
+                    });
+                },{t("cache.clear")}}
+            }
+        }
+    }
+}
+
+#[component]
 fn PrivacyPage() -> Element {
     let state = use_context::<AppState>();
     let settings = state.settings.read().clone();
@@ -759,6 +788,8 @@ fn PrivacyPage() -> Element {
             on: settings.auto_load_klipy,
             onchange: move |v| state.update_settings(|s| s.auto_load_klipy = v),
         }
+        ToggleRow{label:t("privacy.exif").to_owned(),hint:t("privacy.exif_hint").to_owned(),on:settings.remove_exif,onchange:move |v|state.update_settings(|s|s.remove_exif=v)}
+        CacheControls{}
         Field { label: t("privacy.blocked").to_string(),
             if blocked.is_empty() {
                 div { class: "muted", {t("privacy.blocked_none")} }
@@ -893,7 +924,7 @@ fn AboutPage() -> Element {
             div { {yes_no(media_foundation_available())} }
         }
         p { class: "muted", {t("about.encrypted_codecs")} }
-        super::call_stats::Export{}
+        super::call_stats::Performance{} super::call_stats::Export{}
         p { class: "muted", {t("about.links")} }
         p {
             span { class: "link mono", onclick: move |_| crate::files::open_link("https://github.com/RTBGG/Sivryn"), "github.com/RTBGG/Sivryn" }

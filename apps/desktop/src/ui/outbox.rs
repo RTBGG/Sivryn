@@ -31,6 +31,8 @@ pub(super) struct Pending {
     pub status: Status,
     pub files: Vec<PendingFile>,
     pub editing: Option<MessageId>,
+    strip: bool,
+    pub transfer: Option<(String, tokio::sync::watch::Sender<bool>)>,
     previews: bool,
     content: MessageContent,
     pub(super) request: Option<SendMessageRequest>,
@@ -63,6 +65,8 @@ pub(super) fn enqueue(
         files,
         editing,
         previews: state.settings.peek().link_previews,
+        strip: state.settings.peek().remove_exif,
+        transfer: None,
         content,
         request: None,
     });
@@ -125,15 +129,60 @@ fn dispatch(mut state: AppState, channel: ChannelId) {
 impl Pending {
     async fn deliver(&mut self, mut state: AppState, s: &Session) -> Result<Message, String> {
         let channel = self.channel;
-        for file in &self.files[self.content.attachments.len()..] {
-            let uploaded = timeout(Duration::from_secs(300), files::upload(s, channel, file))
+        for (index, file) in self.files.iter().enumerate().skip(self.content.attachments.len()) {
+            let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+            let (progress, mut progress_rx) = tokio::sync::watch::channel(0u64);
+            let id = self.row.id;
+            let size = file.bytes.len() as u64;
+            let start = Instant::now();
+            let update = |mut state: AppState, got: u64| {
+                if let Some(item) = state.outbox.write().iter_mut().find(|p| p.row.id == id) {
+                    let label = format!(
+                        "{}/{} · {} · {}",
+                        index + 1,
+                        self.files.len(),
+                        file.name,
+                        files::rate_label(start, got, size)
+                    );
+                    item.transfer = Some((label, cancel.clone()));
+                }
+            };
+            update(state, 0);
+            let send = async {
+                let mut file = file.clone();
+                if self.strip {
+                    file = tokio::task::spawn_blocking(move || files::without_exif(file))
+                        .await
+                        .map_err(|_| t("transfer.invalid").to_owned())??;
+                }
+                files::upload_progress(s, channel, &file, move |n| {
+                    progress.send_replace(n);
+                })
                 .await
-                .map_err(|_| t("chat.send_timeout").to_owned())?
-                .map_err(|e| format!("{} · {}", file.name, send_error(e)))?;
+                .map_err(|e| format!("{} · {}", file.name, send_error(e)))
+            };
+            let upload = timeout(Duration::from_secs(300), send);
+            tokio::pin!(upload);
+            let uploaded = loop {
+                tokio::select! {
+                    biased;
+                    _=cancelled.changed()=>return Err(t("transfer.cancelled").into()),
+                    result=&mut upload=>break result.map_err(|_|t("chat.send_timeout").to_owned())??,
+                    _=tokio::time::sleep(Duration::from_millis(150))=>{
+                        if !active(state,s){return Err(String::new())}
+                        update(state,*progress_rx.borrow_and_update());
+                    }
+                }
+            };
             self.content.attachments.push(uploaded);
             if !active(state, s) {
                 return Err(String::new());
             }
+        }
+        if !self.files.is_empty()
+            && let Some(item) = state.outbox.write().iter_mut().find(|p| p.row.id == self.row.id)
+        {
+            item.transfer = None;
         }
         if let Some(request) = &self.request {
             // Recover a lost response even on older servers without request IDs.

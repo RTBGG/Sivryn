@@ -81,11 +81,52 @@ async fn check_decoded_screen(room: &Room) {
     .expect("moving test pattern after AV1 rekey");
 }
 
+async fn check_receiver_modes(room: &Room) {
+    use crate::video::{Demand, Receive, Viewport, apply_demand, spawn_feed};
+    use livekit::prelude::RemoteTrack;
+    let (owner, publication, video) = room
+        .remote_participants()
+        .into_values()
+        .find_map(|p| {
+            p.track_publications().into_values().filter(|v| v.source() == TrackSource::Screenshare).find_map(|v| {
+                let RemoteTrack::Video(video) = v.track()? else { return None };
+                Some((p.identity().to_string(), v, video))
+            })
+        })
+        .expect("subscribed screen");
+    let mut feed = spawn_feed(owner, TrackSource::Screenshare, video, publication.dimension());
+    for (mode, view, on) in [
+        (Receive::Auto, Viewport::Hidden, false),
+        (Receive::Auto, Viewport::Tile, true),
+        (Receive::Paused, Viewport::Large, false),
+        (Receive::Audio, Viewport::Large, false),
+        (Receive::P720, Viewport::Large, true),
+        (Receive::Original, Viewport::Large, true),
+    ] {
+        feed.frames.borrow_and_update();
+        apply_demand(room, &feed, Demand { mode, view });
+        assert_eq!(publication.is_enabled(), on);
+        if on {
+            tokio::time::timeout(Duration::from_secs(6), feed.frames.changed()).await.unwrap().unwrap();
+            let frame = feed.frames.borrow();
+            let frame = frame.as_ref().unwrap();
+            assert!(frame.data.len() == frame.width as usize * frame.height as usize * 4);
+            if view == Viewport::Tile {
+                assert!(frame.height <= 360);
+            }
+        }
+    }
+    check_decoded_audio(room).await;
+}
+
 async fn encrypted_pair(instance: &str) -> (Arc<Room>, Arc<Room>) {
+    let mut rooms = encrypted_rooms(instance, 2).await;
+    (rooms.remove(0), rooms.remove(0))
+}
+
+async fn encrypted_rooms(instance: &str, total: usize) -> Vec<Arc<Room>> {
     let host = client(instance).await;
-    let viewer = client(instance).await;
     let guild = host.create_guild("Test", "Text", "Call").await.unwrap();
-    viewer.accept_invite(&host.create_invite(guild.guild.id).await.unwrap()).await.unwrap();
     let channel = guild.channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
     let join = async |api: &ApiClient| {
         let info = api.join_voice(channel).await.unwrap();
@@ -96,9 +137,13 @@ async fn encrypted_pair(instance: &str) -> (Arc<Room>, Arc<Room>) {
         crate::call::require_encrypted(&room).unwrap();
         Arc::new(room)
     };
-    let room = join(&host).await;
-    let remote = join(&viewer).await;
-    (room, remote)
+    let mut rooms = vec![join(&host).await];
+    for _ in 1..total {
+        let viewer = client(instance).await;
+        viewer.accept_invite(&host.create_invite(guild.guild.id).await.unwrap()).await.unwrap();
+        rooms.push(join(&viewer).await);
+    }
+    rooms
 }
 
 #[tokio::test]
@@ -290,6 +335,7 @@ async fn live_codec_change_and_measured_streams() {
                 .values()
                 .all(|p| p.encryption_type() == livekit::e2ee::EncryptionType::Gcm)
         );
+        check_receiver_modes(&remote).await;
         assert!(room.e2ee_manager().frame_cryptors().len() >= 2);
         stop.store(true, Ordering::Release);
         task.await.unwrap().unwrap();
@@ -374,4 +420,82 @@ async fn live_1440p_motion() {
     room.close().await.unwrap();
     println!("1440p receive peak {peak:.0}, encoder target peak {target_peak:.0}");
     assert!(peak > 0. && target_peak > 0.);
+}
+
+#[tokio::test]
+async fn two_encrypted_screens_keep_independent_demand() {
+    use crate::video::{Demand, Receive, Viewport, apply_demand, spawn_feed};
+    use livekit::prelude::RemoteTrack;
+    if std::env::var("SIVRYN_TEST_LIVEKIT").as_deref() != Ok("1") {
+        return;
+    }
+    sivryn_client_core::install_crypto_provider();
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let rooms = encrypted_rooms(&std::env::var("SIVRYN_TEST_INSTANCE").unwrap(), 3).await;
+        let viewer = &rooms[2];
+        let mut jobs = tokio::task::JoinSet::new();
+        for room in &rooms[..2] {
+            let source = NativeVideoSource::new(VideoResolution { width: 640, height: 480 }, true);
+            let video = LocalVideoTrack::create_video_track("generated", RtcVideoSource::Native(source.clone()));
+            let options =
+                TrackPublishOptions { source: TrackSource::Screenshare, simulcast: false, ..Default::default() };
+            let publication = room.local_participant().publish_track(LocalTrack::Video(video), options).await.unwrap();
+            assert_eq!(publication.encryption_type(), livekit::e2ee::EncryptionType::Gcm);
+            jobs.spawn(async move {
+                let start = Instant::now();
+                for n in 0..500 {
+                    let mut buf = I420Buffer::new(640, 480);
+                    let (y, u, v) = buf.data_mut();
+                    y.fill(50 + (n % 120) as u8);
+                    u.fill(100);
+                    v.fill(140);
+                    let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buf);
+                    frame.timestamp_us = start.elapsed().as_micros() as i64;
+                    source.capture_frame(&frame);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            });
+        }
+        let mut feeds = loop {
+            let feeds = viewer
+                .remote_participants()
+                .into_values()
+                .filter_map(|p| {
+                    let publication =
+                        p.track_publications().into_values().find(|p| p.source() == TrackSource::Screenshare)?;
+                    let RemoteTrack::Video(video) = publication.track()? else { return None };
+                    Some((
+                        spawn_feed(p.identity().to_string(), TrackSource::Screenshare, video, publication.dimension()),
+                        publication,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if feeds.len() == 2 {
+                break feeds;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        for active in [0, 1, 0, 1] {
+            for (i, (feed, publication)) in feeds.iter().enumerate() {
+                let view = if i == active { Viewport::Large } else { Viewport::Hidden };
+                apply_demand(viewer, feed, Demand { mode: Receive::Auto, view });
+                assert_eq!(publication.is_enabled(), i == active);
+            }
+            let frames = &mut feeds[active].0.frames;
+            frames.borrow_and_update();
+            frames.changed().await.unwrap();
+            assert_eq!(frames.borrow().as_ref().unwrap().height, 480);
+        }
+        for (feed, _) in &mut feeds {
+            apply_demand(viewer, feed, Demand { mode: Receive::Auto, view: Viewport::Tile });
+            feed.frames.wait_for(|f| f.as_ref().is_some_and(|f| f.height == 360)).await.unwrap();
+        }
+        jobs.shutdown().await;
+        drop(feeds);
+        for room in rooms {
+            room.close().await.unwrap();
+        }
+    })
+    .await
+    .expect("two encrypted screen shares");
 }

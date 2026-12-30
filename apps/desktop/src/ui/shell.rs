@@ -32,7 +32,7 @@ pub fn Shell() -> Element {
                 super::resize::finish(state);
                 super::dnd::finish(state);
             },
-            super::call_stats::Monitor{}
+            super::call_stats::Monitor{} super::streams::StreamManager{}
             GuildRail {}
             div { class: "sidebar-wrap", style: "width: {super::resize::width(&state, super::resize::Pane::Sidebar)}px;",
                 Sidebar {}
@@ -294,6 +294,7 @@ fn VoicePanel() -> Element {
     let channel = c.channel;
     let name = state.channel_name(channel);
     let (sharing, camera_on) = (c.sharing, c.camera_on);
+    let paused = c.share.borrow().as_ref().is_some_and(|s| s.paused());
     drop(call);
 
     rsx! {
@@ -308,7 +309,7 @@ fn VoicePanel() -> Element {
                         if reconnecting {
                             div { class: "voice-title reconnecting", {t("call.reconnecting")} }
                         } else {
-                            div { class: "voice-title", {t("call.connected")} }
+                            div { class: "voice-title", {t(if paused{"share.paused"}else{"call.connected"})} }
                         }
                         div { class: "voice-sub", title:"{name}", onclick: move |e| {
                             e.stop_propagation();
@@ -418,6 +419,7 @@ fn ModalView() -> Element {
     let state = use_context::<AppState>();
     // One component per dialog, so each gets its own hooks and state.
     match *state.modal.read() {
+        Some(Modal::Receive) => rsx! {super::streams::ReceiveDialog{}},
         Some(Modal::StreamQuality) => rsx! {call::StreamQuality{}},
         Some(Modal::PickScreen) => rsx! { call::ScreenPicker {} },
         Some(Modal::CallStats) => rsx! { super::call_stats::Statistics {} },
@@ -430,6 +432,7 @@ fn ModalView() -> Element {
         Some(Modal::Thread(channel, id)) => rsx! {super::discussion::Thread{channel,id}},
         Some(Modal::Poll(channel)) => rsx! {super::discussion::NewPoll{channel}},
         Some(Modal::Gifs(channel)) => rsx! {super::gifs::GifSearch{channel}},
+        Some(Modal::Gallery(channel)) => rsx! {super::history_view::HistoryDialog{channel,pins:false,gallery:true}},
         Some(Modal::History(channel, pins)) => rsx! { super::history_view::HistoryDialog { channel, pins } },
         Some(Modal::ConfirmDelete(channel, message)) => rsx! { chat_view::ConfirmDelete { channel, message } },
         Some(Modal::Profile(user)) => rsx! { profile::ProfileDialog { key: "{user}", user } },

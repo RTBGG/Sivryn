@@ -116,7 +116,10 @@ impl CameraShare {
         let video_source = NativeVideoSource::new(VideoResolution { width: w, height: h }, false);
         let (preview_tx, preview_rx) = tokio::sync::watch::channel(None);
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = spawn_capture(camera.clone(), (w, h, fps), video_source.clone(), preview_tx, stop.clone()).await?;
+        let render = Arc::new(std::sync::atomic::AtomicU32::new(65535));
+        let thread =
+            spawn_capture(camera.clone(), (w, h, fps), video_source.clone(), preview_tx, render.clone(), stop.clone())
+                .await?;
 
         // Hardware H.264 keeps CPU use low; simulcast gives viewers 3 layers.
         let hw = HardwareEncoders::detect();
@@ -150,6 +153,8 @@ impl CameraShare {
             source: TrackSource::Camera,
             track_sid: publication.sid().to_string(),
             frames: preview_rx,
+            original: (w, h),
+            render,
         };
         tracing::info!(camera = %camera.name, w, h, fps, ?codec, "camera published");
         Ok(Self { stop, thread: Some(thread), room, track_sid: publication.sid(), preview })
@@ -208,6 +213,7 @@ async fn spawn_capture(
     target: (u32, u32, u32),
     video_source: NativeVideoSource,
     preview: tokio::sync::watch::Sender<Option<Arc<crate::RgbaFrame>>>,
+    render: Arc<std::sync::atomic::AtomicU32>,
     stop: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, MediaError> {
     // Awaited, not blocked on: callers run on the UI thread.
@@ -235,6 +241,7 @@ async fn spawn_capture(
             let _ = ready_tx.send(Ok(()));
 
             let started = Instant::now();
+            let mut pixels = crate::video::Pixels::default();
             let mut last_preview = Instant::now() - std::time::Duration::from_secs(1);
             while !stop.load(Ordering::Relaxed) {
                 let frame = match cam.frame() {
@@ -252,10 +259,14 @@ async fn spawn_capture(
                 };
                 // The self view at the camera's frame rate (15 fps looked
                 // choppy), at most 720p: it is shown small.
-                if last_preview.elapsed() >= PREVIEW_INTERVAL && preview.receiver_count() > 0 {
+                let flags = render.load(Ordering::Relaxed);
+                let tile = flags > 65535;
+                let interval = if tile { std::time::Duration::from_millis(100) } else { PREVIEW_INTERVAL };
+                if flags & 65535 != 0 && last_preview.elapsed() >= interval && preview.receiver_count() > 0 {
                     last_preview = Instant::now();
                     let (w, h) = (i420.width(), i420.height());
-                    let shrink = (PREVIEW_MAX.0 as f64 / w as f64).min(PREVIEW_MAX.1 as f64 / h as f64).min(1.0);
+                    let max = if tile { (640, 360) } else { PREVIEW_MAX };
+                    let shrink = (max.0 as f64 / w as f64).min(max.1 as f64 / h as f64).min(1.0);
                     let (pw, ph) = (((w as f64 * shrink) as u32) & !1, ((h as f64 * shrink) as u32) & !1);
                     let scaled;
                     let source = if (pw, ph) != (w, h) {
@@ -264,11 +275,12 @@ async fn spawn_capture(
                     } else {
                         &i420
                     };
-                    let mut rgba = vec![0u8; (pw * ph * 4) as usize];
+
                     let (sy, su, sv) = source.strides();
                     let (y, u, v) = source.data();
-                    yuv_helper::i420_to_abgr(y, sy, u, su, v, sv, &mut rgba, pw * 4, pw as i32, ph as i32);
-                    let _ = preview.send(Some(Arc::new(crate::RgbaFrame { width: pw, height: ph, data: rgba })));
+                    pixels.publish(&preview, pw, ph, |rgba| {
+                        yuv_helper::i420_to_abgr(y, sy, u, su, v, sv, rgba, pw * 4, pw as i32, ph as i32)
+                    });
                 }
                 let mut out = VideoFrame::new(VideoRotation::VideoRotation0, i420);
                 out.timestamp_us = started.elapsed().as_micros() as i64;

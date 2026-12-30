@@ -402,9 +402,12 @@ fn SendStatus(id: MessageId) -> Element {
             }
             match &p.status {
                 outbox::Status::Queued => rsx! { span { {t("chat.queued")} } },
-                outbox::Status::Sending => rsx! { span {
-                    if p.files.is_empty() { {t("chat.sending")} } else { {t("chat.uploading")} }
-                } },
+                outbox::Status::Sending => rsx! {
+                    if let Some((label,cancel))=p.transfer.clone(){
+                        span{"{label}"}
+                        button{class:"button small ghost",onclick:move |_|{cancel.send_replace(true);},{t("common.cancel")}}
+                    }else{span{{t("chat.sending")}}}
+                },
                 outbox::Status::Failed(error) => rsx! {
                     span { class: "send-error", {t("chat.send_failed")} " · {error}" }
                     button { class: "button small primary", onclick: move |_| outbox::resolve(state,id,true), {t("chat.retry")} }
@@ -613,9 +616,15 @@ pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
     let badges = badges.borrow();
     let mut images = use_signal(std::collections::HashSet::new);
     let mut played = use_signal(|| None::<(String, bool)>);
+    let album = use_hook(|| try_consume_context::<super::media::Album>().unwrap_or_default());
+    let inherited = use_hook(|| try_consume_context::<super::media::Album>().is_some());
+    use_context_provider(|| album.clone());
     let Some(content) = msg.content.clone() else {
         return rsx! { div { class: "msg-body locked", {t("chat.locked")} } };
     };
+    if !inherited {
+        *album.0.borrow_mut() = super::media::album_images(&content);
+    }
     let gif = crate::klipy::shared(&content.body);
     let automatic = gif.is_some() && state.settings.read().auto_load_klipy;
     let gif_link = gif.map(crate::klipy::link);
@@ -650,7 +659,7 @@ pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
         }
         if poll_len>0{super::discussion::Poll{channel,msg:msg.clone()}}
         if !content.attachments.is_empty() {
-            div { class: "attachments",
+            div { class: if content.attachments.len()>1 && content.attachments.iter().all(|a|a.mime.starts_with("image/")){"gallery-grid"}else{"attachments"},
                 for a in content.attachments.iter() {
                     AttachmentView { key: "{a.file_id}", attachment: a.clone() }
                 }
@@ -1591,9 +1600,13 @@ mod tests {
                 style { {super::super::STYLE} }
                 div{class:"root theme-dark",
                 if let Some(channel) = channel { ChatView { channel } }
+                if state.viewer.read().is_some(){super::super::media::ImageViewer{}}
                 if let Some(Modal::Switcher)=*state.modal.read(){super::super::comfort::Switcher{}}
                 super::super::crop::CropDialog{}
                 if let Some(Modal::Gifs(ch))=*state.modal.read(){super::super::gifs::GifSearch{channel:ch}}
+                if let Some(Modal::Gallery(ch))=*state.modal.read(){
+                    super::super::history_view::HistoryDialog{channel:ch,pins:false,gallery:true}
+                }
                 if let Some(Modal::History(ch,pins))=*state.modal.read(){
                     super::super::history_view::HistoryDialog{channel:ch,pins}
                 }
@@ -1716,6 +1729,24 @@ mod tests {
                 let cached = || s.images.borrow_mut().get(attachment.file_id, &attachment.key);
                 pump_until(&mut doc, || cached().is_some()).await;
                 let first = cached().unwrap().frames[0].0.clone();
+                state.modal.set(Some(Modal::Gallery(channel)));
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        while doc.poll(None) {}
+                        doc.resolve(0.3);
+                        if doc.query_selector(".gallery-drawer .gallery-grid .chat-image").unwrap().is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("decrypted image in gallery");
+                assert!(doc.query_selector(".gallery-month").unwrap().is_some());
+                click(&mut doc, ".gallery-tabs button:nth-child(2)");
+                state.modal.set(None);
+                while doc.poll(None) {}
+
                 state.channel.set(None);
                 while doc.poll(None) {}
                 assert!(doc.query_selector(".chat-image").unwrap().is_none());
@@ -1830,6 +1861,19 @@ mod tests {
                 wait_for(&mut doc, ".gif-playback").await;
                 assert!(TEST_HTTP.with(|r| r.borrow().iter().any(|u| u.path().ends_with("/items"))));
                 assert!(doc.query_selector(".gif-load").unwrap().is_none());
+                let image = doc.query_selector(".gif-playback").unwrap().unwrap();
+                let star = doc.query_selector(".gif-playback .gif-star").unwrap().unwrap();
+                let area = doc.get_node(image).unwrap().final_layout.size;
+                let button = &doc.get_node(star).unwrap().final_layout;
+                assert!(
+                    area.width > 0.
+                        && area.height > 0.
+                        && (area.width - area.height).abs() <= 1.
+                        && button.location.y <= 8.
+                        && (area.width - button.location.x - button.size.width).abs() < 9.,
+                    "{area:?} {button:?}"
+                );
+                assert!(doc.query_selector(".gif-shared .row").unwrap().is_none());
                 let chat = doc.query_selector(".messages").unwrap().unwrap();
                 let text = doc.get_node(chat).unwrap().text_content();
                 assert!(text.contains("hello") && !text.contains("https://klipy.com"), "{text}");
@@ -1953,7 +1997,8 @@ mod tests {
         doc.resolve(0.2);
         let id = doc.query_selector(".history-dialog input").unwrap().unwrap();
         doc.set_focus_to(id);
-        for ch in "MÜNCH".chars() {
+        let filter = format!("in:#{} von:{} MÜNCH", state.channel_name(channel), state.username(state.me().unwrap()));
+        for ch in filter.chars() {
             doc.handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
                 key: Key::Character(ch.to_string()),
                 code: Default::default(),
@@ -1976,6 +2021,63 @@ mod tests {
         .expect("native search did not render the case-insensitive match");
         doc.vdom.in_scope(ScopeId::APP, || history_view::set_pin(state, channel, target, false));
         pump_until(&mut doc, || state.pins.peek().get(&channel) == Some(&Some(vec![]))).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_then_retry_encrypted_album_and_navigate_in_both_directions() {
+        use blitz_dom::Document;
+        let _renderer = CHAT_RENDERER.lock().await;
+        let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
+        doc.vdom.in_scope(ScopeId::APP, || {
+            provide_context(dioxus_native::DioxusNativeWindowRenderer::new());
+        });
+        // Accept no requests until cancellation. Do not send a real credential to a test listener.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.session.write().as_mut().unwrap().api =
+            sivryn_client_core::ApiClient::new(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap()
+                .with_token("test".into());
+        let files = [("first.png", 200), ("second.png", 120)]
+            .into_iter()
+            .map(|(name, width)| {
+                let mut file = files::prepare_clipboard_image(arboard::ImageData {
+                    width,
+                    height: 100,
+                    bytes: vec![120; 400 * width].into(),
+                })
+                .unwrap();
+                file.name = name.into();
+                file
+            })
+            .collect();
+        state.composer.write().entry(channel).or_default().files = files;
+        doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+        pump_until(&mut doc, || state.outbox.peek()[0].transfer.is_some()).await;
+        let id = state.outbox.peek()[0].row.id;
+        let (label, cancel) = state.outbox.peek()[0].transfer.clone().unwrap();
+        assert!(label.contains("1/2") && label.contains("first.png"));
+        cancel.send_replace(true);
+        pump_until(&mut doc, || matches!(state.outbox.peek()[0].status, outbox::Status::Failed(_))).await;
+        drop(listener);
+        state.session.set(Some(s.clone()));
+        doc.vdom.in_scope(ScopeId::APP, || outbox::resolve(state, id, true));
+        pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+        let attachments = state.messages.peek()[&channel][0].content.as_ref().unwrap().attachments.clone();
+        assert_eq!(attachments.len(), 2);
+        pump_until(&mut doc, || attachments.iter().all(|a| s.images.borrow_mut().get(a.file_id, &a.key).is_some()))
+            .await;
+        while doc.poll(None) {}
+        doc.resolve(1.0);
+        let first = doc.query_selector(".gallery-grid .chat-image").unwrap().unwrap();
+        let size = doc.get_node(first).unwrap().final_layout.size;
+        assert!(size.height > 0. && (size.width - 2. * size.height).abs() <= 2., "{size:?}");
+        click(&mut doc, ".gallery-grid .chat-image");
+        pump_until(&mut doc, || state.viewer.peek().is_some()).await;
+        assert_eq!(state.viewer.peek().as_ref().unwrap().album.0.borrow().len(), 2);
+        for (next, name) in [(true, "second.png"), (false, "first.png")] {
+            doc.vdom.in_scope(ScopeId::APP, || super::super::media::navigate(state, next));
+            pump_until(&mut doc, || state.viewer.peek().as_ref().is_some_and(|v| v.name == name)).await;
+        }
     }
 
     #[tokio::test]

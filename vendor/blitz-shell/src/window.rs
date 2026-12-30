@@ -427,6 +427,11 @@ impl<Rend: WindowRenderer> View<Rend> {
                     return;
                 };
 
+                if event.state.is_pressed() && matches!(key_code, KeyCode::ArrowLeft | KeyCode::ArrowRight)
+                    && crate::escape::image(key_code == KeyCode::ArrowRight) {
+                    self.request_redraw();
+                    return;
+                }
                 // Sivryn patch: Escape goes to the app first (see escape.rs).
                 if event.state.is_pressed() && key_code == KeyCode::Escape && crate::escape::escape() {
                     self.request_redraw();

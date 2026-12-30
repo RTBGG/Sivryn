@@ -61,6 +61,7 @@ mod resize;
 mod roles;
 mod settings_view;
 mod shell;
+mod streams;
 mod updates;
 pub mod widgets;
 
@@ -113,6 +114,8 @@ pub struct CallState {
     pub auto_focus: bool,
     /// Hide the small tiles below the focused one.
     pub strip_hidden: bool,
+    pub receive: HashMap<String, sivryn_media::video::Receive>,
+    pub audio_busy: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,11 +126,13 @@ pub enum Modal {
     Poll(ChannelId),
     Gifs(ChannelId),
     History(ChannelId, bool),
+    Gallery(ChannelId),
     CreateGuild,
     JoinGuild,
     Invite,
     PickScreen,
     StreamQuality,
+    Receive,
     CallStats,
     GuildSettings(GuildId),
     /// Pick friends to start a DM or group.
@@ -200,6 +205,7 @@ pub struct Composer {
 /// An image shown full size over everything else.
 #[derive(Clone)]
 pub struct ViewerImage {
+    pub album: media::Album,
     pub frames: watch::Receiver<Option<Arc<RgbaFrame>>>,
     pub width: u32,
     pub height: u32,
@@ -308,6 +314,8 @@ pub struct AppState {
     /// The video that has a player (only one at a time, to save memory).
     pub active_video: Signal<u64>,
     /// A video or stream shown over the whole screen.
+    pub popout: Signal<Option<String>>,
+    pub receive_sid: Signal<String>,
     pub full_view: Signal<Option<fullscreen::FullView>>,
     /// Looking for, downloading or holding an update.
     pub update: Signal<updates::UpdateState>,
@@ -323,6 +331,7 @@ pub struct AppState {
     pub menu: Signal<Option<ContextMenu>>,
     pub picker: Signal<Option<emoji_picker::PickerTarget>>,
     pub viewer: Signal<Option<ViewerImage>>,
+    viewer_request: Signal<u64>,
     /// A file is being dragged over the window.
     pub drag_over: Signal<bool>,
     pub settings_page: Signal<Option<SettingsPage>>,
@@ -1447,6 +1456,8 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             drag: root(None),
             crop: root(None),
             active_video: root(0),
+            popout: root(None),
+            receive_sid: root(String::new()),
             full_view: root(None),
             update: root(Default::default()),
             profile_rev: root(0),
@@ -1457,6 +1468,7 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             menu: root(None),
             picker: root(None),
             viewer: root(None),
+            viewer_request: root(0),
             drag_over: root(false),
             settings_page: root(None),
             settings: root(settings),
@@ -1551,6 +1563,15 @@ pub fn App() -> Element {
             while let Some(channel) = clicks.recv().await {
                 crate::window::bring_to_front();
                 state.open_channel(channel);
+            }
+        });
+        let (arrow_tx, mut arrows) = tokio::sync::mpsc::unbounded_channel();
+        blitz_shell::escape::set_image_handler(move |forward| {
+            media::VIEWER_OPEN.load(std::sync::atomic::Ordering::Relaxed) && arrow_tx.send(forward).is_ok()
+        });
+        spawn_forever(async move {
+            while let Some(forward) = arrows.recv().await {
+                media::navigate(state, forward);
             }
         });
         // Ctrl+wheel zooms the image viewer.

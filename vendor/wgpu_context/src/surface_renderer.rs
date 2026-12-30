@@ -224,6 +224,7 @@ impl<'s> SurfaceRenderer<'s> {
         }
 
         surface_texture.present();
+        crate::performance::present();
         if !first_frame_presented() {
             PRESENTED.store(true, Ordering::Relaxed);
             tracing::info!("first window frame presented");

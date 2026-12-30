@@ -8,6 +8,7 @@ use wgpu::{Adapter, Device, Features, Instance, Limits, MemoryHints, Queue, Surf
 mod buffer_renderer;
 mod error;
 mod surface_renderer;
+pub mod performance;
 mod util;
 
 pub use buffer_renderer::{BufferRenderer, BufferRendererConfig};
@@ -284,6 +285,7 @@ impl WGPUContext {
         }
         tracing::info!(name = %info.name, backend = ?info.backend, "opening graphics device");
         let id = self.open_device(adapter).await?;
+        let _ = performance::ADAPTER.set(format!("{} · {:?}", info.name, info.backend));
         tracing::info!(?info, "graphics device ready");
         self.device_pool[id].device.set_device_lost_callback(move |reason, message| {
             if reason != wgpu::DeviceLostReason::Destroyed {

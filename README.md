@@ -23,6 +23,14 @@ server under your own domain with a single `docker compose up`.
   available if direct hardware encoding fails. Enable the stream overlay and adjust
   windowed sharpening under Settings → Video. Open connection statistics in a call to
   inspect real rates or save a local JSON diagnostic report. About also offers the export.
+  The sharing gear lets you pause, switch source or toggle stream sound. Resume explicitly
+  after a reconnect. The gear on another person's stream controls your own reception.
+  Single-layer 720p/1080p limits reduce display resolution locally. Audio only stops video
+  and Pause also stops stream sound. Both leave call audio available.
+- **Picture-in-picture.** Pop out a stream on Windows and drag it to another display.
+  Double-click or press F11 for fullscreen, Esc to leave fullscreen, T to pin or unpin,
+  M to mute, and the wheel or +/- for volume. Settings → Video can open the player
+  automatically when you leave the call channel while staying connected.
 - **End-to-end encryption.** Text channels use MLS (RFC 9420). Voice, camera, screen
   video and shared audio require an MLS media key. Keys change with the channel's
   MLS epoch. Signaling and participant metadata are visible to the service.
@@ -31,7 +39,13 @@ server under your own domain with a single `docker compose up`.
   Servers can let new members read earlier messages through history keys that only travel
   inside MLS.
 - **Chat history.** Search locally decrypted messages and file names from one or
-  all chats. The encrypted account store keeps text drafts, mentions and replies
+  all chats. Combine filters, e.g. `von:alex in:chat hat:bild nach:2026-01-01`.
+  `hat:` accepts `bild`, `video`, `datei` and `link`. English equivalents are
+  `from:`, `has:image`, `has:video`, `has:file`, `has:link`, `before:` and `after:`.
+  Dates exclude the specified day in local time. Open the media drawer in the chat
+  header for media, files, links and pins. Left and right arrow keys browse pictures.
+  Privacy settings include cache usage, clearing and optional JPEG/PNG EXIF removal.
+  The encrypted account store keeps text drafts, mentions and replies
   per channel. Paste a screenshot with Ctrl+V or use Paste in the message
   box. On Windows, copied image files also work. Review attachments in the
   draft and crop still images before sending. Draft attachments are session-only. Markdown supports inline code,

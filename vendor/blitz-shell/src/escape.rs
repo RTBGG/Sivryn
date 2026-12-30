@@ -26,3 +26,12 @@ pub fn set_switch_handler(handler:impl Fn()->bool+Send+Sync+'static) {
 pub(crate) fn switch_channel()->bool {
     SWITCH.get().is_some_and(|h|h())
 }
+
+type ImageHandler=Box<dyn Fn(bool)->bool+Send+Sync>;
+static IMAGE: OnceLock<ImageHandler> = OnceLock::new();
+pub fn set_image_handler(handler:impl Fn(bool)->bool+Send+Sync+'static) {
+    let _=IMAGE.set(Box::new(handler));
+}
+pub(crate) fn image(forward:bool)->bool {
+    IMAGE.get().is_some_and(|h|h(forward))
+}

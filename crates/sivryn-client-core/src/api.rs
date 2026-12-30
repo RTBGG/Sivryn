@@ -408,10 +408,31 @@ impl ApiClient {
 
     /// Uploads an (already encrypted) attachment.
     pub async fn upload_attachment(&self, channel: ChannelId, bytes: Vec<u8>) -> Result<UploadedFile, ClientError> {
+        self.upload_with_progress(channel, std::sync::Arc::new(bytes), |_| {}).await
+    }
+
+    /// Bytes handed to the HTTP body. Only a successful response confirms storage.
+    pub async fn upload_with_progress(
+        &self,
+        channel: ChannelId,
+        bytes: std::sync::Arc<Vec<u8>>,
+        progress: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Result<UploadedFile, ClientError> {
+        let len = bytes.len();
+        let body = futures::stream::unfold((bytes, progress, 0usize), |(bytes, progress, pos)| async move {
+            if pos >= bytes.len() {
+                return None;
+            }
+            let end = (pos + 64 * 1024).min(bytes.len());
+            let chunk = bytes[pos..end].to_vec();
+            progress(end as u64);
+            Some((Ok::<_, std::io::Error>(chunk), (bytes, progress, end)))
+        });
         let req = self
             .authed(Method::POST, &format!("/channels/{channel}/attachments"))?
             .header("content-type", "application/octet-stream")
-            .body(bytes);
+            .header("content-length", len)
+            .body(reqwest::Body::wrap_stream(body));
         Self::finish(req).await
     }
 

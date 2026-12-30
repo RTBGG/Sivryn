@@ -131,9 +131,8 @@ impl VoiceCall {
         let mut options = encrypted_options(media_key)?;
 
         options.auto_subscribe = true;
-        // Adaptive stream picks layers from the size of the rendering element,
-        // which this client doesn't report, so it would stick to the lowest
-        // quality. The SFU's bandwidth estimation still adapts per viewer.
+        // Native canvases report explicit layer requests through apply_demand.
+        // Leave the browser-style adaptive subscription logic disabled.
         options.adaptive_stream = false;
         options.dynacast = true;
         let (room, mut room_events) = Room::connect(&join.livekit_url, &join.token, options).await?;
@@ -191,6 +190,7 @@ impl VoiceCall {
                             participant.identity().to_string(),
                             publication.source(),
                             video,
+                            publication.dimension(),
                         ))
                     }
                     RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(audio), publication, participant } => {
