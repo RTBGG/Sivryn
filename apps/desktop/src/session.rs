@@ -27,6 +27,8 @@ pub struct Session {
     pub mls: Rc<RefCell<MlsDevice>>,
     pub mls_changes: tokio::sync::watch::Sender<()>,
     pub store: Rc<Store>,
+    pub files: Rc<RefCell<crate::files::Cache>>,
+    pub images: Rc<RefCell<crate::files::Images>>,
     /// Channels of guilds that share their history with new members.
     pub history_channels: Rc<RefCell<std::collections::HashSet<ChannelId>>>,
     /// Channels that got new history keys and should look for older
@@ -101,6 +103,8 @@ impl Session {
                         store: store.clone(),
                         history_channels: Default::default(),
                         history_unlocked: Default::default(),
+                        files: Default::default(),
+                        images: Default::default(),
                         mls_changes: tokio::sync::watch::channel(()).0,
                     };
                     match session.top_up_key_packages().await {
@@ -136,6 +140,8 @@ impl Session {
             store,
             history_channels: Default::default(),
             history_unlocked: Default::default(),
+            files: Default::default(),
+            images: Default::default(),
             mls_changes: tokio::sync::watch::channel(()).0,
         })
     }

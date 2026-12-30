@@ -1,6 +1,7 @@
 //! On-demand WebRTC measurements. Never export ICE addresses, tokens or SDP.
 pub use livekit::prelude::ConnectionQuality;
 use livekit::prelude::{Room, TrackSource};
+pub use livekit::webrtc::stats::QualityLimitationReason;
 use livekit::webrtc::stats::{CandidatePairStats, RtcStats};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -13,7 +14,12 @@ pub struct ScreenStats {
     pub fps: f64,
     pub codec: String,
     pub encoder: String,
+    pub decoder: String,
+    /// Measured across all transmitted layers, or the layer received.
     pub bps: Option<f64>,
+    /// Encoder target for the displayed outgoing layer, when reported.
+    pub target_bps: Option<f64>,
+    pub limitation: Option<QualityLimitationReason>,
 }
 
 #[derive(Clone, Debug)]
@@ -23,6 +29,7 @@ pub struct CallStats {
     pub jitter_ms: Option<f64>,
     pub loss_percent: Option<f64>,
     pub audio_bps: Option<f64>,
+    pub available_outgoing_bps: Option<f64>,
     pub encrypted: bool,
     pub screens: Vec<ScreenStats>,
 }
@@ -41,7 +48,7 @@ fn pair(stats: &[RtcStats]) -> Option<&CandidatePairStats> {
 }
 
 pub(crate) fn outgoing_capacity(stats: &[RtcStats]) -> Option<f64> {
-    pair(stats).map(|p| p.candidate_pair.available_outgoing_bitrate).filter(|n| *n > 0.0)
+    pair(stats).map(|p| p.candidate_pair.available_outgoing_bitrate).filter(|n| n.is_finite() && *n > 0.0)
 }
 
 #[derive(Default)]
@@ -90,21 +97,23 @@ impl Sampler {
         let mut bytes = 0;
         let mut codec_id = "";
         let mut seen = false;
+        let mut active = false;
         for row in rows {
             match row {
                 RtcStats::OutboundRtp(v) if result.sender.is_none() && v.stream.kind == "video" => {
                     seen = true;
                     bytes += v.sent.bytes_sent;
                     let stream = &v.outbound;
-                    if result.width == 0 || (stream.active && stream.frame_width >= result.width) {
+                    if result.width == 0 || (stream.active && (!active || stream.frame_width >= result.width)) {
+                        active = stream.active;
+                        result.target_bps =
+                            (stream.active && stream.target_bitrate.is_finite() && stream.target_bitrate > 0.)
+                                .then_some(stream.target_bitrate);
+                        result.limitation = stream.active.then_some(stream.quality_limitation_reason);
                         result.width = stream.frame_width;
                         result.height = stream.frame_height;
                         result.fps = stream.frames_per_second;
-                        // Sivryn only feeds pre-encoded frames from NVENC.
-                        result.encoder = match stream.encoder_implementation.as_str() {
-                            "LiveKit pre-encoded passthrough" => "NVIDIA NVENC".into(),
-                            other => other.to_owned(),
-                        };
+                        result.encoder = stream.encoder_implementation.clone();
                         codec_id = &v.stream.codec_id;
                     }
                 }
@@ -114,6 +123,7 @@ impl Sampler {
                     result.width = v.inbound.frame_width;
                     result.height = v.inbound.frame_height;
                     result.fps = v.inbound.frames_per_second;
+                    result.decoder = v.inbound.decoder_implementation.clone();
                     codec_id = &v.stream.codec_id;
                 }
                 _ => {}
@@ -126,6 +136,16 @@ impl Sampler {
                 _ => None,
             }) {
                 result.codec = c.codec.mime_type.rsplit('/').next().unwrap_or_default().to_uppercase();
+                if result.encoder == "LiveKit pre-encoded passthrough" {
+                    let caps = crate::codec::Capabilities::local();
+                    result.encoder =
+                        if caps.amf.iter().any(|codec| format!("{codec:?}").eq_ignore_ascii_case(&result.codec)) {
+                            "AMD AMF"
+                        } else {
+                            "NVIDIA NVENC"
+                        }
+                        .into();
+                }
             }
         }
         result
@@ -185,6 +205,7 @@ impl Sampler {
             jitter_ms,
             loss_percent,
             audio_bps,
+            available_outgoing_bps: outgoing_capacity(tx),
             encrypted: crate::call::require_encrypted(room).is_ok(),
             screens,
         })
@@ -217,6 +238,28 @@ mod tests {
         assert_eq!(sampler.rate("a".into(), 200, t), None);
         assert_eq!(sampler.rate("a".into(), 32200, t + Duration::from_secs(2)), Some(128000.0));
         assert_eq!(sampler.rate("a".into(), 0, t + Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn report_active_layer_even_after_a_larger_layer_was_paused() {
+        let layer = |width, active, rate| {
+            let mut s = OutboundRtpStats::default();
+            s.stream.kind = "video".into();
+            s.outbound.frame_width = width;
+            s.outbound.active = active;
+            s.outbound.target_bitrate = rate;
+            s.outbound.quality_limitation_reason = QualityLimitationReason::Bandwidth;
+            RtcStats::OutboundRtp(s)
+        };
+        let report = Sampler::default().screen(
+            "sid".into(),
+            None,
+            &[layer(2560, false, 12e6), layer(1280, true, 3e6)],
+            Instant::now(),
+        );
+        assert_eq!(report.width, 1280);
+        assert_eq!(report.target_bps, Some(3e6));
+        assert_eq!(report.limitation, Some(QualityLimitationReason::Bandwidth));
     }
 
     #[test]

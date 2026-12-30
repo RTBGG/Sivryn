@@ -1293,21 +1293,7 @@ h1, h2, h3 { margin: 0; }
   color: var(--text-3);
   font-size: 0.8rem;
 }
-.image-link {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  display: none;
-  padding: 6px 10px;
-  background: #000000b3;
-  color: #ffffff;
-  font-size: 0.75rem;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.chat-image:hover .image-link { display: block; }
+
 
 .viewer {
   position: absolute;
@@ -2199,7 +2185,10 @@ h1, h2, h3 { margin: 0; }
   color: #ffffff;
 }
 .tile-controls .volume-hover > .icon-button:hover { background: #000000d9; }
-.tile-controls .volume-pop { left: -2px; top: -116px; }
+/* Keep the popup touching the speaker so the pointer never loses hover. */
+.tile-controls .volume-pop { left: -2px; }
+.call.compact .tile-controls .volume-pop { top: -90px; height: 90px; padding: 10px 6px; }
+.stage-tiles.focus > .tile:not(.large) .tile-controls .volume-pop { top: -68px; height: 68px; padding: 9px 6px; }
 /* In the fullscreen bar: speaker, slider and percentage in a row. */
 .stream-volume.inline { display: flex; align-items: center; gap: 8px; color: #ffffff; }
 .stream-volume.inline .icon-button { color: #ffffff; }
@@ -2343,3 +2332,27 @@ h1, h2, h3 { margin: 0; }
 .gif-shared .gif-load { height: 32px; background: var(--bg-0); color: var(--accent-text); }
 .gif-stage { display: flex; flex-direction: column; justify-content: center; height: 240px; width: 100%; }
 .gif-playback { position: relative; height: 240px; width: 100%; background: var(--bg-0); border-radius: 10px; overflow: hidden; }
+
+.draft-preview { position: relative; display: flex; width: 110px; height: 74px; }
+.draft-edit { position: absolute; bottom: 1px; left: 1px; border-radius: 6px; background: var(--bg-0); padding: 5px; color: var(--text-1); cursor: pointer; }
+.draft-edit:hover { background: var(--accent); color: white; }
+.crop-zoom span { min-width: 126px; }
+
+.quality-rate { display: flex; align-items: center; gap: 12px; }
+.quality-rate .slider { flex-grow: 1; }
+.quality-rate .seg { background: var(--bg-3); }
+.quality-rate .active { background: var(--accent); }
+
+.stream-metrics {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  max-width: 90%;
+  border-radius: 7px;
+  padding: 5px 9px;
+  color: white;
+  background: #000000cc;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 0.79rem;
+  pointer-events: none;
+}

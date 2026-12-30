@@ -8671,6 +8671,7 @@ dependencies = [
 name = "sivryn-media"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "cpal",
  "deep_filter",
  "futures",

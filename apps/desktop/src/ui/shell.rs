@@ -32,6 +32,7 @@ pub fn Shell() -> Element {
                 super::resize::finish(state);
                 super::dnd::finish(state);
             },
+            super::call_stats::Monitor{}
             GuildRail {}
             div { class: "sidebar-wrap", style: "width: {super::resize::width(&state, super::resize::Pane::Sidebar)}px;",
                 Sidebar {}
@@ -324,6 +325,7 @@ fn VoicePanel() -> Element {
                     IconButton { icon: Icon::VideoOff, size: 18, title: t("call.camera_on"), onclick: move |_| call::toggle_camera(state) }
                 }
                 if sharing {
+                    IconButton { icon: Icon::Settings,class:"active",size:18,title:t("share.change"),onclick:move |_|state.modal.set(Some(Modal::StreamQuality)) }
                     IconButton { icon: Icon::MonitorOff, class: "active", size: 18, title: t("call.stop_share"), onclick: move |_| call::stop_share(state) }
                 } else {
                     IconButton { icon: Icon::MonitorUp, size: 18, title: t("call.share"), onclick: move |_| state.modal.set(Some(Modal::PickScreen)) }
@@ -416,6 +418,7 @@ fn ModalView() -> Element {
     let state = use_context::<AppState>();
     // One component per dialog, so each gets its own hooks and state.
     match *state.modal.read() {
+        Some(Modal::StreamQuality) => rsx! {call::StreamQuality{}},
         Some(Modal::PickScreen) => rsx! { call::ScreenPicker {} },
         Some(Modal::CallStats) => rsx! { super::call_stats::Statistics {} },
         Some(Modal::Invite) => rsx! { InviteDialog {} },

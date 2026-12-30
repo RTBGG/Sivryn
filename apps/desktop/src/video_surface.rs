@@ -10,7 +10,7 @@ use tokio::sync::watch;
 
 const SHADER: &str = r#"
 // Where the picture goes in clip space, and which part of the frame it shows.
-struct Rect { top_left: vec2<f32>, bottom_right: vec2<f32>, uv_min: vec2<f32>, uv_max: vec2<f32> };
+struct Rect { top_left: vec2<f32>, bottom_right: vec2<f32>, uv_min: vec2<f32>, uv_max: vec2<f32>, detail: f32 };
 
 @group(0) @binding(0) var frame: texture_2d<f32>;
 @group(0) @binding(1) var frame_sampler: sampler;
@@ -68,7 +68,21 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     if total <= 0.0 {
         return textureLoad(frame, clamp(vec2<i32>(centre), vec2(0), last), 0);
     }
-    return sum / total;
+    let color = sum / total;
+    // Keep the area filter for anti-aliasing, then restore local contrast
+    // of thin strokes. Limit the luma change at edges to avoid bright halos.
+    if rect.detail > 0.0 {
+        let dx = vec2(2.0 * half.x / dims.x, 0.0);
+        let dy = vec2(0.0, 2.0 * half.y / dims.y);
+        let near = (textureSampleLevel(frame, frame_sampler, in.uv - dx, 0.0).rgb
+                  + textureSampleLevel(frame, frame_sampler, in.uv + dx, 0.0).rgb
+                  + textureSampleLevel(frame, frame_sampler, in.uv - dy, 0.0).rgb
+                  + textureSampleLevel(frame, frame_sampler, in.uv + dy, 0.0).rgb) * 0.25;
+        let delta = dot(color.rgb - near, vec3(0.2126, 0.7152, 0.0722));
+        let boost = clamp(delta * rect.detail, -0.10, 0.10);
+        return vec4(clamp(color.rgb + vec3(boost), vec3(0.0), vec3(1.0)), color.a);
+    }
+    return color;
 }
 "#;
 
@@ -77,12 +91,13 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub zoom: f32,
+    pub sharpness: u8,
     pub centre: (f32, f32),
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { zoom: 1.0, centre: (0.5, 0.5) }
+        Self { sharpness: 50, zoom: 1.0, centre: (0.5, 0.5) }
     }
 }
 
@@ -221,7 +236,7 @@ impl Gpu {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -269,7 +284,7 @@ impl Gpu {
         });
         let rect = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sivryn video rect"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -328,12 +343,12 @@ impl Gpu {
         self.dirty = true;
     }
 
-    fn draw(&mut self, cover: bool, view: View) {
-        let (Some((frame, bind_group)), Some(output)) = (&self.frame, &self.output) else { return };
+    fn draw(&self, output: &wgpu::Texture, cover: bool, view: View, screen: bool) {
+        let Some((frame, bind_group)) = &self.frame else { return };
 
         // Letterbox: fit the frame into the canvas, keeping its aspect ratio
         // (or cover it, and what lies outside the canvas is clipped).
-        let canvas_aspect = output.width as f32 / output.height as f32;
+        let canvas_aspect = output.width() as f32 / output.height() as f32;
         let frame_aspect = frame.width() as f32 / frame.height() as f32;
         let (sx, sy) = if cover {
             if frame_aspect > canvas_aspect {
@@ -347,11 +362,26 @@ impl Gpu {
             (frame_aspect / canvas_aspect, 1.0)
         };
         let ((u0, v0), (u1, v1)) = view.bounds();
-        let rect: [f32; 8] = [-sx, sy, sx, -sy, u0, v0, u1, v1];
-        let bytes: Vec<u8> = rect.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let mut rect = [-sx, sy, sx, -sy, u0, v0, u1, v1, 0., 0., 0., 0.];
+        if screen {
+            // Centre on physical pixels, including odd-sized windows. A half
+            // pixel offset would blend adjacent rows even at original size.
+            let (w, h) = (output.width() as f32, output.height() as f32);
+            let (dw, dh) = ((sx * w).round().max(1.), (sy * h).round().max(1.));
+            let (x, y) = (((w - dw) * 0.5).floor(), ((h - dh) * 0.5).floor());
+            rect[..4].copy_from_slice(&[
+                2. * x / w - 1.,
+                1. - 2. * y / h,
+                2. * (x + dw) / w - 1.,
+                1. - 2. * (y + dh) / h,
+            ]);
+            let factor = frame.width() as f32 * (u1 - u0) / dw;
+            rect[8] = screen_detail(factor) * f32::from(view.sharpness.min(100)) / 50.;
+        }
+        let bytes: [u8; 48] = std::array::from_fn(|i| rect[i / 4].to_ne_bytes()[i % 4]);
         self.queue.write_buffer(&self.rect, 0, &bytes);
 
-        let view = output.texture.create_view(&Default::default());
+        let view = output.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -376,8 +406,13 @@ impl Gpu {
             pass.draw(0..6, 0..1);
         }
         self.queue.submit([encoder.finish()]);
-        self.dirty = false;
     }
+}
+
+// Source pixels per display pixel. Fade in for modest reductions and
+// back out for thumbnails, where hard edges would otherwise shimmer.
+fn screen_detail(factor: f32) -> f32 {
+    0.46 * ((factor - 1.) * 4.).clamp(0., 1.) * (3.5 - factor).clamp(0., 1.)
 }
 
 impl CustomPaintSource for VideoSurface {
@@ -443,15 +478,27 @@ impl CustomPaintSource for VideoSurface {
             self.drawn_view = view;
             gpu.dirty = true;
         }
+        let output = gpu.output.as_ref()?;
         if gpu.dirty {
-            gpu.draw(self.cover, view);
+            gpu.draw(&output.texture, self.cover, view, self.view.is_some());
+            gpu.dirty = false;
         }
-        gpu.output.as_ref().map(|o| o.handle.clone())
+        Some(output.handle.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_reduced_screen_shares_need_contrast_restoration() {
+        for factor in [0.5, 1., 4., 8.] {
+            assert_eq!(super::screen_detail(factor), 0.);
+        }
+        for width in [1920., 1600., 1280.] {
+            assert!(super::screen_detail(2560. / width) > 0.);
+        }
+    }
+
     #[test]
     fn shader_is_valid() {
         let module = naga::front::wgsl::parse_str(super::SHADER).expect("shader parses");

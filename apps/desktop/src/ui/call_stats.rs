@@ -1,7 +1,7 @@
 use super::{AppState, icons::Icon, widgets::IconButton};
 use crate::i18n::t;
 use dioxus_native::prelude::*;
-use sivryn_media::stats::{CallStats, ConnectionQuality, Sampler};
+use sivryn_media::stats::{CallStats, ConnectionQuality, QualityLimitationReason, Sampler};
 use std::time::Duration;
 
 fn metric(value: Option<f64>, divisor: f64, unit: &str, precision: usize) -> String {
@@ -14,6 +14,112 @@ fn metric(value: Option<f64>, divisor: f64, unit: &str, precision: usize) -> Str
 fn row(label: &str, value: String) -> Element {
     let value = if value.is_empty() { "—".to_owned() } else { value };
     rsx! {div { class:"stat-row",span {class:"muted","{label}"} span {"{value}"}}}
+}
+
+/// Share one sampler across tiles, including the fullscreen view.
+#[component]
+pub(super) fn Monitor() -> Element {
+    let state = use_context::<AppState>();
+    let enabled =
+        state.settings.read().video.stream_overlay
+            && state.call.read().as_ref().is_some_and(|c| {
+                c.sharing || c.feeds.iter().any(|f| f.source == sivryn_media::TrackSource::Screenshare)
+            });
+    let generation = *state.voice_generation.read();
+    rsx! { if enabled{ Sampling{ key:"{generation}" } } }
+}
+
+#[component]
+fn Sampling() -> Element {
+    let mut state = use_context::<AppState>();
+    use_drop(move || super::widgets::set_if_alive(state.overlay_stats, Vec::new()));
+    use_future(move || async move {
+        let mut sampler = Sampler::default();
+        loop {
+            if let Some(room) = room(state) {
+                let snapshot = tokio::time::timeout(Duration::from_secs(3), sampler.sample(&room)).await.ok().flatten();
+                state.overlay_stats.set(snapshot.map(|s| s.screens).unwrap_or_default());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    rsx! {}
+}
+
+#[component]
+pub(super) fn Metrics(owner: String) -> Element {
+    let state = use_context::<AppState>();
+    let remote = (state.me().map(|id| id.to_string()).as_ref() != Some(&owner)).then_some(owner);
+    let list = state.overlay_stats.read();
+    let Some(s) = list.iter().find(|s| s.sender == remote && s.width > 0) else { return rsx! {} };
+    let rate = metric(s.bps, 1e6, "Mbit/s", 2);
+    rsx! {div{class:"stream-metrics","{s.width}×{s.height} · {s.fps:.0} FPS · {s.codec} · {rate}"}}
+}
+
+fn room(state: AppState) -> Option<std::sync::Arc<sivryn_media::Room>> {
+    state.call.peek().as_ref().and_then(|c| c.call.borrow().as_ref().map(|v| v.room.clone()))
+}
+
+// Explicit allowlist. Do not serialize WebRTC reports, logs, settings, participant
+// identifiers, remote attributes, device paths or free-form codec strings.
+fn report(snapshot: Option<&CallStats>) -> serde_json::Value {
+    use serde_json::json;
+    use sivryn_media::codec::Capabilities;
+    let caps = Capabilities::local();
+    let graphics = crate::diagnostics::graphics()
+        .into_iter()
+        .map(|(model, driver)| json!({"model":model,"driver":driver}))
+        .collect::<Vec<_>>();
+    let call = snapshot.map(|s| {
+        let screens = s
+            .screens
+            .iter()
+            .map(|v| {
+                let implementation = |name: &str| {
+                    ["NVIDIA NVENC", "AMD AMF", "OpenH264", "libvpx", "libaom", "dav1d", "libdav1d", "FFmpeg", "D3D11"]
+                        .into_iter()
+                        .find(|known| name.contains(known))
+                };
+                let codec = ["AV1", "H264", "VP8", "VP9"].into_iter().find(|c| *c == v.codec);
+                json!({"outgoing":v.sender.is_none(),"width":v.width,"height":v.height,"fps":v.fps,
+            "bitrate_bps":v.bps,"target_bps":v.target_bps,"codec":codec,"encoder":implementation(&v.encoder),
+            "decoder":implementation(&v.decoder),"limitation":v.limitation.map(|l|format!("{l:?}"))})
+            })
+            .collect::<Vec<_>>();
+        json!({"encrypted":s.encrypted,"ping_ms":s.ping_ms,"jitter_ms":s.jitter_ms,"loss_percent":s.loss_percent,
+        "available_outgoing_bps":s.available_outgoing_bps,"audio_bps":s.audio_bps,"screens":screens})
+    });
+    json!({"version":crate::updater::current_version(),"os":crate::diagnostics::os_version(),"graphics":graphics,
+    "encoders":caps.encode,"decoders":caps.decode,"hardware":caps.hardware,"nvenc":caps.nvenc,"amf":caps.amf,"call":call})
+}
+
+#[component]
+pub(super) fn Export() -> Element {
+    let state = use_context::<AppState>();
+    let mut busy = use_signal(|| false);
+    rsx! {button{class:"button ghost",disabled:*busy.read(),onclick:move |_|{
+        if *busy.peek(){return}
+        busy.set(true);
+        spawn(async move{
+            let path=rfd::AsyncFileDialog::new().set_file_name("Sivryn-Diagnose.json").add_filter("JSON",&["json"]).save_file().await;
+            if let Some(path)=path{
+                let snapshot=if let Some(room)=room(state){
+                    tokio::time::timeout(Duration::from_secs(5),async {
+                        let mut sampler=Sampler::default();
+                        sampler.sample(&room).await?;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        sampler.sample(&room).await
+                    }).await.ok().flatten()
+                }else{None};
+                let result=tokio::task::spawn_blocking(move||{
+                    let bytes=serde_json::to_vec_pretty(&report(snapshot.as_ref()))?;
+                    std::fs::write(path.path(),bytes)
+                }).await;
+                if !matches!(result,Ok(Ok(()))){state.report(Err(t("stats.error").to_string()));}
+            }
+            busy.set(false);
+        });
+    },{if *busy.read(){t("common.wait")}else{t("stats.export")}}}}
 }
 
 #[component]
@@ -44,6 +150,7 @@ pub fn Statistics() -> Element {
         }
     });
     let reconnecting = *state.reconnecting.read();
+    let limit = state.call.read().as_ref().map(|c| c.join.screen_share.max_bitrate_bps as f64);
     let data = data.read();
     rsx! {
         div {class:"overlay",onclick:move |_|state.modal.set(None),
@@ -52,6 +159,7 @@ pub fn Statistics() -> Element {
                     h2 {{t("stats.title")}}
                     IconButton {icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
                 }
+                Export{}
                 if reconnecting {
                     span {class:"muted",{t("call.reconnecting")}}
                 } else if let Some(s)=data.as_ref(){
@@ -86,8 +194,21 @@ pub fn Statistics() -> Element {
                             {row("Codec",screen.codec.clone())}
                             if screen.sender.is_none(){
                                 {row("Encoder",screen.encoder.clone())}
+                                {row(t("stats.limit"),metric(limit,1e6,"Mbit/s",2))}
+                                {row(t("stats.target"),metric(screen.target_bps,1e6,"Mbit/s",2))}
+                                {row(t("stats.total"),metric(screen.bps,1e6,"Mbit/s",2))}
+                                {row(t("stats.capacity"),metric(s.available_outgoing_bps,1e6,"Mbit/s",2))}
+                                {row(t("stats.limitation"),match screen.limitation {
+                                    Some(QualityLimitationReason::None)=>t("stats.none_reported"),
+                                    Some(QualityLimitationReason::Cpu)=>"CPU",
+                                    Some(QualityLimitationReason::Bandwidth)=>t("stats.bandwidth"),
+                                    Some(QualityLimitationReason::Other)=>t("stats.other"),
+                                    None=>"—"
+                                }.into())}
+                            }else{
+                                {row("Decoder",screen.decoder.clone())}
+                                {row(t("stats.bitrate"),metric(screen.bps,1e6,"Mbit/s",2))}
                             }
-                            {row(t("stats.bitrate"),metric(screen.bps,1_000_000.0,"Mbit/s",2))}
                         }
                     }
                     span {class:"small muted",{t("stats.hint")}}
@@ -100,6 +221,64 @@ pub fn Statistics() -> Element {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn report_never_exports_sender_or_arbitrary_metadata() {
+        let private = "alice@192.0.2.23?token=secret";
+        let snapshot = super::CallStats {
+            quality: super::ConnectionQuality::Good,
+            ping_ms: Some(41.),
+            jitter_ms: None,
+            loss_percent: None,
+            audio_bps: None,
+            available_outgoing_bps: None,
+            encrypted: true,
+            screens: vec![sivryn_media::stats::ScreenStats {
+                sender: Some(private.into()),
+                encoder: private.into(),
+                decoder: private.into(),
+                codec: private.into(),
+                ..Default::default()
+            }],
+        };
+        let report = super::report(Some(&snapshot));
+        assert_eq!(report["call"]["ping_ms"], 41.);
+        assert!(report["graphics"].is_array());
+        assert!(!report.to_string().contains(private));
+        assert!(super::report(None)["call"].is_null());
+    }
+    #[test]
+    fn native_metrics_show_only_the_selected_feed() {
+        use super::*;
+        use blitz_dom::Document;
+        use dioxus_native::DioxusDocument;
+        fn view() -> Element {
+            let state = super::super::use_app_state(crate::settings::Settings::default);
+            use_context_provider(|| state);
+            rsx! {div{Metrics{owner:"peer".to_owned()}}}
+        }
+        let mut doc = DioxusDocument::new(VirtualDom::new(view), Default::default());
+        doc.initial_build();
+        let mut state = doc.vdom.in_scope(ScopeId::APP, consume_context::<AppState>);
+        let mut screen = sivryn_media::stats::ScreenStats {
+            width: 2560,
+            height: 1440,
+            fps: 60.,
+            codec: "AV1".to_string(),
+            bps: Some(9_000_000.),
+            ..Default::default()
+        };
+        state.overlay_stats.set(vec![screen.clone()]);
+        while doc.poll(None) {}
+        assert!(doc.query_selector(".stream-metrics").unwrap().is_none());
+        screen.sender = Some("peer".into());
+        state.overlay_stats.set(vec![screen]);
+        while doc.poll(None) {}
+        let text = doc.get_node(doc.query_selector(".stream-metrics").unwrap().unwrap()).unwrap().text_content();
+        for token in ["2560×1440", "AV1", "60 FPS", "9.00 Mbit/s"] {
+            assert!(text.contains(token), "{text}");
+        }
+    }
+
     #[test]
     fn unavailable_is_distinct_from_zero() {
         assert_eq!(super::metric(None, 1.0, "ms", 1), "—");

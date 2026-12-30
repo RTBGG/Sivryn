@@ -565,6 +565,40 @@ fn formatted_body(state: AppState, channel: ChannelId, body: &str, jumbo: bool, 
     }
 }
 
+/// Keep the source message intact for editing, quoting and copying. Only
+/// suppress actual loaded links, never identical text in a code block.
+fn caption<'a>(body: &'a str, loaded: impl Fn(&str) -> bool) -> std::borrow::Cow<'a, str> {
+    let mut result = std::borrow::Cow::Borrowed(body);
+    for part in crate::markdown::outside_code(body).into_iter().flat_map(preview::segments).rev() {
+        if let Segment::Link(url) = part
+            && loaded(url)
+            && let Some(range) = body.substr_range(url)
+        {
+            result.to_mut().replace_range(range, "");
+        }
+    }
+    result
+}
+
+#[component]
+fn PendingPreview(file: PendingFile, channel: ChannelId) -> Element {
+    let mut state = use_context::<AppState>();
+    let frames = use_hook(|| {
+        super::media::Frames(tokio::sync::watch::channel(file.thumbnail.as_deref().and_then(files::preview_frame)).1)
+    });
+    let can_crop = matches!(file.mime.as_str(), "image/png" | "image/jpeg" | "image/bmp");
+    rsx! {
+        div{class:"draft-preview",
+            super::media::FrameCanvas{frames}
+            if can_crop{
+                button{class:"draft-edit",title:t("crop.title"),onclick:move |_|state.crop.set(Some(super::crop::CropRequest{
+                    purpose:super::crop::CropPurpose::Draft(channel),bytes:file.bytes.clone()
+                })),Svg{icon:Icon::Pencil,size:16}}
+            }
+        }
+    }
+}
+
 #[component]
 pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
     let state = use_context::<AppState>();
@@ -577,26 +611,41 @@ pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
         .collect::<Vec<_>>();
     let badges = use_reaction_badges(&other);
     let badges = badges.borrow();
+    let mut images = use_signal(std::collections::HashSet::new);
+    let mut played = use_signal(|| None::<(String, bool)>);
     let Some(content) = msg.content.clone() else {
         return rsx! { div { class: "msg-body locked", {t("chat.locked")} } };
     };
-    // A link that is only an image shows just the image.
-    let hide_text =
-        content.embeds.len() == 1 && content.embeds[0].image_only && content.body.trim() == content.embeds[0].url;
-    let jumbo = is_emoji_only(&content.body);
+    let gif = crate::klipy::shared(&content.body);
+    let automatic = gif.is_some() && state.settings.read().auto_load_klipy;
+    let gif_link = gif.map(crate::klipy::link);
+    let ready = images.read();
+    let loaded = played.read();
+    let body = if ready.is_empty() && loaded.is_none() {
+        std::borrow::Cow::Borrowed(content.body.as_str())
+    } else {
+        caption(&content.body, |url| {
+            (gif_link.as_deref() == Some(url)
+                && loaded.as_ref().is_some_and(|(link, auto)| link == url && *auto == automatic))
+                || content.embeds.iter().any(|e| {
+                    e.image_only && e.url == url && e.image.as_ref().is_some_and(|a| ready.contains(&a.file_id))
+                })
+        })
+    };
+    let jumbo = is_emoji_only(&body);
     let me = state.me();
 
     rsx! {
-        if !hide_text && !content.body.is_empty() {
-            {formatted_body(state,channel,&content.body,jumbo,msg.edited)}
+        if !body.trim().is_empty() {
+            {formatted_body(state,channel,&body,jumbo,msg.edited)}
         } else if msg.edited {
             span { class: "msg-edited", "({t(\"chat.edited\")})" }
         }
-        if let Some(slug)=crate::klipy::shared(&content.body){
+        if let Some(slug)=gif{
             {
-                let automatic=state.settings.read().auto_load_klipy;
+                let link=crate::klipy::link(slug);
                 let id=msg.local_id.unwrap_or(msg.id);
-                rsx!{super::gifs::SharedGif{key:"{id}-{slug}-{automatic}",slug:slug.to_owned(),automatic}}
+                rsx!{super::gifs::SharedGif{key:"{id}-{slug}-{automatic}",slug:slug.to_owned(),automatic,onready:move |success:bool|played.set(success.then(||(link.clone(),automatic)))}}
             }
         }
         if poll_len>0{super::discussion::Poll{channel,msg:msg.clone()}}
@@ -608,7 +657,12 @@ pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
             }
         }
         for (i, embed) in content.embeds.iter().enumerate() {
-            EmbedView { key: "{i}", embed: embed.clone() }
+            {
+                let file=embed.image.as_ref().map(|a|a.file_id);
+                rsx!{EmbedView { key: "{i}-{file:?}-{embed.url}", embed: embed.clone(), onready:move |_|{
+                    if let Some(id)=file && !images.peek().contains(&id){images.write().insert(id);}
+                } }}
+            }
         }
         if !badges.is_empty() {
             div { class: "reactions", "data-reactions": "{msg.id}",
@@ -779,6 +833,10 @@ fn send(mut state: AppState, channel: ChannelId) {
         return;
     }
     let c = state.composer.peek().get(&channel).cloned().unwrap_or_default();
+    if c.pasting.is_some() {
+        state.toast(t("chat.pasting"), false);
+        return;
+    }
     let body =
         crate::markdown::map_text(c.draft.trim(), |part| emoji::expand(&crate::mentions::encode(part, &c.mentions)));
     if let Some(target) = c.editing {
@@ -1023,12 +1081,15 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                     div { class: "bar-close", onclick: move |_| cancel(), Svg { icon: Icon::X, size: 14 } }
                 }
             }
+            if composer.pasting.is_some(){ div{class:"muted small",{t("chat.pasting")}} }
             if !composer.files.is_empty() {
                 div { class: "pending-files",
                     for (i, f) in composer.files.iter().enumerate() {
-                        div { key: "{i}", class: "pending-file",
+                        div { key: "{std::sync::Arc::as_ptr(&f.bytes) as usize}", class: "pending-file",
                             div { class: "pending-icon",
-                                if f.is_image() { Svg { icon: Icon::Image, size: 26 } } else { Svg { icon: Icon::File, size: 26 } }
+                                if f.is_image() && f.thumbnail.is_some() {
+                                    PendingPreview {file:f.clone(),channel}
+                                } else if f.is_image() { Svg { icon: Icon::Image, size: 26 } } else { Svg { icon: Icon::File, size: 26 } }
                             }
                             div { class: "pending-name", "{f.name}" }
                             div { class: "muted small", "{files::human_size(f.bytes.len() as u64)}" }
@@ -1118,6 +1179,9 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                             selected.set(0);
                         },
                         onkeydown: move |e| match e.key() {
+                            Key::Character(key) if key.eq_ignore_ascii_case("v") && e.modifiers().contains(Modifiers::CONTROL) && !e.modifiers().intersects(Modifiers::ALT | Modifiers::SHIFT) => {
+                                super::clipboard::paste(state,channel,e);
+                            }
                             // With suggestions open, the keys move through and pick them.
                             Key::ArrowDown if !found_for_keys.is_empty() => {
                                 e.prevent_default();
@@ -1230,6 +1294,15 @@ pub(super) fn day_label(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn loaded_media_preserves_caption_code_and_other_links() {
+        let body = "Foto https://img.test/x.png! `https://img.test/x.png` https://a.test";
+        assert_eq!(
+            super::caption(body, |url| url == "https://img.test/x.png"),
+            "Foto ! `https://img.test/x.png` https://a.test"
+        );
+        assert_eq!(super::caption(body, |_| false), body);
+    }
     use super::*;
     use sivryn_client_core::protocol::model::MessageKind;
 
@@ -1519,6 +1592,7 @@ mod tests {
                 div{class:"root theme-dark",
                 if let Some(channel) = channel { ChatView { channel } }
                 if let Some(Modal::Switcher)=*state.modal.read(){super::super::comfort::Switcher{}}
+                super::super::crop::CropDialog{}
                 if let Some(Modal::Gifs(ch))=*state.modal.read(){super::super::gifs::GifSearch{channel:ch}}
                 if let Some(Modal::History(ch,pins))=*state.modal.read(){
                     super::super::history_view::HistoryDialog{channel:ch,pins}
@@ -1559,31 +1633,125 @@ mod tests {
         .expect("chat did not reach expected state");
     }
 
+    fn click(doc: &mut dioxus_native::DioxusDocument, selector: &str) {
+        use blitz_dom::Document;
+        use blitz_traits::events::{BlitzMouseButtonEvent, MouseEventButton, MouseEventButtons, UiEvent};
+        let id = doc.query_selector(selector).unwrap().expect(selector);
+        let n = doc.get_node(id).unwrap();
+        let size = n.final_layout.size;
+        let pos = n.absolute_position(size.width * 0.5, size.height * 0.5);
+        let mouse = |buttons| BlitzMouseButtonEvent {
+            x: pos.x,
+            y: pos.y,
+            button: MouseEventButton::Main,
+            buttons,
+            mods: Default::default(),
+        };
+        doc.handle_ui_event(UiEvent::MouseMove(mouse(MouseEventButtons::None)));
+        doc.handle_ui_event(UiEvent::MouseDown(mouse(MouseEventButton::Main.into())));
+        doc.handle_ui_event(UiEvent::MouseUp(mouse(MouseEventButtons::None)));
+        while doc.poll(None) {}
+        doc.resolve(0.5);
+    }
+    // Keep native renderer setup and teardown sequential on Vulkan.
+    static CHAT_RENDERER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn native_paste_adds_png_to_draft_without_sending_or_replacing_text() {
+        use super::super::clipboard::TEST_IMAGE;
+        use blitz_dom::Document;
+        use blitz_traits::events::{BlitzKeyEvent, KeyState, UiEvent};
+        let _renderer = CHAT_RENDERER.lock().await;
+        let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
+        doc.vdom.in_scope(ScopeId::APP, || {
+            provide_context(dioxus_native::DioxusNativeWindowRenderer::new());
+        });
+        let pixels = vec![42, 100, 255, 255, 0, 25, 90, 128];
+        let image = arboard::ImageData { width: 2, height: 1, bytes: pixels.clone().into() };
+        TEST_IMAGE
+            .scope(image, async {
+                state.composer.write().entry(channel).or_default().draft = "caption".into();
+                while doc.poll(None) {}
+                doc.resolve(0.1);
+                let input = doc.query_selector("textarea").unwrap().unwrap();
+                doc.set_focus_to(input);
+                assert!(super::super::clipboard::available());
+                doc.handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
+                    key: Key::Character("v".into()),
+                    code: Code::KeyV,
+                    modifiers: Modifiers::CONTROL,
+                    location: Default::default(),
+                    state: KeyState::Pressed,
+                    text: None,
+                    is_auto_repeating: false,
+                    is_composing: false,
+                }));
+                pump_until(&mut doc, || !state.composer.peek()[&channel].files.is_empty()).await;
+                doc.resolve(0.2);
+                assert!(doc.query_selector(".pending-file").unwrap().is_some());
+                let draft = state.composer.peek()[&channel].clone();
+                assert_eq!(draft.draft, "caption");
+                assert!(state.outbox.peek().is_empty());
+                assert_eq!(draft.files.len(), 1);
+                let file = &draft.files[0];
+                assert_eq!(file.mime, "image/png");
+                assert_eq!((file.width, file.height), (Some(2), Some(1)));
+                assert!(file.thumbnail.is_some());
+                assert_eq!(image::load_from_memory(&file.bytes).unwrap().to_rgba8().into_raw(), pixels);
+                click(&mut doc, ".draft-edit");
+                assert!(doc.query_selector(".crop-dialog").unwrap().is_some());
+                click(&mut doc, ".crop-zoom .slider-hit div:nth-child(101)");
+                click(&mut doc, ".crop-dialog .primary");
+                pump_until(&mut doc, || state.crop.peek().is_none()).await;
+                let file = state.composer.peek()[&channel].files[0].clone();
+                assert_eq!((file.width, file.height), (Some(1), Some(1)));
+                assert!(state.outbox.peek().is_empty());
+                doc.vdom.in_scope(ScopeId::APP, || send(state, channel));
+                pump_until(&mut doc, || state.outbox.peek().is_empty()).await;
+                let content = state.messages.peek()[&channel][0].content.clone().unwrap();
+                assert_eq!(content.body, "caption");
+                assert_eq!(content.attachments.len(), 1);
+                let attachment = &content.attachments[0];
+                assert_eq!(files::fetch(&s, attachment).await.unwrap(), file.bytes);
+                let cached = || s.images.borrow_mut().get(attachment.file_id, &attachment.key);
+                pump_until(&mut doc, || cached().is_some()).await;
+                let first = cached().unwrap().frames[0].0.clone();
+                state.channel.set(None);
+                while doc.poll(None) {}
+                assert!(doc.query_selector(".chat-image").unwrap().is_none());
+                let url = "https://example.test/shot.png";
+                {
+                    let mut messages = state.messages.write();
+                    let content = messages.get_mut(&channel).unwrap()[0].content.as_mut().unwrap();
+                    content.body = format!("caption {url}");
+                    content.attachments.clear();
+                    content.embeds.push(sivryn_client_core::protocol::model::Embed {
+                        url: url.into(),
+                        title: None,
+                        description: None,
+                        site_name: None,
+                        image: Some(attachment.clone()),
+                        image_only: true,
+                    });
+                }
+                state.channel.set(Some(channel));
+                while doc.poll(None) {}
+                doc.resolve(0.8);
+                assert!(doc.query_selector(".chat-image canvas").unwrap().is_some());
+                assert!(doc.query_selector(".blurred").unwrap().is_none());
+                let text = doc.get_node(doc.query_selector(".messages").unwrap().unwrap()).unwrap().text_content();
+                assert!(text.contains("caption") && !text.contains(url), "{text}");
+                assert!(std::sync::Arc::ptr_eq(&cached().unwrap().frames[0].0, &first));
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn klipy_native_picker_and_encrypted_delivery() {
         use crate::klipy::TEST_HTTP;
         use blitz_dom::Document;
-        use blitz_traits::events::{BlitzMouseButtonEvent, MouseEventButton, MouseEventButtons, UiEvent};
         use dioxus_native::DioxusDocument;
         use sivryn_client_core::protocol::api::MessageQuery;
-        fn click(doc: &mut DioxusDocument, selector: &str) {
-            let id = doc.query_selector(selector).unwrap().expect(selector);
-            let n = doc.get_node(id).unwrap();
-            let size = n.final_layout.size;
-            let pos = n.absolute_position(size.width * 0.5, size.height * 0.5);
-            let mouse = |buttons| BlitzMouseButtonEvent {
-                x: pos.x,
-                y: pos.y,
-                button: MouseEventButton::Main,
-                buttons,
-                mods: Default::default(),
-            };
-            doc.handle_ui_event(UiEvent::MouseMove(mouse(MouseEventButtons::None)));
-            doc.handle_ui_event(UiEvent::MouseDown(mouse(MouseEventButton::Main.into())));
-            doc.handle_ui_event(UiEvent::MouseUp(mouse(MouseEventButtons::None)));
-            while doc.poll(None) {}
-            doc.resolve(0.5);
-        }
         async fn wait_for(doc: &mut DioxusDocument, selector: &str) {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
@@ -1598,11 +1766,10 @@ mod tests {
             .await
             .expect(selector);
         }
+        let _renderer = CHAT_RENDERER.lock().await;
         TEST_HTTP
             .scope(Default::default(), async {
                 let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
-                // Only this fixture paints video frames. Do not initialize a GPU
-                // renderer in every parallel chat test.
                 doc.vdom.in_scope(ScopeId::APP, || {
                     provide_context(dioxus_native::DioxusNativeWindowRenderer::new());
                 });
@@ -1662,8 +1829,10 @@ mod tests {
                 click(&mut doc, ".gif-load");
                 wait_for(&mut doc, ".gif-playback").await;
                 assert!(TEST_HTTP.with(|r| r.borrow().iter().any(|u| u.path().ends_with("/items"))));
-                click(&mut doc, ".gif-load");
-                assert!(doc.query_selector(".gif-playback").unwrap().is_none());
+                assert!(doc.query_selector(".gif-load").unwrap().is_none());
+                let chat = doc.query_selector(".messages").unwrap().unwrap();
+                let text = doc.get_node(chat).unwrap().text_content();
+                assert!(text.contains("hello") && !text.contains("https://klipy.com"), "{text}");
                 TEST_HTTP.with(|r| r.borrow_mut().clear());
                 // Push the GIF above the viewport and enable automatic playback.
                 // Neither the old row nor quickly scrolling past it should fetch it.

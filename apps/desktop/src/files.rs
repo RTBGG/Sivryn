@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -148,6 +148,53 @@ pub fn prepare(name: String, bytes: Vec<u8>) -> PendingFile {
     file
 }
 
+/// Encode the captured pixels once and generate the same preview as a disk attachment.
+pub fn prepare_clipboard_image(image: arboard::ImageData<'static>) -> Result<PendingFile, String> {
+    use image::ImageEncoder;
+    let invalid = || crate::i18n::t("chat.paste_error").to_string();
+    let w = u32::try_from(image.width).map_err(|_| invalid())?;
+    let h = u32::try_from(image.height).map_err(|_| invalid())?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 64_000_000 {
+        return Err(invalid());
+    }
+    let pixels = image::RgbaImage::from_raw(w, h, image.bytes.into_owned()).ok_or_else(invalid)?;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&pixels, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|_| invalid())?;
+    let mut thumbnail = Vec::new();
+    image::DynamicImage::ImageRgba8(pixels)
+        .thumbnail(THUMBNAIL_EDGE, THUMBNAIL_EDGE)
+        .write_to(&mut Cursor::new(&mut thumbnail), image::ImageFormat::Png)
+        .map_err(|_| invalid())?;
+    Ok(PendingFile {
+        name: chrono::Local::now().format("Screenshot-%Y%m%d-%H%M%S-%3f.png").to_string(),
+        mime: "image/png".into(),
+        bytes: Arc::new(png),
+        width: Some(w),
+        height: Some(h),
+        duration_ms: None,
+        thumbnail: Some(B64.encode(thumbnail)),
+    })
+}
+
+pub fn crop_draft(bytes: &[u8], crop: Crop) -> Result<PendingFile, String> {
+    let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    if crop.w == 0
+        || crop.h == 0
+        || crop.x.saturating_add(crop.w) > image.width()
+        || crop.y.saturating_add(crop.h) > image.height()
+    {
+        return Err(crate::i18n::t("crop.unreadable").into());
+    }
+    let rgba = image.crop_imm(crop.x, crop.y, crop.w, crop.h).into_rgba8();
+    prepare_clipboard_image(arboard::ImageData {
+        width: crop.w as usize,
+        height: crop.h as usize,
+        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+    })
+}
+
 pub fn prepare_path(path: &Path) -> Result<PendingFile, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
@@ -178,44 +225,39 @@ pub async fn upload(
     };
     // The sender has the plaintext already; no need to download it again.
     if file.bytes.len() <= MAX_MEMORY_CACHED {
-        cache().put(uploaded.id, file.bytes.clone());
+        s.files.borrow_mut().put(uploaded.id, Some(&attachment.key), file.bytes.clone());
     }
     Ok(attachment)
 }
 
-struct Cache {
-    files: HashMap<FileId, Arc<Vec<u8>>>,
-    order: Vec<FileId>,
+/// Keep public assets and decrypted attachments separate, even when two
+/// messages reference the same ID with different keys. Dropped at sign-out.
+#[derive(Default)]
+pub struct Cache {
+    files: HashMap<(FileId, Option<String>), Arc<Vec<u8>>>,
+    order: std::collections::VecDeque<(FileId, Option<String>)>,
     bytes: usize,
 }
-
-struct SharedCache(Mutex<Cache>);
-
-impl SharedCache {
-    fn get(&self, id: FileId) -> Option<Arc<Vec<u8>>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).files.get(&id).cloned()
+impl Cache {
+    fn get(&self, id: FileId, key: Option<&str>) -> Option<Arc<Vec<u8>>> {
+        self.files.get(&(id, key.map(str::to_owned))).cloned()
     }
-
-    fn put(&self, id: FileId, data: Arc<Vec<u8>>) {
-        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if c.files.contains_key(&id) {
+    fn put(&mut self, id: FileId, key: Option<&str>, data: Arc<Vec<u8>>) {
+        let key = (id, key.map(str::to_owned));
+        if data.len() > MAX_MEMORY_CACHED || self.files.contains_key(&key) {
             return;
         }
-        c.bytes += data.len();
-        c.files.insert(id, data);
-        c.order.push(id);
-        while c.bytes > CACHE_BYTES && c.order.len() > 1 {
-            let old = c.order.remove(0);
-            if let Some(d) = c.files.remove(&old) {
-                c.bytes -= d.len();
+        self.bytes += data.len();
+        self.files.insert(key.clone(), data);
+        self.order.push_back(key);
+        while self.bytes > CACHE_BYTES || self.order.len() > 2048 {
+            if let Some(old) = self.order.pop_front()
+                && let Some(data) = self.files.remove(&old)
+            {
+                self.bytes -= data.len();
             }
         }
     }
-}
-
-fn cache() -> &'static SharedCache {
-    static CACHE: std::sync::OnceLock<SharedCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| SharedCache(Mutex::new(Cache { files: HashMap::new(), order: Vec::new(), bytes: 0 })))
 }
 
 /// Files kept on disk at most, so nothing is downloaded twice.
@@ -301,7 +343,7 @@ pub async fn fetch_with_progress(
     attachment: &Attachment,
     progress: impl FnMut(u64, Option<u64>),
 ) -> Result<Arc<Vec<u8>>, String> {
-    if let Some(data) = cache().get(attachment.file_id) {
+    if let Some(data) = s.files.borrow().get(attachment.file_id, Some(&attachment.key)) {
         return Ok(data);
     }
     let sealed = download(s, attachment.file_id, progress).await?;
@@ -318,7 +360,7 @@ pub async fn fetch_with_progress(
     // Big files (videos) aren't kept decrypted in memory; the disk cache
     // still saves downloading them again.
     if data.len() <= MAX_MEMORY_CACHED {
-        cache().put(attachment.file_id, data.clone());
+        s.files.borrow_mut().put(attachment.file_id, Some(&attachment.key), data.clone());
     }
     Ok(data)
 }
@@ -326,11 +368,11 @@ pub async fn fetch_with_progress(
 /// Downloads a public, unencrypted file such as a server icon or avatar
 /// (cached in memory and on disk).
 pub async fn fetch_plain(s: &Session, file: FileId) -> Result<Arc<Vec<u8>>, String> {
-    if let Some(data) = cache().get(file) {
+    if let Some(data) = s.files.borrow().get(file, None) {
         return Ok(data);
     }
     let data = Arc::new(download(s, file, |_, _| {}).await?);
-    cache().put(file, data.clone());
+    s.files.borrow_mut().put(file, None, data.clone());
     Ok(data)
 }
 
@@ -344,10 +386,43 @@ pub async fn save_as(name: &str, data: Arc<Vec<u8>>) -> Result<bool, String> {
 }
 
 /// A decoded image, ready for the GPU: one frame, or an animation.
+#[derive(Clone)]
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
     pub frames: Vec<(Arc<RgbaFrame>, Duration)>,
+}
+
+/// Only decrypted chat attachments. This LRU is owned by a single signed-in
+/// session, never written to disk and never populated from provider playback.
+#[derive(Default)]
+pub struct Images {
+    recent: std::collections::VecDeque<(FileId, String, Decoded, usize)>,
+    bytes: usize,
+}
+
+impl Images {
+    pub fn get(&mut self, id: FileId, key: &str) -> Option<Decoded> {
+        let index = self.recent.iter().position(|v| v.0 == id && v.1 == key)?;
+        let entry = self.recent.remove(index)?;
+        let decoded = entry.2.clone();
+        self.recent.push_back(entry);
+        Some(decoded)
+    }
+    pub fn remember(&mut self, id: FileId, key: &str, decoded: &Decoded) {
+        const LIMIT: usize = 128 * 1024 * 1024;
+        let size = decoded.frames.iter().map(|(f, _)| f.data.len()).sum::<usize>();
+        if size > LIMIT || self.get(id, key).is_some() {
+            return;
+        }
+        while self.bytes + size > LIMIT || self.recent.len() >= 128 {
+            if let Some((_, _, _, n)) = self.recent.pop_front() {
+                self.bytes -= n;
+            }
+        }
+        self.bytes += size;
+        self.recent.push_back((id, key.to_owned(), decoded.clone(), size));
+    }
 }
 
 fn to_frame(img: image::RgbaImage) -> Arc<RgbaFrame> {
@@ -381,6 +456,12 @@ pub fn check_gif(bytes: &[u8], max_frames: usize, max_pixels: u64) -> Result<(),
 /// Decodes an image, scaled down to fit `max_w × max_h` (never up).
 /// Animated GIFs keep their frames and timing.
 pub fn decode(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded, String> {
+    decode_bounded(bytes, max_w, max_h, None)
+}
+
+/// Validate provider animations while decoding once. Never route them into the
+/// session attachment cache, even when they fit the same size limits.
+pub fn decode_bounded(bytes: &[u8], max_w: u32, max_h: u32, provider_limit: Option<u64>) -> Result<Decoded, String> {
     let fit = |img: image::RgbaImage| {
         let (w, h) = img.dimensions();
         if w <= max_w && h <= max_h {
@@ -392,23 +473,41 @@ pub fn decode(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Decoded, String> {
     };
 
     let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
-    if format == image::ImageFormat::Gif
-        && let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
-    {
-        let frames: Vec<image::Frame> = decoder.into_frames().take(MAX_FRAMES).filter_map(Result::ok).collect();
-        if frames.len() > 1 {
-            let first = frames[0].buffer().dimensions();
-            let decoded: Vec<(Arc<RgbaFrame>, Duration)> = frames
-                .into_iter()
-                .map(|f| {
-                    let (n, d) = f.delay().numer_denom_ms();
-                    // Browsers treat very short GIF delays as 100 ms.
-                    let ms = n.checked_div(d).map_or(100, |ms| ms.max(20));
-                    (to_frame(fit(f.into_buffer())), Duration::from_millis(ms as u64))
-                })
-                .collect();
-            return Ok(Decoded { width: first.0, height: first.1, frames: decoded });
+    let invalid = || crate::i18n::t("gif.invalid").to_owned();
+    if provider_limit.is_some() && format != image::ImageFormat::Gif {
+        return Err(invalid());
+    }
+    if format == image::ImageFormat::Gif {
+        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|_| invalid())?;
+        use image::ImageDecoder;
+        let (width, height) = decoder.dimensions();
+        let area = u64::from(width) * u64::from(height);
+        if area == 0
+            || area > 32_000_000
+            || provider_limit.is_some_and(|max| area > max || width > 2048 || height > 2048)
+        {
+            return Err(crate::i18n::t("gif.invalid").into());
         }
+        let mut frames = Vec::new();
+        let mut size = 0;
+        for frame in decoder.into_frames().take(MAX_FRAMES) {
+            if provider_limit.is_some_and(|max| frames.len() >= 240 || area * (frames.len() as u64 + 1) > max) {
+                return Err(invalid());
+            }
+            let frame = frame.map_err(|e| e.to_string())?;
+            let (n, d) = frame.delay().numer_denom_ms();
+            let ms = n.checked_div(d).map_or(100, |ms| ms.max(20));
+            let scaled = fit(frame.into_buffer());
+            size += scaled.len();
+            if size > 192 * 1024 * 1024 {
+                return Err(crate::i18n::t("gif.invalid").into());
+            }
+            frames.push((to_frame(scaled), Duration::from_millis(ms as u64)));
+        }
+        if frames.is_empty() {
+            return Err(invalid());
+        }
+        return Ok(Decoded { width, height, frames });
     }
     let img = image::load_from_memory_with_format(bytes, format).map_err(|e| e.to_string())?.to_rgba8();
     let (width, height) = img.dimensions();
@@ -573,7 +672,11 @@ pub fn play_gated(decoded: Decoded, mut gate: watch::Receiver<bool>) -> watch::R
 
 /// Decodes the small placeholder that comes with an image attachment.
 pub fn thumbnail(attachment: &Attachment) -> Option<Arc<RgbaFrame>> {
-    let png = B64.decode(attachment.thumbnail.as_ref()?).ok()?;
+    preview_frame(attachment.thumbnail.as_ref()?)
+}
+
+pub fn preview_frame(data: &str) -> Option<Arc<RgbaFrame>> {
+    let png = B64.decode(data).ok()?;
     let img = image::load_from_memory(&png).ok()?.to_rgba8();
     Some(to_frame(img))
 }
@@ -606,6 +709,29 @@ pub fn human_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_crop_is_lossless_and_chat_cache_is_bounded() {
+        let original = image::RgbaImage::from_fn(30, 10, |x, y| image::Rgba([x as u8, y as u8, 1, 255]));
+        let mut png = Vec::new();
+        original.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let cropped = crop_draft(&png, Crop { x: 5, y: 2, w: 12, h: 6 }).unwrap();
+        assert_eq!((cropped.width, cropped.height), (Some(12), Some(6)));
+        let image = decode(&cropped.bytes, 16, 16).unwrap();
+        assert_eq!(&image.frames[0].0.data[..4], &[5, 2, 1, 255]);
+        let mut cache = Images::default();
+        let id = FileId::new();
+        cache.remember(id, "key", &image);
+        assert!(cache.get(id, "wrong").is_none());
+        let mut raw = Cache::default();
+        raw.put(id, Some("key"), cropped.bytes.clone());
+        assert!(raw.get(id, None).is_none());
+        assert!(raw.get(id, Some("wrong")).is_none());
+        assert!(Arc::ptr_eq(&image.frames[0].0, &cache.get(id, "key").unwrap().frames[0].0));
+        for _ in 0..128 {
+            cache.remember(FileId::new(), "key", &image);
+        }
+        assert!(cache.get(id, "key").is_none());
+    }
     use super::*;
 
     #[test]

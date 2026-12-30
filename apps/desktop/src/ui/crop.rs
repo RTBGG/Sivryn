@@ -22,6 +22,7 @@ pub enum CropPurpose {
     Avatar,
     Banner,
     GuildIcon(GuildId),
+    Draft(sivryn_client_core::protocol::ChannelId),
 }
 
 impl CropPurpose {
@@ -55,6 +56,7 @@ impl PartialEq for CropRequest {
 pub fn pick(mut state: AppState, purpose: CropPurpose) {
     spawn_forever(async move {
         let title = match purpose {
+            CropPurpose::Draft(_) => return,
             CropPurpose::Avatar => t("profile.pick_avatar"),
             CropPurpose::Banner => t("profile.pick_banner"),
             CropPurpose::GuildIcon(_) => t("guild.pick_icon"),
@@ -111,6 +113,9 @@ fn CropEditor(request: CropRequest, on_close: EventHandler<()>) -> Element {
             }
         };
     };
+    let draft = matches!(purpose, CropPurpose::Draft(_));
+    let aspect = if draft { (width, height) } else { aspect };
+    let mut vertical = use_signal(|| 1.0f32);
     let full = centered_crop(width, height, aspect);
     let mut zoom = use_signal(|| 1.0f32);
     // Center of the frame in image pixels.
@@ -123,7 +128,8 @@ fn CropEditor(request: CropRequest, on_close: EventHandler<()>) -> Element {
     let (dw, dh) = (width as f64 * scale, height as f64 * scale);
     let crop = {
         let f = *zoom.read() as f64;
-        let (w, h) = ((full.w as f64 * f).max(16.0), (full.h as f64 * f).max(16.0 * aspect.1 as f64 / aspect.0 as f64));
+        let w = (full.w as f64 * f).round().clamp(1., width as f64);
+        let h = (full.h as f64 * if draft { *vertical.read() as f64 } else { f }).round().clamp(1., height as f64);
         let (cx, cy) = *center.read();
         let x = (cx - w / 2.0).clamp(0.0, width as f64 - w);
         let y = (cy - h / 2.0).clamp(0.0, height as f64 - h);
@@ -139,6 +145,30 @@ fn CropEditor(request: CropRequest, on_close: EventHandler<()>) -> Element {
         busy.set(true);
         let bytes = request.bytes.clone();
         let mut state = state;
+        if let CropPurpose::Draft(channel) = purpose {
+            spawn(async move {
+                let source = bytes.clone();
+                let result = tokio::task::spawn_blocking(move || files::crop_draft(&source, crop)).await;
+                busy.set(false);
+                match result {
+                    Ok(Ok(mut next)) => {
+                        if let Some(old) = state
+                            .composer
+                            .write()
+                            .get_mut(&channel)
+                            .and_then(|c| c.files.iter_mut().find(|f| Arc::ptr_eq(&f.bytes, &bytes)))
+                        {
+                            next.name =
+                                std::path::Path::new(&old.name).with_extension("png").to_string_lossy().into_owned();
+                            *old = next;
+                        }
+                        state.crop.set(None);
+                    }
+                    _ => state.report(Err(t("crop.unreadable").to_string())),
+                }
+            });
+            return;
+        }
         spawn_forever(async move {
             let prepared = tokio::task::spawn_blocking(move || files::crop_image(&bytes, crop, aspect))
                 .await
@@ -146,6 +176,7 @@ fn CropEditor(request: CropRequest, on_close: EventHandler<()>) -> Element {
                 .and_then(|r| r);
             let result = match prepared {
                 Ok((mime, data)) => match purpose {
+                    CropPurpose::Draft(_) => unreachable!(),
                     CropPurpose::Avatar => s.api.set_profile_image(false, mime, data).await.map(|_| ()),
                     CropPurpose::Banner => s.api.set_profile_image(true, mime, data).await.map(|_| ()),
                     CropPurpose::GuildIcon(g) => s.api.set_guild_icon(g, mime, data).await.map(|_| ()),
@@ -202,12 +233,17 @@ fn CropEditor(request: CropRequest, on_close: EventHandler<()>) -> Element {
                         }
                     }
                 }
+                if draft{
+                    div{class:"crop-zoom",span{""{t("crop.width")}" · {crop.w}px"} Slider{value:*zoom.read(),min:0.01,max:1.,steps:198,onchange:move |v|zoom.set(v)}}
+                    div{class:"crop-zoom",span{""{t("crop.height")}" · {crop.h}px"} Slider{value:*vertical.read(),min:0.01,max:1.,steps:198,onchange:move |v|vertical.set(v)}}
+                }else{
                 div { class: "crop-zoom",
                     Svg { icon: Icon::Image, size: 14 }
                     Slider { value: 1.0 - *zoom.read(), min: 0.0, max: 0.9, steps: 45, onchange: move |v: f32| zoom.set(1.0 - v) }
                     Svg { icon: Icon::Image, size: 20 }
                 }
                 p { class: "hint", {t("crop.hint")} }
+                }
                 div { class: "dialog-actions",
                     button { class: "button ghost", onclick: move |_| on_close.call(()), {t("common.cancel")} }
                     button { class: if *busy.read() { "button primary busy" } else { "button primary" }, onclick: apply,

@@ -3,6 +3,37 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.31
+
+### Screen sharing
+
+- Switch resolution, frame rate, bitrate, content priority and preferred codec from the gear
+  during sharing. The video may pause briefly as the encrypted track changes. The selected
+  window or display and the audio share stay in place.
+- Choose Data saver, Balanced, Gaming, High quality or Desktop & text, or adjust the individual
+  values. The configured bitrate is a ceiling. Server limits, viewer compatibility, available
+  bandwidth and the picture being shared still determine actual quality.
+- Added experimental AMD AMF encoding for AV1 and H.264 on Windows. The desktop client tests
+  each encoder with real frames before using it. Driver errors fall back to WebRTC with
+  end-to-end encryption still required. AMD hardware validation is pending.
+- Fixed duplicate bandwidth adaptation on the WebRTC path and the disappearing stream
+  volume slider. Windowed streams use pixel alignment and adjustable sharpening when reduced.
+- Enable the stream statistics overlay in Video settings. Connection statistics now show
+  encoder targets, available bandwidth and reported quality limitations. Save a local JSON
+  report from About or the call statistics dialog to help diagnose playback issues.
+
+### Chat and media
+
+- Paste screenshots and copied image files into the message box on Windows. Preview
+  attachments and crop still images in the draft before sending.
+- A loaded GIF or direct image preview replaces its link while keeping the caption. Removed
+  the GIF close button. Failed previews keep their links.
+- Returning to a chat reuses recently decoded image attachments and GIFs in session memory.
+  Offscreen animations pause. KLIPY media still loads directly from the provider, with the
+  existing click-to-load privacy option.
+
+No server upgrade is required for these changes on an Alpha 30 instance.
+
 ## v0.1.0-alpha.30
 
 ### KLIPY playback

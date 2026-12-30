@@ -40,12 +40,18 @@ impl HardwareEncoders {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direct {
+    Nvenc,
+    Amf,
+}
+
 /// What the screen share will be encoded with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodecChoice {
     pub codec: VideoCodec,
     pub hardware: bool,
-    pub nvenc: bool,
+    pub direct: Option<Direct>,
 }
 
 // Only peers with the encrypted AV1 OBU adapter may negotiate AV1.
@@ -53,7 +59,7 @@ pub(crate) const ATTRIBUTE: &str = "sivryn.video.decoders.v2";
 const ALL: [VideoCodec; 4] = [VideoCodec::Av1, VideoCodec::H264, VideoCodec::Vp8, VideoCodec::Vp9];
 
 fn name(codec: VideoCodec) -> &'static str {
-    CodecChoice { codec, hardware: false, nvenc: false }.livekit_codec().as_str()
+    CodecChoice { codec, hardware: false, direct: None }.livekit_codec().as_str()
 }
 
 /// Use the same WebRTC runtime as the call. A Media Foundation transform
@@ -64,6 +70,7 @@ pub struct Capabilities {
     pub encode: Vec<VideoCodec>,
     pub hardware: Vec<VideoCodec>,
     pub nvenc: Vec<VideoCodec>,
+    pub amf: Vec<VideoCodec>,
 }
 
 impl Capabilities {
@@ -88,28 +95,49 @@ impl Capabilities {
             let encode = encoders(VideoEncoderBackend::Auto);
             let hardware = encoders(VideoEncoderBackend::Hardware);
             #[cfg(windows)]
-            let nvenc = {
+            let (mut nvenc, mut amf) = (Vec::new(), Vec::new());
+            #[cfg(windows)]
+            {
                 let passthrough = encoders(VideoEncoderBackend::PreEncoded);
                 tracing::info!(?passthrough, ?hardware, "WebRTC screen encoder backends");
-                [VideoCodec::Av1, VideoCodec::H264]
-                    .into_iter()
-                    .filter(|c| {
-                        encode.contains(c)
-                            && !hardware.contains(c)
-                            && passthrough.contains(c)
-                            && crate::nvenc::probe(*c)
-                    })
-                    .collect()
-            };
+                for codec in [VideoCodec::Av1, VideoCodec::H264] {
+                    if encode.contains(&codec) && !hardware.contains(&codec) && passthrough.contains(&codec) {
+                        if crate::nvenc::probe(codec) {
+                            nvenc.push(codec);
+                        } else if crate::amf::probe(codec) {
+                            amf.push(codec);
+                        }
+                    }
+                }
+            }
             #[cfg(not(windows))]
-            let nvenc = vec![];
-            Self { decode, encode, hardware, nvenc }
+            let (nvenc, amf) = (vec![], vec![]);
+            Self { decode, encode, hardware, nvenc, amf }
         })
+    }
+
+    pub fn direct(&self, codec: VideoCodec) -> Option<Direct> {
+        if self.nvenc.contains(&codec) {
+            Some(Direct::Nvenc)
+        } else if self.amf.contains(&codec) {
+            Some(Direct::Amf)
+        } else {
+            None
+        }
     }
 
     /// Intersect every viewer with the real local encoder list. Legacy
     /// clients don't advertise codecs. Use the baseline pair for those.
     pub fn choose(&self, preference: &[VideoCodec], viewers: &[Option<String>]) -> Option<CodecChoice> {
+        self.select(preference, viewers, None)
+    }
+
+    fn select(
+        &self,
+        preference: &[VideoCodec],
+        viewers: &[Option<String>],
+        preferred: Option<VideoCodec>,
+    ) -> Option<CodecChoice> {
         let common = |c: &VideoCodec| {
             self.encode.contains(c)
                 && viewers.iter().all(|list| match list {
@@ -117,19 +145,23 @@ impl Capabilities {
                     Some(values) => values.split(',').any(|v| v.trim().eq_ignore_ascii_case(name(*c))),
                 })
         };
-        let hardware = |c: &VideoCodec| self.hardware.contains(c) || self.nvenc.contains(c);
-        preference
-            .iter()
-            .copied()
-            .find(|c| common(c) && hardware(c))
+        let hardware = |c: &VideoCodec| self.hardware.contains(c) || self.direct(*c).is_some();
+        preferred
+            .filter(|c| preference.contains(c) && common(c))
+            .or_else(|| preference.iter().copied().find(|c| common(c) && hardware(c)))
             .or_else(|| preference.iter().copied().filter(|c| *c != VideoCodec::Av1).find(common))
             .or_else(|| [VideoCodec::H264, VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::Av1].into_iter().find(common))
-            .map(|codec| CodecChoice { codec, hardware: hardware(&codec), nvenc: self.nvenc.contains(&codec) })
+            .map(|codec| CodecChoice { codec, hardware: hardware(&codec), direct: self.direct(codec) })
     }
 
-    pub(crate) fn for_room(&self, room: &livekit::Room, preference: &[VideoCodec]) -> Option<CodecChoice> {
+    pub(crate) fn for_room(
+        &self,
+        room: &livekit::Room,
+        preference: &[VideoCodec],
+        preferred: Option<VideoCodec>,
+    ) -> Option<CodecChoice> {
         let viewers = room.remote_participants().values().map(|p| p.attributes().remove(ATTRIBUTE)).collect::<Vec<_>>();
-        self.choose(preference, &viewers)
+        self.select(preference, &viewers, preferred)
     }
 }
 
@@ -159,7 +191,7 @@ impl CodecChoice {
     }
 
     pub fn encoder_backend(&self) -> VideoEncoderBackend {
-        if self.nvenc {
+        if self.direct.is_some() {
             VideoEncoderBackend::PreEncoded
         } else if self.hardware {
             VideoEncoderBackend::Hardware
@@ -173,13 +205,13 @@ impl CodecChoice {
     /// H.264 has no SVC in WebRTC and uses simulcast instead.
     pub fn scalability_mode(&self) -> Option<String> {
         match self.codec {
-            VideoCodec::Av1 | VideoCodec::Vp9 => Some(if self.nvenc { "L1T1" } else { "L1T3" }.to_owned()),
+            VideoCodec::Av1 | VideoCodec::Vp9 => Some(if self.direct.is_some() { "L1T1" } else { "L1T3" }.to_owned()),
             VideoCodec::H264 | VideoCodec::Vp8 => None,
         }
     }
 
     pub fn simulcast(&self) -> bool {
-        !self.nvenc && self.scalability_mode().is_none()
+        self.direct.is_none() && self.scalability_mode().is_none()
     }
 }
 
@@ -240,7 +272,13 @@ mod tests {
     #[test]
     fn compatible_codec_follows_the_whole_room() {
         use VideoCodec::*;
-        let caps = Capabilities { nvenc: vec![], decode: vec![], encode: ALL.to_vec(), hardware: vec![Av1, H264] };
+        let caps = Capabilities {
+            amf: vec![],
+            nvenc: vec![],
+            decode: vec![],
+            encode: ALL.to_vec(),
+            hardware: vec![Av1, H264],
+        };
         let all = Some("av1,h264,vp8".to_string());
         let next = |viewers: &[Option<String>]| caps.choose(PREF, viewers).map(|c| c.codec);
         assert_eq!(next(std::slice::from_ref(&all)), Some(Av1));
@@ -254,11 +292,29 @@ mod tests {
     }
 
     #[test]
+    fn amd_and_explicit_preferences_still_require_a_compatible_receiver() {
+        use VideoCodec::*;
+        let caps = Capabilities {
+            amf: vec![Av1, H264],
+            nvenc: vec![],
+            encode: ALL.to_vec(),
+            decode: vec![],
+            hardware: vec![],
+        };
+        let choice = caps.select(&ALL, &[Some("av1,h264".into())], Some(H264)).unwrap();
+        assert_eq!(choice.direct, Some(Direct::Amf));
+        assert_eq!(choice.codec, H264);
+        assert!(!choice.simulcast());
+        assert_eq!(caps.select(&ALL, &[None], Some(Av1)).unwrap().codec, H264);
+        assert_eq!(caps.select(&ALL, &[Some("av1".into())], None).unwrap().scalability_mode().as_deref(), Some("L1T1"));
+    }
+    #[test]
     fn software_and_missing_encoders() {
         use VideoCodec::*;
-        let mut caps = Capabilities { nvenc: vec![], decode: vec![], encode: vec![H264, Vp8, Av1], hardware: vec![] };
+        let mut caps =
+            Capabilities { amf: vec![], nvenc: vec![], decode: vec![], encode: vec![H264, Vp8, Av1], hardware: vec![] };
         let choice = caps.choose(PREF, &[]).unwrap();
-        assert_eq!(choice, CodecChoice { codec: H264, hardware: false, nvenc: false });
+        assert_eq!(choice, CodecChoice { codec: H264, hardware: false, direct: None });
         assert!(choice.simulcast());
         caps.encode = vec![Vp8];
         assert_eq!(caps.choose(PREF, &[None]).unwrap().codec, Vp8);

@@ -61,6 +61,7 @@ pub fn FrameCanvas(
 pub fn ImageAttachment(
     attachment: Attachment,
     #[props(default)] url: Option<String>,
+    #[props(default)] onready: Option<EventHandler<()>>,
     /// Inside a link preview, which is a little narrower.
     #[props(default)]
     in_embed: bool,
@@ -72,12 +73,32 @@ pub fn ImageAttachment(
         w = 400;
     }
     let menu_attachment = attachment.clone();
-    let mut frames = use_signal(|| None::<watch::Receiver<Option<Arc<RgbaFrame>>>>);
+    let (watch_id, gate) = super::gifs::use_visibility_watch();
+    let mut frames = use_signal(|| {
+        state
+            .session
+            .peek()
+            .as_ref()
+            .and_then(|s| s.images.borrow_mut().get(attachment.file_id, &attachment.key))
+            .map(|decoded| files::play_gated(decoded, gate.clone()))
+    });
+    use_effect(move || {
+        if frames.read().is_some()
+            && let Some(ready) = onready
+        {
+            ready.call(());
+        }
+    });
     let mut failed = use_signal(|| false);
-    let placeholder = use_hook(|| files::thumbnail(&attachment).map(|f| watch::channel(Some(f)).1));
+    let placeholder = use_hook(|| {
+        if frames.peek().is_some() { None } else { files::thumbnail(&attachment).map(|f| watch::channel(Some(f)).1) }
+    });
 
     let att = attachment.clone();
     use_hook(move || {
+        if frames.peek().is_some() {
+            return;
+        }
         let Some(s) = state.session.cloned() else { return };
         spawn(async move {
             match files::fetch(&s, &att).await {
@@ -87,7 +108,10 @@ pub fn ImageAttachment(
                     })
                     .await;
                     match decoded {
-                        Ok(Ok(d)) => frames.set(Some(files::play(d))),
+                        Ok(Ok(d)) => {
+                            s.images.borrow_mut().remember(att.file_id, &att.key, &d);
+                            frames.set(Some(files::play_gated(d, gate)));
+                        }
                         _ => failed.set(true),
                     }
                 }
@@ -104,7 +128,7 @@ pub fn ImageAttachment(
         let url = url.clone();
         move |_| open_viewer(state, attachment.clone(), url.clone())
     };
-    let title = url.clone().unwrap_or_else(|| attachment.name.clone());
+    let title = attachment.name.clone();
     // The canvas binds its frames once, so the real image needs a new one.
     // Keys only take effect in lists, hence the one-item list.
     let shown = match (frames.read().clone(), placeholder) {
@@ -114,7 +138,7 @@ pub fn ImageAttachment(
     };
 
     rsx! {
-        div { class: "chat-image", style: "width: {w}px; aspect-ratio: {w} / {h};", title: "{title}", onclick: open,
+        div { class: "chat-image", "data-visibility-watch":"{watch_id}", style: "width: {w}px; aspect-ratio: {w} / {h};", title: "{title}", onclick: open,
             onmousedown: move |e| {
                 if let Some((x, y)) = menu::right_click(&e) {
                     e.stop_propagation();
@@ -129,9 +153,6 @@ pub fn ImageAttachment(
             }
             if *failed.read() {
                 div { class: "image-failed", Svg { icon: Icon::File, size: 20 } span { {t("media.unavailable")} } }
-            }
-            if let Some(url) = url {
-                div { class: "image-link", "{url}" }
             }
         }
     }
@@ -690,10 +711,12 @@ pub fn AttachmentView(attachment: Attachment) -> Element {
 
 /// A link preview. Links that are just an image show only the image.
 #[component]
-pub fn EmbedView(embed: Embed) -> Element {
+pub fn EmbedView(embed: Embed, onready: EventHandler<()>) -> Element {
     if embed.image_only {
         return match embed.image {
-            Some(image) => rsx! { ImageAttachment { attachment: image, url: Some(embed.url.clone()) } },
+            Some(image) => {
+                rsx! { ImageAttachment { attachment: image, url: Some(embed.url.clone()),onready:Some(onready) } }
+            }
             None => rsx! {},
         };
     }

@@ -8,6 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 sivryn-client-core.workspace = true
 

@@ -210,7 +210,7 @@ mod tests {
             let level = use_signal(|| -100.0f32);
             rsx! {
                 style {{super::super::STYLE}}
-                div { class:"root theme-dark", div { MicTest {level} super::super::call::ScreenProfiles {} } }
+                div { class:"root theme-dark", div { MicTest {level} super::super::call::QualityControls {} } }
             }
         }
         let mut doc = DioxusDocument::new(VirtualDom::new(view), Default::default());

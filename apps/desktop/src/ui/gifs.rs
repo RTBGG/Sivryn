@@ -61,7 +61,7 @@ fn Favorite(slug: String) -> Element {
 }
 
 #[component]
-fn Playback(slug: String) -> Element {
+fn Playback(slug: String, onready: EventHandler<bool>) -> Element {
     let state = use_context::<AppState>();
     let public_link = klipy::link(&slug);
     let loaded = use_resource(move || {
@@ -83,6 +83,11 @@ fn Playback(slug: String) -> Element {
             Err(t("gif.invalid"))
         }
     });
+    use_effect(move || {
+        if let Some(result) = loaded.read().as_ref() {
+            onready.call(result.is_ok());
+        }
+    });
     let content = loaded.read();
     match content.as_ref() {
         Some(Ok(frames)) => rsx! {div{class:"gif-playback",FrameCanvas{frames:frames.clone()}}},
@@ -96,7 +101,7 @@ fn Playback(slug: String) -> Element {
 
 // Reserve the playback area while offscreen. Scrolling past long histories
 // should neither move the scroll anchor nor download every GIF in the list.
-fn use_visibility() -> (u64, Signal<bool>) {
+pub(super) fn use_visibility_watch() -> (u64, watch::Receiver<bool>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = use_hook(|| NEXT.fetch_add(1, Ordering::Relaxed));
     let events = use_hook(move || {
@@ -107,6 +112,10 @@ fn use_visibility() -> (u64, Signal<bool>) {
         rx
     });
     use_drop(move || blitz_dom::unwatch_visibility(&id.to_string()));
+    (id, events)
+}
+fn use_visibility() -> (u64, Signal<bool>) {
+    let (id, events) = use_visibility_watch();
     let mut visible = use_signal(|| false);
     use_future(move || {
         let mut events = events.clone();
@@ -127,20 +136,18 @@ fn use_visibility() -> (u64, Signal<bool>) {
 }
 
 #[component]
-pub(super) fn SharedGif(slug: String, automatic: bool) -> Element {
+pub(super) fn SharedGif(slug: String, automatic: bool, onready: EventHandler<bool>) -> Element {
     let mut open = use_signal(|| automatic);
     let (id, visible) = use_visibility();
     rsx! {
         div{class:"gif-shared","data-visibility-watch":"{id}",
             div{class:"row",
-                button{class:"button ghost gif-load",onclick:move |_|open.toggle(),
-                    {if *open.read(){t("gif.hide")}else{t("gif.load")}}
-                }
+                if !*open.read(){button{class:"button ghost gif-load",onclick:move |_|open.set(true),{t("gif.load")}}}
                 Favorite{slug:slug.clone()}
             }
             if *open.read(){
                 div{class:"gif-stage",
-                    if *visible.read(){Playback{slug}}
+                    if *visible.read(){Playback{slug,onready}}
                 }
             }else{span{class:"muted small",{t("gif.consent")}}}
         }

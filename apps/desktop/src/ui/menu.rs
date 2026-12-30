@@ -440,7 +440,7 @@ pub fn text_input_items() -> Vec<MenuItem> {
         items.push(MenuItem::action(t("menu.cut"), Icon::Scissors, MenuAction::EditText(Edit::Cut)));
         items.push(MenuItem::action(t("menu.copy"), Icon::Copy, MenuAction::EditText(Edit::Copy)));
     }
-    if clipboard {
+    if clipboard || super::clipboard::available() {
         items.push(MenuItem::action(t("menu.paste"), Icon::Clipboard, MenuAction::EditText(Edit::Paste)));
     }
     items.push(MenuItem::action(t("menu.select_all"), Icon::Check, MenuAction::EditText(Edit::SelectAll)));

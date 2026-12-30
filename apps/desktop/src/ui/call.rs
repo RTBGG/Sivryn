@@ -705,6 +705,7 @@ pub fn CallView(#[props(default)] compact: bool) -> Element {
                     IconButton { icon: Icon::VideoOff, class: "control", title: t("call.camera_on"), onclick: move |_| toggle_camera(state) }
                 }
                 if sharing {
+                    IconButton { icon: Icon::Settings,class:"control",size:18,title:t("share.change"),onclick:move |_|state.modal.set(Some(Modal::StreamQuality)) }
                     IconButton { icon: Icon::MonitorOff, class: "control on", title: t("call.stop_share"), onclick: move |_| stop_share(state) }
                 } else {
                     IconButton { icon: Icon::MonitorUp, class: "control", title: t("call.share"), onclick: move |_| state.modal.set(Some(Modal::PickScreen)) }
@@ -1059,7 +1060,7 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
     }
     set_zoom_target(zoom_id, (hovered && large).then_some(&zoom_tx));
     use_drop(move || set_zoom_target(zoom_id, None));
-    let current = *view.read();
+    let current = View { sharpness: state.settings.read().video.screen_sharpness, ..*view.read() };
     if shared.set(current) {
         blitz_shell::canvas_frames::request_frame();
     }
@@ -1081,6 +1082,9 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
             onmousemove: mark,
             onclick: move |_| toggle_focus(state, Focus::Screen(sid.clone())),
             VideoCanvas { feed, view: Some(shared.clone()) }
+            if state.settings.read().video.stream_overlay{
+                super::call_stats::Metrics{owner:feed_owner.clone()}
+            }
             div { class: "name-tag",
                 Svg { icon: Icon::Monitor, size: 13 }
                 span { "{name}" }
@@ -1130,20 +1134,129 @@ fn VideoCanvas(feed: VideoFeed, #[props(default)] view: Option<SharedView>) -> E
 }
 
 #[component]
-pub fn ScreenProfiles() -> Element {
+pub(super) fn QualityControls(#[props(default)] draft: Option<Signal<crate::settings::VideoSettings>>) -> Element {
+    use sivryn_client_core::protocol::media::VideoCodec;
     let state = use_context::<AppState>();
-    let video = state.settings.read().video.clone();
+    let video = draft.map(|d| d.read().clone()).unwrap_or_else(|| state.settings.read().video.clone());
+    let edit = move |f: &dyn Fn(&mut crate::settings::VideoSettings)| {
+        if let Some(mut draft) = draft {
+            f(&mut draft.write());
+        } else {
+            state.update_settings(|s| f(&mut s.video));
+        }
+    };
+    let server = state.call.read().as_ref().map(|c| c.join.screen_share.clone()).unwrap_or_default();
+    let effective = video.screen_limits(&server);
+    let mbps = effective.max_bitrate_bps as f32 / 1e6;
+    let ceiling = (server.max_bitrate_bps as f32 / 1e6).max(0.1);
+    let custom = !ScreenProfile::ALL.into_iter().any(|p| p.matches(&video));
     rsx! {
-        div {class:"segmented",
-            for preset in ScreenProfile::ALL {
-                div {key:"{preset:?}",class:if preset.matches(&video) {"seg active"} else {"seg"},
-                    onclick:move |_|state.update_settings(|s|preset.apply(&mut s.video)),
-                    {match preset {
-                        ScreenProfile::Gaming=>"Gaming",
-                        ScreenProfile::Video=>"Video",
-                        ScreenProfile::Desktop=>"Desktop",
-                        ScreenProfile::Text=>"Text",
-                    }}
+        div{class:"share-option",
+            span{class:"field-label",{t("share.profile")} if custom{" · " {t("share.custom")}}}
+            div{class:"segmented",
+                for preset in ScreenProfile::ALL{
+                    div{key:"{preset:?}",class:if preset.matches(&video) {"seg active"} else {"seg"},
+                        onclick:move |_|edit(&|v|preset.apply(v)),
+                        {match preset {
+                            ScreenProfile::Saver=>t("share.saver"),ScreenProfile::Balanced=>t("share.balanced"),
+                            ScreenProfile::Gaming=>"Gaming",ScreenProfile::High=>t("share.high"),ScreenProfile::Text=>t("share.text"),
+                        }}
+                    }
+                }
+            }
+        }
+        div { class: "share-option",
+            span { class: "field-label", {t("share.resolution")} }
+            div { class: "segmented",
+                for r in ScreenResolution::ALL {
+                    div {
+                        key: "{r:?}",
+                        class: if video.screen_resolution == r { "seg active" } else { "seg" },
+                        onclick: move |_| edit(&|v| v.screen_resolution = r),
+                        "{r.label()}"
+                    }
+                }
+            }
+        }
+        div { class: "share-option",
+            span { class: "field-label", {t("share.fps")} }
+            div { class: "segmented",
+                for fps in SCREEN_FPS {
+                    div {
+                        key: "{fps}",
+                        class: if video.screen_fps == fps { "seg active" } else { "seg" },
+                        onclick: move |_| edit(&|v| v.screen_fps = fps),
+                        "{fps} FPS"
+                    }
+                }
+            }
+        }
+        div { class: "share-option",
+            span { class: "field-label", {t("share.optimize")} }
+            div { class: "segmented",
+                div {
+                    class: if video.screen_hint == ContentHint::Detail { "seg active" } else { "seg" },
+                    onclick: move |_| edit(&|v| v.screen_hint = ContentHint::Detail),
+                    {t("share.detail")}
+                }
+                div {
+                    class: if video.screen_hint == ContentHint::Motion { "seg active" } else { "seg" },
+                    onclick: move |_| edit(&|v| v.screen_hint = ContentHint::Motion),
+                    {t("share.motion")}
+                }
+            }
+        }
+
+        div{class:"share-option",
+            span{class:"field-label",{t("stats.bitrate")} " · {mbps:.2} Mbit/s"}
+            div{class:"quality-rate",
+                super::widgets::Slider{value:mbps,min:0.,max:ceiling,steps:(ceiling*4.).ceil().clamp(2.,120.) as u32,
+                    onchange:move |rate:f32|edit(&|v|v.screen_kbps=(rate.max(0.1)*1000.).round() as u32)}
+                div{class:if video.screen_kbps==0{"seg active"}else{"seg"},onclick:move |_|edit(&|v|v.screen_kbps=0),{t("share.server")}}
+            }
+        }
+        div{class:"share-option",
+            span{class:"field-label",{t("share.codec")}}
+            div{class:"segmented",
+                for (codec,label) in [(None,"Auto"),(Some(VideoCodec::Av1),"AV1"),(Some(VideoCodec::H264),"H.264")]{
+                    div{key:"{label}",class:if video.screen_codec==codec{"seg active"}else{"seg"},
+                        onclick:move |_|edit(&|v|v.screen_codec=codec),"{label}"}
+                }
+            }
+        }
+        span{class:"hint","{effective.max_width} × {effective.max_height} · {effective.max_fps} FPS · {mbps:.2} Mbit/s " {t("share.maximum")}}
+    }
+}
+
+#[component]
+pub(super) fn StreamQuality() -> Element {
+    let mut state = use_context::<AppState>();
+    let draft = use_signal(|| state.settings.peek().video.clone());
+    let original = use_hook(|| {
+        state.call.peek().as_ref().and_then(|c| c.share.borrow().as_ref().map(|s| s.preview.track_sid.clone()))
+    });
+    rsx! {
+        div{class:"overlay",onclick:move |_|state.modal.set(None),
+            div{class:"dialog wide",onclick:move |e|e.stop_propagation(),
+                div{class:"dialog-header",h2{{t("share.change")}} IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}}
+                div{class:"share-options",QualityControls{draft:Some(draft)}}
+                div{class:"dialog-actions",
+                    button{class:"button ghost",onclick:move |_|state.modal.set(None),{t("common.cancel")}}
+                    button{class:"button primary",onclick:move |_|{
+                        if let Some(c)=state.call.peek().as_ref() && let Some(share)=c.share.borrow().as_ref()
+                            && original.as_ref()==Some(&share.preview.track_sid){
+                            let v=draft.peek();
+                            share.reconfigure(v.screen_limits(&c.join.screen_share),v.screen_hint,v.screen_codec);
+                            state.update_settings(|s|{
+                                s.video.screen_resolution=v.screen_resolution;
+                                s.video.screen_fps=v.screen_fps;
+                                s.video.screen_hint=v.screen_hint;
+                                s.video.screen_codec=v.screen_codec;
+                                s.video.screen_kbps=v.screen_kbps;
+                            });
+                        }
+                        state.modal.set(None);
+                    },{t("share.apply")}}
                 }
             }
         }
@@ -1178,7 +1291,8 @@ pub fn ScreenPicker() -> Element {
         starting.set(true);
         error.set(None);
         spawn(async move {
-            let result = ScreenShare::start(room.clone(), &source, &limits, video.screen_hint).await;
+            let result =
+                ScreenShare::start(room.clone(), &source, &limits, video.screen_hint, video.screen_codec).await;
             match result {
                 Ok(share) => {
                     if !state.call.peek().as_ref().is_some_and(|active| Rc::ptr_eq(&active.call, &c.call)) {
@@ -1320,51 +1434,7 @@ pub fn ScreenPicker() -> Element {
                     }
                 }
                 div { class: "share-options",
-                    div {class:"share-option",
-                        span {class:"field-label",{t("share.profile")}}
-                        ScreenProfiles {}
-                    }
-                    div { class: "share-option",
-                        span { class: "field-label", {t("share.resolution")} }
-                        div { class: "segmented",
-                            for r in ScreenResolution::ALL {
-                                div {
-                                    key: "{r:?}",
-                                    class: if video.screen_resolution == r { "seg active" } else { "seg" },
-                                    onclick: move |_| state.update_settings(|s| s.video.screen_resolution = r),
-                                    "{r.label()}"
-                                }
-                            }
-                        }
-                    }
-                    div { class: "share-option",
-                        span { class: "field-label", {t("share.fps")} }
-                        div { class: "segmented",
-                            for fps in SCREEN_FPS {
-                                div {
-                                    key: "{fps}",
-                                    class: if video.screen_fps == fps { "seg active" } else { "seg" },
-                                    onclick: move |_| state.update_settings(|s| s.video.screen_fps = fps),
-                                    "{fps} FPS"
-                                }
-                            }
-                        }
-                    }
-                    div { class: "share-option",
-                        span { class: "field-label", {t("share.optimize")} }
-                        div { class: "segmented",
-                            div {
-                                class: if video.screen_hint == ContentHint::Detail { "seg active" } else { "seg" },
-                                onclick: move |_| state.update_settings(|s| s.video.screen_hint = ContentHint::Detail),
-                                {t("share.detail")}
-                            }
-                            div {
-                                class: if video.screen_hint == ContentHint::Motion { "seg active" } else { "seg" },
-                                onclick: move |_| state.update_settings(|s| s.video.screen_hint = ContentHint::Motion),
-                                {t("share.motion")}
-                            }
-                        }
-                    }
+                    QualityControls{}
                     div { class: "share-option inline",
                         Toggle { on: video.screen_audio, onchange: move |v| state.update_settings(|s| s.video.screen_audio = v) }
                         span { {t("share.audio")} }
@@ -1554,6 +1624,52 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn stream_volume_stays_open_across_the_speaker_boundary() {
+        use blitz_dom::Document;
+        use blitz_traits::events::{BlitzMouseButtonEvent, MouseEventButton, MouseEventButtons, UiEvent};
+        use dioxus_native::DioxusDocument;
+        fn view() -> Element {
+            let state = super::super::use_app_state(crate::settings::Settings::default);
+            use_context_provider(|| state);
+            rsx! {
+                style{{super::super::STYLE}}
+                div{class:"root theme-dark",
+                    div{class:"tile screen",div{class:"tile-controls",StreamVolume{identity:"viewer"}}}
+                }
+            }
+        }
+        let mut doc = DioxusDocument::new(VirtualDom::new(view), Default::default());
+        doc.initial_build();
+        doc.viewport_mut().window_size = (1024, 720);
+        doc.resolve(0.);
+        let speaker = doc.query_selector(".volume-hover .icon-button").unwrap().unwrap();
+        let popup = doc.query_selector(".volume-pop").unwrap().unwrap();
+        let pos = doc.get_node(speaker).unwrap().absolute_position(16., 0.);
+        let mouse = |dy: f32| BlitzMouseButtonEvent {
+            x: pos.x,
+            y: pos.y + dy,
+            button: MouseEventButton::Main,
+            buttons: MouseEventButtons::None,
+            mods: Default::default(),
+        };
+        for dy in (-82..=16).rev() {
+            doc.handle_ui_event(UiEvent::MouseMove(mouse(dy as f32)));
+            while doc.poll(None) {}
+            doc.resolve((17 - dy) as f64 / 100.);
+            assert!(doc.get_node(popup).unwrap().final_layout.size.height > 0., "popup lost at {dy}");
+        }
+        // Exercising the real change handler writes settings. Only do that
+        // when explicitly running in an isolated integration-test profile.
+        if crate::settings::profile().as_deref() == Some("TestDev31") {
+            let state = doc.vdom.in_scope(ScopeId::APP, consume_context::<AppState>);
+            doc.handle_ui_event(UiEvent::MouseDown(mouse(-82.)));
+            while doc.poll(None) {}
+            assert!(state.settings.peek().volumes[&screen_volume_key("viewer")] > 1.0);
+            doc.vdom.in_scope(ScopeId::APP, super::super::widgets::slider_pointer_up);
+        }
+    }
+
+    #[tokio::test]
     async fn recovery_survives_a_failed_attempt_and_hangup_invalidates_pending_joins() {
         use blitz_dom::Document;
         use dioxus_native::DioxusDocument;
@@ -1649,7 +1765,7 @@ mod tests {
         assert_eq!(step_zoom(2.0, -1.0), 1.5);
         assert_eq!(step_zoom(1.0, -1.0), 1.0);
         // At 2× the shown half can't move past the edges.
-        let view = View { zoom: 2.0, centre: (0.95, 0.1) };
+        let view = View { sharpness: 50, zoom: 2.0, centre: (0.95, 0.1) };
         assert_eq!(view.bounds(), ((0.5, 0.0), (1.0, 0.5)));
     }
 }

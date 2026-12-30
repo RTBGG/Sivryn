@@ -80,6 +80,13 @@ pub fn init(gpu_test: bool) {
     );
 }
 
+#[cfg(windows)]
+pub use imp::graphics;
+#[cfg(not(windows))]
+pub fn graphics() -> Vec<(String, String)> {
+    Vec::new()
+}
+
 /// Record the display-driving GPU before loading any wgpu backend. This can
 /// differ from the GPU that renders the window on a hybrid laptop.
 pub fn log_displays() {
@@ -181,7 +188,7 @@ fn another_instance_runs() -> bool {
     false
 }
 
-fn os_version() -> String {
+pub fn os_version() -> String {
     #[cfg(windows)]
     return imp::os_version();
     #[cfg(not(windows))]
@@ -198,6 +205,46 @@ mod imp {
     use windows::core::PCWSTR;
 
     use super::{append_crash_report, crash_header};
+
+    pub fn graphics() -> Vec<(String, String)> {
+        use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+        use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+        let mut result = Vec::new();
+        for index in 0.. {
+            let mut display = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            // SAFETY: null selects adapters, the output struct is sized and writable.
+            if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut display, 0) }.as_bool() {
+                break;
+            }
+            let key = String::from_utf16_lossy(&display.DeviceKey);
+            let Some(subkey) = key.trim_end_matches('\0').strip_prefix(r"\Registry\Machine\") else { continue };
+            let path = wide(subkey);
+            let mut version = [0u16; 64];
+            let mut size = size_of_val(&version) as u32;
+            // SAFETY: read a single string from the local display driver's key.
+            let ok = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(path.as_ptr()),
+                    windows::core::w!("DriverVersion"),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(version.as_mut_ptr().cast()),
+                    Some(&mut size),
+                )
+            }
+            .is_ok();
+            let version = String::from_utf16_lossy(&version);
+            let version = version.trim_end_matches('\0');
+            let version = if ok && version.bytes().all(|b| b.is_ascii_digit() || b == b'.') { version } else { "" };
+            let model = String::from_utf16_lossy(&display.DeviceString);
+            let entry = (model.trim_end_matches('\0').to_owned(), version.to_owned());
+            if !result.contains(&entry) {
+                result.push(entry);
+            }
+        }
+        result
+    }
 
     pub fn log_displays() {
         use windows::Win32::Graphics::Gdi::{

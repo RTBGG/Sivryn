@@ -17,11 +17,12 @@ server under your own domain with a single `docker compose up`.
 - **Microphone test.** Check input and filtered levels, watch voice activation and compare
   a five-second local sample with RNNoise and DeepFilterNet outside calls. Pause briefly
   before speaking to get a suggested manual threshold. Leaving the page clears the sample.
-- **Screen sharing.** Choose Gaming, Video, Desktop or Text. Sivryn selects a codec that
-  viewers can decode, prefers available hardware encoders (including NVIDIA NVENC
-  for AV1 and H.264 on supported Windows PCs) and adapts to changes
-  in upload capacity. Click the connection status in a call to inspect network quality,
-  audio bitrate and the actual video streams.
+- **Screen sharing.** Choose a preset or adjust resolution, frame rate, motion or detail,
+  bitrate and preferred codec. Use the gear during sharing to apply a new quality level.
+  Windows probes NVENC and experimental AMD AMF for AV1 and H.264. WebRTC remains
+  available if direct hardware encoding fails. Enable the stream overlay and adjust
+  windowed sharpening under Settings → Video. Open connection statistics in a call to
+  inspect real rates or save a local JSON diagnostic report. About also offers the export.
 - **End-to-end encryption.** Text channels use MLS (RFC 9420). Voice, camera, screen
   video and shared audio require an MLS media key. Keys change with the channel's
   MLS epoch. Signaling and participant metadata are visible to the service.
@@ -31,7 +32,9 @@ server under your own domain with a single `docker compose up`.
   inside MLS.
 - **Chat history.** Search locally decrypted messages and file names from one or
   all chats. The encrypted account store keeps text drafts, mentions and replies
-  per channel. Draft attachments are session-only. Markdown supports inline code,
+  per channel. Paste a screenshot with Ctrl+V or use Paste in the message
+  box. On Windows, copied image files also work. Review attachments in the
+  draft and crop still images before sending. Draft attachments are session-only. Markdown supports inline code,
   fenced code blocks with a copy button, emphasis, lists, quotes and headings.
   Right-click a message to pin it. Shared pins require server 0.1.0-alpha.27
   or later and Manage Messages in guild channels. The server stores pin metadata
@@ -107,6 +110,22 @@ If you already run a reverse proxy, remove `caddy` from `COMPOSE_PROFILES` and p
 `/rtc*` and `/twirp*` to `127.0.0.1:7880` (LiveKit) and everything else to
 `127.0.0.1:8080` (Sivryn).
 
+### Screen sharing presets
+
+| Preset | Resolution | FPS | Video ceiling | Priority |
+| --- | --- | --- | --- | --- |
+| Data saver | 720p | 30 | 3 Mbit/s | Motion |
+| Balanced | 1080p | 30 | 6 Mbit/s | Motion |
+| Gaming | 1080p | 60 | 10 Mbit/s | Motion |
+| High quality | 1440p | 60 | 12 Mbit/s | Motion |
+| Desktop & text | 1440p | 30 | 8 Mbit/s | Detail |
+
+The instance limits always apply. Static content and constrained networks can use far less
+bandwidth. Auto prefers compatible hardware. An explicit AV1 or H.264 preference requires
+support from all viewers. Changing the video track may briefly interrupt the picture.
+Diagnostic exports include GPU models and driver versions when available, codec capabilities
+and current call measurements. The client never uploads these reports automatically.
+
 ### KLIPY GIF search
 
 Without an app key, the GIF button opens a search dialog with a browser option.
@@ -130,7 +149,9 @@ locations, listed in priority order.
 The client requests trends on opening the configured picker. Searches send
 the submitted term and UI locale directly to KLIPY. Favorites and the 48 most
 recently shared GIF IDs are stored locally in the encrypted account store.
-Opening a list resolves those IDs with KLIPY. No GIF copies are archived.
+Opening a list resolves those IDs with KLIPY. KLIPY media is fetched again when returning
+to a chat. Ordinary image attachments and direct image previews use a separate in-memory
+cache of up to 128 decoded images or 128 MiB per session.
 The selected link goes into your draft. With a configured app key, visible
 GIFs load directly from KLIPY by default. To require a click, turn off
 **Load KLIPY GIFs automatically** in **Settings → Privacy**. This option is
@@ -162,6 +183,12 @@ Every limit is configurable per instance in `deploy/.env`:
 | `SIVRYN_SCREENSHARE_MAX_FPS` | `60` | |
 | `SIVRYN_SCREENSHARE_MAX_BITRATE` | `12000000` | bits per second |
 | `SIVRYN_SCREENSHARE_CODECS` | `av1,h264` | Preference order among compatible codecs. The sender prefers hardware encoding and uses H.264 or VP8 for legacy viewers |
+
+The bitrate is an upper limit for the main video layer. WebRTC adapts to
+scene complexity and available bandwidth. In the sender's connection
+statistics, compare the server limit and encoder target with the actual
+outgoing bitrate (all screen layers combined). The estimated upload covers
+the whole call. A viewer can receive a different layer from the SFU.
 
 ## Windows startup diagnostics
 
@@ -202,7 +229,10 @@ each profile has its own settings and accounts (`%APPDATA%\Sivryn-<name>`) and r
 the usual client. The desktop's chat tests (`apps/desktop/src/chat.rs`) run against a server
 given in `SIVRYN_TEST_INSTANCE` (registration open), e.g. `http://127.0.0.1:8080`.
 On a test instance with LiveKit configured, also set `SIVRYN_TEST_LIVEKIT=1` to check
-that two clients see voice channel joins and departures without publishing any media.
+voice channel joins, encrypted audio and video, codec changes and key rotation.
+For an isolated 1440p30 software H.264 benchmark, set `SIVRYN_TEST_MOTION=1`
+and run `cargo test -p sivryn-media live_1440p_motion -- --nocapture`.
+These tests generate their own inputs without accessing the microphone or desktop.
 The native UI tests run without a window and exercise the composer, hover targets and animations.
 
 The first build of `sivryn-media` and `sivryn-desktop` downloads a prebuilt libwebrtc

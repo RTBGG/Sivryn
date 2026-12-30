@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use sivryn_client_core::protocol::media::{ContentHint, ScreenShareLimits};
+use sivryn_client_core::protocol::media::{ContentHint, ScreenShareLimits, VideoCodec};
 use sivryn_client_core::protocol::{CategoryId, ChannelId, GuildId};
 use sivryn_media::{AudioConfig, CameraQuality};
 
@@ -99,6 +99,11 @@ pub struct VideoSettings {
     pub screen_resolution: ScreenResolution,
     pub screen_fps: u32,
     pub screen_hint: ContentHint,
+    /// Zero uses the instance limit.
+    pub screen_kbps: u32,
+    pub screen_codec: Option<VideoCodec>,
+    pub screen_sharpness: u8,
+    pub stream_overlay: bool,
     /// Share the shared window's (or the system's) sound along with the picture.
     pub screen_audio: bool,
     /// The share picker's last tab: windows (`true`) or screens.
@@ -113,6 +118,10 @@ impl Default for VideoSettings {
             screen_resolution: ScreenResolution::default(),
             screen_fps: 60,
             screen_hint: ContentHint::Detail,
+            screen_kbps: 0,
+            screen_codec: None,
+            screen_sharpness: 50,
+            stream_overlay: false,
             screen_audio: true,
             share_windows_tab: false,
         }
@@ -157,31 +166,29 @@ impl ScreenResolution {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenProfile {
+    Saver,
+    Balanced,
     Gaming,
-    Video,
-    Desktop,
+    High,
     Text,
 }
-
 impl ScreenProfile {
-    pub const ALL: [Self; 4] = [Self::Gaming, Self::Video, Self::Desktop, Self::Text];
-
-    fn settings(self) -> (ScreenResolution, u32, ContentHint) {
+    pub const ALL: [Self; 5] = [Self::Saver, Self::Balanced, Self::Gaming, Self::High, Self::Text];
+    fn settings(self) -> (ScreenResolution, u32, ContentHint, u32) {
         use ScreenResolution::*;
         match self {
-            Self::Gaming => (P1080, 60, ContentHint::Motion),
-            Self::Video => (P1440, 30, ContentHint::Motion),
-            Self::Desktop => (P1080, 30, ContentHint::Detail),
-            Self::Text => (P1440, 15, ContentHint::Detail),
+            Self::Saver => (P720, 30, ContentHint::Motion, 3000),
+            Self::Balanced => (P1080, 30, ContentHint::Motion, 6000),
+            Self::Gaming => (P1080, 60, ContentHint::Motion, 10000),
+            Self::High => (P1440, 60, ContentHint::Motion, 12000),
+            Self::Text => (P1440, 30, ContentHint::Detail, 8000),
         }
     }
-
     pub fn apply(self, video: &mut VideoSettings) {
-        (video.screen_resolution, video.screen_fps, video.screen_hint) = self.settings();
+        (video.screen_resolution, video.screen_fps, video.screen_hint, video.screen_kbps) = self.settings();
     }
-
     pub fn matches(self, video: &VideoSettings) -> bool {
-        self.settings() == (video.screen_resolution, video.screen_fps, video.screen_hint)
+        self.settings() == (video.screen_resolution, video.screen_fps, video.screen_hint, video.screen_kbps)
     }
 }
 
@@ -190,6 +197,11 @@ impl VideoSettings {
     pub fn screen_limits(&self, server: &ScreenShareLimits) -> ScreenShareLimits {
         let (w, h) = self.screen_resolution.size();
         ScreenShareLimits {
+            max_bitrate_bps: if self.screen_kbps == 0 {
+                server.max_bitrate_bps
+            } else {
+                server.max_bitrate_bps.min(u64::from(self.screen_kbps) * 1000)
+            },
             max_width: server.max_width.min(w),
             max_height: server.max_height.min(h),
             max_fps: server.max_fps.min(self.screen_fps.max(1)),
@@ -338,6 +350,22 @@ mod tests {
         }
         video.screen_fps = 60;
         assert!(!ScreenProfile::Text.matches(&video));
+    }
+
+    #[test]
+    fn custom_rate_and_legacy_settings() {
+        let mut v: VideoSettings = serde_json::from_str(r#"{"screen_fps":30}"#).unwrap();
+        let server = ScreenShareLimits::default();
+        assert_eq!(v.screen_sharpness, 50);
+        assert_eq!(v.screen_limits(&server).max_bitrate_bps, 12_000_000);
+        for (profile, mbps) in ScreenProfile::ALL.into_iter().zip([3, 6, 10, 12, 8]) {
+            profile.apply(&mut v);
+            assert_eq!(v.screen_limits(&server).max_bitrate_bps, mbps * 1_000_000);
+        }
+        v.screen_kbps = 7250;
+        assert_eq!(v.screen_limits(&server).max_bitrate_bps, 7_250_000);
+        v.screen_kbps = u32::MAX;
+        assert_eq!(v.screen_limits(&server).max_bitrate_bps, 12_000_000);
     }
 
     #[test]

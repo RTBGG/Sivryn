@@ -9,11 +9,15 @@
 //!   voice activity / push-to-talk, mixing with per-user volume).
 //! - [`codec`]: hardware encoder detection and codec selection.
 
+#[cfg(windows)]
+mod amf;
 pub mod audio;
 pub mod call;
 pub mod camera;
 pub mod codec;
 mod cursor;
+#[cfg(windows)]
+mod direct;
 mod hdr_capture;
 #[cfg(windows)]
 mod nvenc;
@@ -27,7 +31,7 @@ pub mod video;
 pub use audio::{AudioConfig, AudioDevice, AudioEngine, NoiseSuppression, Sound, VoiceMode};
 pub use call::{CallEvent, DEAFENED_ATTRIBUTE, VoiceCall, screen_volume_key};
 pub use camera::{CameraDevice, CameraQuality, CameraShare, list_cameras};
-pub use livekit::prelude::TrackSource;
+pub use livekit::prelude::{Room, TrackSource};
 pub use player::{MediaPlayer, video_poster};
 pub use screen::{ScreenShare, ScreenSource, SourceKind, list_sources};
 pub use screen_audio::{LoopbackTarget, ScreenAudio, window_process};

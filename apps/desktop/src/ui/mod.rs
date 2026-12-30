@@ -34,6 +34,7 @@ mod call;
 mod call_stats;
 mod channels;
 mod chat_view;
+mod clipboard;
 pub(crate) mod comfort;
 mod crop;
 mod custom_emoji;
@@ -126,6 +127,7 @@ pub enum Modal {
     JoinGuild,
     Invite,
     PickScreen,
+    StreamQuality,
     CallStats,
     GuildSettings(GuildId),
     /// Pick friends to start a DM or group.
@@ -189,6 +191,8 @@ pub struct Composer {
     pub editing: Option<MessageId>,
     #[serde(skip)]
     pub files: Vec<PendingFile>,
+    #[serde(skip)]
+    pub pasting: Option<MessageId>,
     /// Mentions picked from the suggestions: the `@Name` shown, the token sent.
     pub mentions: Vec<crate::mentions::Picked>,
 }
@@ -297,6 +301,7 @@ pub struct AppState {
     pub connecting: Signal<Option<ChannelId>>,
     pub reconnecting: Signal<bool>,
     voice_generation: Signal<u64>,
+    overlay_stats: Signal<Vec<sivryn_media::stats::ScreenStats>>,
     voice_lock: Signal<Rc<tokio::sync::Mutex<()>>>,
     /// A channel, category or voice member being dragged.
     pub drag: Signal<Option<dnd::Drag>>,
@@ -1437,6 +1442,7 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             connecting: root(None),
             reconnecting: root(false),
             voice_generation: root(0),
+            overlay_stats: root(Vec::new()),
             voice_lock: root(Rc::new(tokio::sync::Mutex::new(()))),
             drag: root(None),
             crop: root(None),

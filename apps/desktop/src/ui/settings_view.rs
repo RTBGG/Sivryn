@@ -2,7 +2,7 @@
 
 use dioxus_native::prelude::dioxus_core::spawn_forever;
 use dioxus_native::prelude::*;
-use sivryn_client_core::protocol::media::{ContentHint, VideoCodec};
+use sivryn_client_core::protocol::media::VideoCodec;
 use sivryn_media::audio::{input_devices, output_devices};
 use sivryn_media::codec::Capabilities;
 use sivryn_media::{CameraQuality, NoiseSuppression, VoiceMode, list_cameras, media_foundation_available};
@@ -13,7 +13,7 @@ use super::widgets::{Avatar, IconButton, RemoteImage, Segmented, Select, Slider,
 use super::{AppState, CapturedKey, Services, SettingsPage};
 use crate::hotkeys::Keybind;
 use crate::i18n::t;
-use crate::settings::{Keybinds, Language, SCREEN_FPS, ScreenResolution, Theme};
+use crate::settings::{Keybinds, Language, Theme};
 use sivryn_client_core::protocol::GuildId;
 use sivryn_client_core::protocol::api::UpdateMeRequest;
 
@@ -549,40 +549,12 @@ fn VideoPage() -> Element {
         }
         div { class: "divider" }
         h2 { class: "subsection", {t("video.screen")} }
-        Field {label:t("share.profile").to_string(), hint:t("share.profile_hint").to_string(),
-            super::call::ScreenProfiles {}
+        div{class:"share-options",super::call::QualityControls{}}
+        p{class:"hint",{t("share.profile_hint")}}
+        Field{label:format!("{} · {}%",t("video.sharpness"),video.screen_sharpness),hint:t("video.sharpness_hint").to_owned(),
+            Slider{value:video.screen_sharpness as f32,min:0.,max:100.,steps:20,onchange:move |v:f32|state.update_settings(|s|s.video.screen_sharpness=v as u8)}
         }
-        Field { label: t("share.resolution").to_string(), hint: t("video.screen_quality_hint").to_string(),
-            Segmented {
-                value: format!("{:?}", video.screen_resolution),
-                options: ScreenResolution::ALL.iter().map(|r| opt(format!("{r:?}"), r.label())).collect(),
-                onchange: move |v: String| {
-                    if let Some(r) = ScreenResolution::ALL.into_iter().find(|r| format!("{r:?}") == v) {
-                        state.update_settings(|s| s.video.screen_resolution = r);
-                    }
-                },
-            }
-        }
-        Field { label: t("share.fps").to_string(),
-            Segmented {
-                value: video.screen_fps.to_string(),
-                options: SCREEN_FPS.iter().map(|f| opt(f.to_string(), format!("{f} FPS"))).collect(),
-                onchange: move |v: String| {
-                    if let Ok(f) = v.parse() {
-                        state.update_settings(|s| s.video.screen_fps = f);
-                    }
-                },
-            }
-        }
-        Field { label: t("share.optimize").to_string(),
-            Segmented {
-                value: if video.screen_hint == ContentHint::Motion { "motion".to_string() } else { "detail".to_string() },
-                options: vec![opt("detail", t("share.detail")), opt("motion", t("share.motion"))],
-                onchange: move |v: String| state.update_settings(|s| {
-                    s.video.screen_hint = if v == "motion" { ContentHint::Motion } else { ContentHint::Detail }
-                }),
-            }
-        }
+        ToggleRow{label:t("video.overlay").to_owned(),hint:t("video.overlay_hint").to_owned(),on:video.stream_overlay,onchange:move |v|state.update_settings(|s|s.video.stream_overlay=v)}
         ToggleRow {
             label: t("share.audio").to_string(),
             hint: t("video.screen_audio_hint").to_string(),
@@ -889,6 +861,8 @@ fn AboutPage() -> Element {
             .map(|caps| {
                 if caps.nvenc.contains(&codec) {
                     "NVIDIA NVENC"
+                } else if caps.amf.contains(&codec) {
+                    "AMD AMF"
                 } else if caps.hardware.contains(&codec) {
                     "WebRTC GPU"
                 } else if caps.encode.contains(&codec) {
@@ -919,6 +893,7 @@ fn AboutPage() -> Element {
             div { {yes_no(media_foundation_available())} }
         }
         p { class: "muted", {t("about.encrypted_codecs")} }
+        super::call_stats::Export{}
         p { class: "muted", {t("about.links")} }
         p {
             span { class: "link mono", onclick: move |_| crate::files::open_link("https://github.com/RTBGG/Sivryn"), "github.com/RTBGG/Sivryn" }

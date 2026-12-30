@@ -58,17 +58,22 @@ puts screen sharing quality first, then easy self-hosting, then everything else.
 2. **Convert**: BGRA → I420 with libyuv, then downscale to the instance limit if needed
    (e.g. 4K → 1440p), keeping the aspect ratio.
 3. **Codec choice** (`sivryn_media::codec`): query the LiveKit WebRTC runtime for
-   encoders and decoders. On Windows, test AV1 and H.264 through the NVIDIA driver
+   encoders and decoders. On Windows, test AV1 and H.264 through NVENC and AMD AMF
    where WebRTC exposes passthrough but lacks a built-in hardware encoder. Each
    successful probe produces a keyframe. Intersect these capabilities with all
-   viewers' decoder lists, preferring hardware in server preference order.
+   viewers' decoder lists. An explicit preference must be compatible with every
+   viewer. Auto prefers hardware in server preference order. AMF loads only
+   from the Windows system directory and selects a Radeon DXGI device. It
+   interleaves I420 chroma into NV12 on the capture thread.
 4. **Encode and publish**: LiveKit `TrackPublishOptions` carry the selected codec,
    encoder backend, bitrate, frame rate and content hint. The native WebRTC
    path uses temporal SVC for AV1/VP9 and simulcast for H.264/VP8. The direct
-   NVENC path sends a single layer from I420 through an encoded source, using
-   WebRTC bitrate and keyframe requests. A codec change replaces the track and
+   NVENC or AMF path sends a single layer from I420 through an encoded source, using
+   WebRTC bitrate and keyframe requests. A codec or quality change replaces the track and
    source while capture, preview and audio continue. A driver or publication
-   error disables direct NVENC for the rest of that share.
+   error disables direct encoding for the rest of that share. Only the pre-encoded
+   path reduces capture based on the outgoing bandwidth estimate. Native
+   WebRTC encoders handle resolution and frame rate adaptation internally.
    - *Sharp text* → `MaintainResolution` (reduce frame rate)
    - *Smooth motion* → `MaintainFramerate` (reduce resolution)
 
@@ -85,6 +90,8 @@ puts screen sharing quality first, then easy self-hosting, then everything else.
    the pointer moved, the HDR path sends its last frame again with the pointer in its new place.
 5. **Receive**: decoded frames → RGBA → `watch` channel (latest frame only, no lag build-up)
    → `VideoSurface` uploads to a wgpu texture and draws it letterboxed into the canvas.
+   Windowed screen shares align to physical pixels and restore local contrast
+   during moderate reductions. Fullscreen and enlarged views keep area filtering.
 
 Encrypted AV1 requires the `sivryn.video.decoders.v2` participant attribute.
 For legacy peers the advertised decoder list omits AV1. The WebRTC binding
@@ -93,7 +100,7 @@ markers for the RTP packetizer and LiveKit keyframe detection. It removes
 this envelope before handing the frame to the original decryptor. The SDK
 handles frame authentication and encryption. See `vendor/SIVRYN-PATCHES.md`.
 The opt-in LiveKit test in `screen/live_test.rs` exercises codec switches,
-key changes, NVENC where available and software fallback.
+key changes, live quality changes, hardware where available and software fallback.
 
 ## End-to-end encryption
 
@@ -129,6 +136,14 @@ key changes, NVENC where available and software fallback.
   bounds decoding and keeps active previews in memory. Loading reveals
   the viewer's IP and the requested GIF to KLIPY. Favorites and recent
   slugs are local, sealed per account. The server stores neither list.
+
+- Chat attachments keep ciphertext on disk. In RAM both file bytes and decoded
+  previews belong to the signed-in session and distinguish attachment keys.
+  The decoded LRU holds at most 128 entries and 128 MiB of pixels. Animations
+  outside the viewport stop advancing. KLIPY playback bypasses both caches.
+- Diagnostic JSON uses an explicit allowlist of GPU models, driver versions,
+  supported codecs and aggregate media metrics. It excludes logs, ICE addresses,
+  SDP, tokens, participant IDs, names, chat contents and window titles.
 
 **Client state:** each device's MLS state (identity, signing key, groups, unused key
 packages) is exported after every change into an encrypted SQLite database, next to the

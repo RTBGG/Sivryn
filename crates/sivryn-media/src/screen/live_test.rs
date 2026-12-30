@@ -81,6 +81,26 @@ async fn check_decoded_screen(room: &Room) {
     .expect("moving test pattern after AV1 rekey");
 }
 
+async fn encrypted_pair(instance: &str) -> (Arc<Room>, Arc<Room>) {
+    let host = client(instance).await;
+    let viewer = client(instance).await;
+    let guild = host.create_guild("Test", "Text", "Call").await.unwrap();
+    viewer.accept_invite(&host.create_invite(guild.guild.id).await.unwrap()).await.unwrap();
+    let channel = guild.channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
+    let join = async |api: &ApiClient| {
+        let info = api.join_voice(channel).await.unwrap();
+        let (room, _) =
+            Room::connect(&info.livekit_url, &info.token, crate::call::encrypted_options(vec![42; 32]).unwrap())
+                .await
+                .unwrap();
+        crate::call::require_encrypted(&room).unwrap();
+        Arc::new(room)
+    };
+    let room = join(&host).await;
+    let remote = join(&viewer).await;
+    (room, remote)
+}
+
 #[tokio::test]
 async fn live_codec_change_and_measured_streams() {
     if std::env::var("SIVRYN_TEST_LIVEKIT").as_deref() != Ok("1") {
@@ -89,26 +109,11 @@ async fn live_codec_change_and_measured_streams() {
     let instance = std::env::var("SIVRYN_TEST_INSTANCE").unwrap();
     sivryn_client_core::install_crypto_provider();
     tokio::time::timeout(Duration::from_secs(110), async {
-        let host = client(&instance).await;
-        let viewer = client(&instance).await;
-        let guild = host.create_guild("Test", "Text", "Call").await.unwrap();
-        viewer.accept_invite(&host.create_invite(guild.guild.id).await.unwrap()).await.unwrap();
-        let channel = guild.channels.iter().find(|c| c.kind == ChannelKind::Voice).unwrap().id;
-        let join = async |api: &ApiClient| {
-            let info = api.join_voice(channel).await.unwrap();
-            let (room, _) =
-                Room::connect(&info.livekit_url, &info.token, crate::call::encrypted_options(vec![42; 32]).unwrap())
-                    .await
-                    .unwrap();
-            crate::call::require_encrypted(&room).unwrap();
-            Arc::new(room)
-        };
-        let room = join(&host).await;
-        let remote = join(&viewer).await;
+        let (room, remote) = encrypted_pair(&instance).await;
         crate::codec::announce(remote.clone()).await;
-        let nvenc = &Capabilities::local().nvenc;
-        let high = nvenc.contains(&VideoCodec::H264);
-        let direct = nvenc.contains(&VideoCodec::Av1);
+        let hardware_available = |codec| Capabilities::local().direct(codec).is_some();
+        let high = hardware_available(VideoCodec::H264);
+        let direct = hardware_available(VideoCodec::Av1);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !room.remote_participants().values().any(|p| p.attributes().contains_key(crate::codec::ATTRIBUTE)) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -125,7 +130,8 @@ async fn live_codec_change_and_measured_streams() {
         };
         let stop = Arc::new(AtomicBool::new(false));
         let (source, mut output) = Output::channel();
-        let publisher = Publisher {
+        let mut publisher = Publisher {
+            preferred: None,
             room: room.clone(),
             video_source: source.clone(),
             limits: limits.clone(),
@@ -137,12 +143,13 @@ async fn live_codec_change_and_measured_streams() {
         let mic = LocalAudioTrack::create_audio_track("test-audio", RtcAudioSource::Native(audio.clone()));
         let options = TrackPublishOptions { source: TrackSource::Microphone, ..Default::default() };
         room.local_participant().publish_track(LocalTrack::Audio(mic), options).await.unwrap();
-        let choice = Capabilities::local().for_room(&room, &publisher.limits.codec_preference).unwrap();
+        let choice = Capabilities::local().for_room(&room, &publisher.limits.codec_preference, None).unwrap();
         if direct {
             assert_eq!(choice.codec, VideoCodec::Av1);
         }
         let (ready, rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move { publisher.run(choice, ready).await });
+        let (quality, updates) = watch::channel((limits.clone(), ContentHint::Detail, None));
+        let task = tokio::spawn(async move { publisher.run(choice, ready, updates).await });
         rx.await.unwrap().unwrap();
         let frames = tokio::spawn(async move {
             let start = Instant::now();
@@ -159,7 +166,12 @@ async fn live_codec_change_and_measured_streams() {
                     })
                     .await;
                 if i % 5 == 0 {
-                    let large = high && output.target.borrow().as_ref().is_some_and(|t| t.codec.nvenc);
+                    let large = high
+                        && output
+                            .target
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|t| t.codec.direct.is_some() && t.limits.max_height == 1440);
                     let mut pixels = if large { I420Buffer::new(2560, 1440) } else { I420Buffer::new(640, 360) };
                     let (y, u, v) = pixels.data_mut();
                     y.fill((i % 200 + 20) as u8);
@@ -169,7 +181,7 @@ async fn live_codec_change_and_measured_streams() {
                     }
                     u.fill(100);
                     v.fill(140);
-                    output.send(pixels, start.elapsed().as_micros() as i64, &limits);
+                    output.send(pixels, start.elapsed().as_micros() as i64);
                 }
             }
         });
@@ -179,16 +191,34 @@ async fn live_codec_change_and_measured_streams() {
         if choice.codec == VideoCodec::Av1 {
             stages.insert(0, ("AV1", ""));
         }
-        if nvenc.contains(&VideoCodec::H264) {
+        if hardware_available(VideoCodec::H264) {
             stages.push(("H264", "fallback"));
             stages.push(("AV1", "av1"));
         }
+        stages.push(("H264", "quality"));
         let mut software = false;
         let mut key = 42;
         for (codec, advertised) in stages {
             let mut rotated = false;
             let fallback = advertised == "fallback";
-            if fallback {
+            if advertised == "quality" {
+                quality.send_modify(|(limits, hint, preferred)| {
+                    limits.max_fps = 15;
+                    limits.max_bitrate_bps = 720_000;
+                    limits.max_width = 640;
+                    limits.max_height = 360;
+                    *hint = ContentHint::Motion;
+                    *preferred = Some(VideoCodec::H264);
+                });
+                remote
+                    .local_participant()
+                    .set_attributes(std::collections::HashMap::from([(
+                        crate::codec::ATTRIBUTE.into(),
+                        "h264,av1".into(),
+                    )]))
+                    .await
+                    .unwrap();
+            } else if fallback {
                 software = true;
                 source.borrow().as_ref().unwrap().failed.store(true, Ordering::Release);
             } else if !advertised.is_empty() {
@@ -209,17 +239,21 @@ async fn live_codec_change_and_measured_streams() {
                     println!("send {sent:?} receive {received:?}");
                 }
                 let current = source.borrow().as_ref().unwrap().codec;
-                let hardware = nvenc.contains(&current.codec) && !software;
-                if current.nvenc == hardware
+                let hardware = hardware_available(current.codec) && !software;
+                if advertised == "quality" && source.borrow().as_ref().unwrap().limits.max_fps != 15 {
+                    assert!(attempt < 24, "quality change timed out");
+                    continue;
+                }
+                if current.direct.is_some() == hardware
                     && sent.screens.iter().any(|s| {
                         s.codec == codec
-                            && (s.encoder == "NVIDIA NVENC") == hardware
+                            && matches!(s.encoder.as_str(), "NVIDIA NVENC" | "AMD AMF") == hardware
                             && !s.encoder.is_empty()
                             && s.bps.is_some_and(|b| b > 0.0)
                     })
                     && received.screens.iter().any(|s| {
                         s.codec == codec
-                            && (!hardware || !high || s.height == 1440)
+                            && (!hardware || !high || s.height == 1440 || advertised == "quality")
                             && s.width > 0
                             && s.height > 0
                             && s.fps > 0.0
@@ -239,7 +273,8 @@ async fn live_codec_change_and_measured_streams() {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
-                    if codec == "AV1" {
+                    assert!(sent.encrypted && received.encrypted);
+                    if codec == "AV1" || advertised == "quality" {
                         check_decoded_screen(&remote).await;
                         check_decoded_audio(&remote).await;
                     }
@@ -265,4 +300,78 @@ async fn live_codec_change_and_measured_streams() {
     })
     .await
     .expect("LiveKit media loop");
+}
+
+/// Optional loopback benchmark. Force software H.264 even on NVENC hosts.
+/// A scrolling textured strip creates sustained demand without capturing
+/// the user's desktop. Throughput is measured, not fixed by the test.
+#[tokio::test]
+async fn live_1440p_motion() {
+    if std::env::var("SIVRYN_TEST_MOTION").as_deref() != Ok("1") {
+        return;
+    }
+    let instance = std::env::var("SIVRYN_TEST_INSTANCE").unwrap();
+    sivryn_client_core::install_crypto_provider();
+    let (room, remote) = encrypted_pair(&instance).await;
+    let limits = ScreenShareLimits { max_fps: 30, ..Default::default() };
+    let (source, mut output) = Output::channel();
+    let publisher = Publisher {
+        preferred: None,
+        room: room.clone(),
+        video_source: source,
+        limits: limits.clone(),
+        hint: ContentHint::Motion,
+        stop: Arc::default(),
+        budget: Arc::new(AtomicU32::new(100)),
+    };
+    let codec = CodecChoice { codec: VideoCodec::H264, hardware: false, direct: None };
+    let sid = publisher.publish(codec).await.unwrap();
+    let frames = tokio::spawn(async move {
+        let start = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs_f64(1. / 30.));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pattern = vec![0; 2560 * (1440 + 24)];
+        let mut seed = 123u32;
+        for v in &mut pattern {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = (seed >> 24) as u8;
+        }
+        for i in 0..660 {
+            tick.tick().await;
+            let mut pixels = I420Buffer::new(2560, 1440);
+            let (y, u, v) = pixels.data_mut();
+            let offset = (i * 91_387) % (2560 * 1440);
+            y.fill(95);
+            let strip = (i * 8 % 1300) * 2560;
+            y[strip..strip + 2560 * 24].copy_from_slice(&pattern[offset..offset + 2560 * 24]);
+            u.fill(101);
+            v.fill(137);
+            output.send(pixels, start.elapsed().as_micros() as i64);
+        }
+    });
+    let mut tx = Sampler::default();
+    let mut rx = Sampler::default();
+    let mut peak = 0f64;
+    let mut target_peak = 0f64;
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sent = tx.sample(&room).await.unwrap();
+        let received = rx.sample(&remote).await.unwrap();
+        println!(
+            "motion send {:?}, receive {:?}, available {:?}",
+            sent.screens, received.screens, sent.available_outgoing_bps
+        );
+        if let Some(bps) = sent.screens.first().and_then(|s| s.target_bps) {
+            target_peak = target_peak.max(bps);
+        }
+        if let Some(bps) = received.screens.first().filter(|s| s.height == 1440).and_then(|s| s.bps) {
+            peak = peak.max(bps);
+        }
+    }
+    frames.abort();
+    room.local_participant().unpublish_track(&sid).await.unwrap();
+    remote.close().await.unwrap();
+    room.close().await.unwrap();
+    println!("1440p receive peak {peak:.0}, encoder target peak {target_peak:.0}");
+    assert!(peak > 0. && target_peak > 0.);
 }

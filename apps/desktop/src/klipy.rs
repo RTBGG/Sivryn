@@ -324,8 +324,7 @@ pub async fn animation(url: &str, small: bool) -> Result<files::Decoded, Error> 
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let (width, height, limit) = if small { (142, 100, 4_000_000) } else { (400, 300, 16_000_000) };
-        files::check_gif(&data, 240, limit).map_err(|_| Error::Media)?;
-        files::decode(&data, width, height).map_err(|_| Error::Media)
+        files::decode_bounded(&data, width, height, Some(limit)).map_err(|_| Error::Media)
     })
     .await
     .map_err(|_| Error::Media)?

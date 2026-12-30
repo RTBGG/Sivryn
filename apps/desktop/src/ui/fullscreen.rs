@@ -132,6 +132,9 @@ fn FeedFull(sid: String) -> Element {
     rsx! {
         div { class: if active { "fullscreen" } else { "fullscreen idle" }, onmousemove: move |_| kick(),
             FrameCanvas { frames: Frames(feed.frames.clone()) }
+            if feed.source==sivryn_media::TrackSource::Screenshare && state.settings.read().video.stream_overlay{
+                super::call_stats::Metrics{owner:feed.participant.clone()}
+            }
             if active {
                 div { class: "fullscreen-bar",
                     Svg { icon: Icon::Monitor, size: 16 }
