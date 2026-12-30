@@ -150,7 +150,9 @@ fn MemberRow(row: Row, owner: bool, channel: ChannelId, offline: bool) -> Elemen
                 Avatar { name: row.name.clone(), id: Some(id), size: 32, animate: row_hovered }
                 StatusDot { status: row.status.filter(|_| !offline) }
             }
-            span { class: "member-name", style: "{style}", "{row.name}" }
+            div{class:"user-text",span { class: "member-name", style: "{style}", "{row.name}" }
+                if !offline && let Some(a)=state.activity.read().get(&id){div{class:"user-status",title:"{a.text}","{a.text}"}}
+            }
             if owner {
                 span {
                     class: "owner-badge has-tip",

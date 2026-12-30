@@ -32,7 +32,7 @@ pub fn Shell() -> Element {
                 super::resize::finish(state);
                 super::dnd::finish(state);
             },
-            super::call_stats::Monitor{} super::streams::StreamManager{}
+            super::security::Watch{} super::call_stats::Monitor{} super::streams::StreamManager{}
             GuildRail {}
             div { class: "sidebar-wrap", style: "width: {super::resize::width(&state, super::resize::Pane::Sidebar)}px;",
                 Sidebar {}
@@ -218,6 +218,7 @@ fn GuildRail() -> Element {
             }
             div { class: "rail-entry",
                 div { class: "rail-pill" }
+                div {class:"rail-item add",title:t("inbox.title"),onclick:move |_|state.modal.set(Some(Modal::Inbox)), Svg{icon:Icon::Message,size:21}}
                 div { class: "rail-item add", title: t("shell.create_server"), onclick: move |_| state.modal.set(Some(Modal::CreateGuild)),
                     Svg { icon: Icon::Plus, size: 22 }
                 }
@@ -319,7 +320,7 @@ fn VoicePanel() -> Element {
                 }
                 IconButton { icon: Icon::PhoneOff, class: "danger-ghost", title: t("call.leave"), onclick: move |_| call::hang_up(state) }
             }
-            div { class: "voice-actions",
+            div { class: "voice-actions",IconButton{icon:Icon::Volume,size:18,title:t("mix.title"),onclick:move |_|state.modal.set(Some(Modal::Mixer))}
                 if camera_on {
                     IconButton { icon: Icon::Video, class: "active", size: 18, title: t("call.camera_off"), onclick: move |_| call::toggle_camera(state) }
                 } else {
@@ -385,7 +386,7 @@ fn UserPanel() -> Element {
                 }
                 div { class: "user-text",
                     div { class: "user-name", "{name}" }
-                    div { class: "user-status", "{status}" }
+                    div { class:"user-status",if let Some(a)=state.activity.read().get(&id){"{a.text}"}else{"{status}"}}
                 }
             }
             div { class: "user-actions",
@@ -422,6 +423,8 @@ fn ModalView() -> Element {
         Some(Modal::Receive) => rsx! {super::streams::ReceiveDialog{}},
         Some(Modal::StreamQuality) => rsx! {call::StreamQuality{}},
         Some(Modal::PickScreen) => rsx! { call::ScreenPicker {} },
+        Some(Modal::Mixer) => rsx! {super::sound::Mixer{}},
+        Some(Modal::Note(channel)) => rsx! {super::sound::Recorder{channel}},
         Some(Modal::CallStats) => rsx! { super::call_stats::Statistics {} },
         Some(Modal::Invite) => rsx! { InviteDialog {} },
         Some(Modal::GuildSettings(guild)) => rsx! { GuildSettings { guild } },
@@ -433,6 +436,7 @@ fn ModalView() -> Element {
         Some(Modal::Poll(channel)) => rsx! {super::discussion::NewPoll{channel}},
         Some(Modal::Gifs(channel)) => rsx! {super::gifs::GifSearch{channel}},
         Some(Modal::Gallery(channel)) => rsx! {super::history_view::HistoryDialog{channel,pins:false,gallery:true}},
+        Some(Modal::Inbox) => rsx! {super::inbox::Inbox{}},
         Some(Modal::History(channel, pins)) => rsx! { super::history_view::HistoryDialog { channel, pins } },
         Some(Modal::ConfirmDelete(channel, message)) => rsx! { chat_view::ConfirmDelete { channel, message } },
         Some(Modal::Profile(user)) => rsx! { profile::ProfileDialog { key: "{user}", user } },

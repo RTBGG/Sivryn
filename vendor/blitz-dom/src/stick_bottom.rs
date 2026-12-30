@@ -16,6 +16,7 @@ struct List {
     channel: String,
     pinned: bool,
     scroll: f32,
+    target: String,
     rows: HashMap<String, Row>,
     start: f64,
     duration: f64,
@@ -332,10 +333,12 @@ pub(crate) fn apply(doc: &mut BaseDocument, now: f64) {
         let removed =
             old.as_ref().is_some_and(|list| list.rows.iter().any(|(key, row)| row.leaving && !rows.contains_key(key)));
         let bottom = container.final_layout.scroll_height().max(0.0);
-        let pinned = old.as_ref().is_none_or(|l| l.pinned);
+        let target = attr(container, "data-scroll-to").unwrap_or_default().to_owned();
+        let follow = attr(container, "data-follow") != Some("off");
+        let pinned = follow && old.as_ref().is_none_or(|l| l.pinned);
         let mut scroll = if pinned { bottom } else { container.scroll_offset.y as f32 };
         if !pinned
-            && (removed || reactions_changed)
+            && (removed || reactions_changed || old.as_ref().is_some_and(|l| l.rows.len()!=rows.len() || order.first().is_some_and(|k| !l.rows.contains_key(*k))))
             && let Some(old) = &old
         {
             // Keep the text being read in place when a row above it disappears.
@@ -346,14 +349,27 @@ pub(crate) fn apply(doc: &mut BaseDocument, now: f64) {
                 scroll = old.scroll + after.content_bottom - before.content_bottom;
             }
         }
+        if old.is_none() && let Some(y) = attr(container, "data-restore").and_then(|v|v.parse::<f32>().ok()) {
+            scroll = y;
+        }
+        if !target.is_empty() && old.as_ref().is_none_or(|l|l.target!=target) {
+            if target == "end" {
+                scroll = bottom;
+            } else if let Some(row) = rows.get(&target) {
+                scroll = doc.nodes[row.node].unrounded_layout.location.y - container.final_layout.size.height * 0.3;
+            }
+        }
         scroll = scroll.clamp(0.0, bottom);
         let mut list = List {
             channel,
-            pinned: scroll >= bottom - 2.0,
+            target,
+            pinned: follow && scroll >= bottom - 2.0,
             scroll,
             rows,
             start: now,
-            duration: if inserted { ENTER } else { CLOSE_GAP },
+            duration: (if inserted { ENTER } else { CLOSE_GAP }) * match attr(container,"data-motion").and_then(|v|v.parse::<u8>().ok()){
+                Some(0)=>0.001,Some(speed)=>100.0/f64::from(speed),None=>1.0,
+            },
             remaining: 0.0,
         };
         if let Some(old) = old {

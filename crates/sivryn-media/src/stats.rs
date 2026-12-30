@@ -17,6 +17,7 @@ pub struct ScreenStats {
     pub processing_ms: Option<f64>,
     pub dropped: Option<u32>,
     pub decoder: String,
+    pub efficient_decoder: bool,
     /// Measured across all transmitted layers, or the layer received.
     pub bps: Option<f64>,
     /// Encoder target for the displayed outgoing layer, when reported.
@@ -33,6 +34,7 @@ pub struct CallStats {
     pub audio_bps: Option<f64>,
     pub available_outgoing_bps: Option<f64>,
     pub encrypted: bool,
+    pub ice: Option<String>,
     pub screens: Vec<ScreenStats>,
 }
 
@@ -47,6 +49,58 @@ fn pair(stats: &[RtcStats]) -> Option<&CandidatePairStats> {
         RtcStats::CandidatePair(p) if selected.map_or(p.candidate_pair.nominated, |id| id == &p.rtc.id) => Some(p),
         _ => None,
     })
+}
+
+fn ice_path(stats: &[RtcStats]) -> Option<String> {
+    use livekit::webrtc::stats::IceCandidateType;
+    let pair = &pair(stats)?.candidate_pair;
+    let mut relay = false;
+    let mut transport = None;
+    for s in stats {
+        let candidate = match s {
+            RtcStats::LocalCandidate(c) if c.rtc.id == pair.local_candidate_id => &c.local_candidate,
+            RtcStats::RemoteCandidate(c) if c.rtc.id == pair.remote_candidate_id => &c.remote_candidate,
+            _ => continue,
+        };
+        relay |= candidate.candidate_type == Some(IceCandidateType::Relay);
+        if let Some(protocol) = candidate.relay_protocol {
+            transport = Some(format!("{protocol:?}").to_ascii_uppercase());
+        } else if transport.is_none() {
+            transport = match candidate.protocol.to_ascii_lowercase().as_str() {
+                "udp" => Some("UDP".to_string()),
+                "tcp" => Some("TCP".to_string()),
+                _ => None,
+            };
+        }
+    }
+    transport.map(|p| if relay { format!("TURN · {p}") } else { p })
+}
+
+/// Only transport telemetry leaves this function. The caller supplies an
+/// ephemeral key for the isolated room. There are no published tracks.
+pub async fn probe(url: &str, token: &str, key: Vec<u8>) -> Option<String> {
+    use tokio::time::{Duration, timeout};
+    let mut options = crate::call::encrypted_options(key).ok()?;
+    options.auto_subscribe = false;
+    let (room, _events) = timeout(Duration::from_secs(8), Room::connect(url, token, options)).await.ok()?.ok()?;
+    let result = timeout(Duration::from_secs(5), async {
+        crate::call::require_encrypted(&room).ok()?;
+        for _ in 0..15 {
+            let report = room.get_stats().await.ok()?;
+            for rows in [&report.subscriber_stats, &report.publisher_stats] {
+                if let Some(path) = ice_path(rows) {
+                    return Some(path);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let _ = timeout(Duration::from_secs(2), room.close()).await;
+    result
 }
 
 pub(crate) fn outgoing_capacity(stats: &[RtcStats]) -> Option<f64> {
@@ -131,6 +185,7 @@ impl Sampler {
                         .then(|| 1000. * v.inbound.total_decode_time / v.inbound.frames_decoded as f64);
                     result.dropped = Some(v.inbound.frames_dropped);
                     result.decoder = v.inbound.decoder_implementation.clone();
+                    result.efficient_decoder = v.inbound.power_efficient_decoder;
                     codec_id = &v.stream.codec_id;
                 }
                 _ => {}
@@ -209,6 +264,7 @@ impl Sampler {
         self.previous.retain(|_, (time, _)| *time == now);
         screens.sort_by(|a, b| a.sender.cmp(&b.sender));
         Some(CallStats {
+            ice: ice_path(tx).or_else(|| ice_path(rx)),
             quality: local.connection_quality(),
             ping_ms,
             jitter_ms,
@@ -278,6 +334,15 @@ mod tests {
         p.candidate_pair.nominated = true;
         let mut selected = p.clone();
         selected.rtc.id = "new".into();
+        selected.candidate_pair.local_candidate_id = "chosen".into();
+        let mut candidate = livekit::webrtc::stats::LocalCandidateStats::default();
+        candidate.rtc.id = "chosen".into();
+        candidate.local_candidate.protocol = "udp".into();
+        candidate.local_candidate.candidate_type = Some(livekit::webrtc::stats::IceCandidateType::Relay);
+        assert_eq!(
+            ice_path(&[RtcStats::CandidatePair(selected.clone()), RtcStats::LocalCandidate(candidate)]).as_deref(),
+            Some("TURN · UDP")
+        );
         selected.candidate_pair.available_outgoing_bitrate = 3000000.0;
         let mut t = TransportStats::default();
         t.transport.selected_candidate_pair_id = "new".into();

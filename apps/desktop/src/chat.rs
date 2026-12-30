@@ -548,6 +548,34 @@ pub(crate) mod tests {
         assert!(bob.store.gif_library().unwrap().recent.is_empty());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn encrypted_opus_reaches_another_device_without_exposing_metadata() {
+        use sivryn_media::audio::notes;
+        let Ok(instance) = std::env::var("SIVRYN_TEST_INSTANCE") else { return };
+        let alice = session(&instance, "voicea").await;
+        let bob = session(&instance, "voiceb").await;
+        let guild = alice.api.create_guild("Test", "Text", "Call").await.unwrap();
+        let ch = guild.channels.iter().find(|c| c.kind == ChannelKind::Text).unwrap().id;
+        bob.api.accept_invite(&alice.api.create_invite(guild.guild.id).await.unwrap()).await.unwrap();
+        assert!(ensure_group(&alice, ch).await.unwrap() && ensure_group(&bob, ch).await.unwrap());
+        let samples = (0..48001).map(|i| (i % 80) as f32 / 160. - 0.25).collect::<Vec<_>>();
+        let mut file = crate::files::prepare("Sivryn.opus".into(), notes::encode(&samples).unwrap());
+        file.duration_ms = Some(1000);
+        let part = crate::files::upload(&alice, ch, &file).await.unwrap();
+        let content = MessageContent { attachments: vec![part.clone()], ..Default::default() };
+        send(&alice, ch, content, MessageKind::Message, None).await.unwrap();
+        let wire = serde_json::to_string(&bob.api.messages(ch, &MessageQuery::default()).await.unwrap()).unwrap();
+        assert!(!wire.contains("Sivryn.opus") && !wire.contains("audio/ogg") && !wire.contains(&part.key));
+        catch_up(&bob, ch).await.unwrap();
+        let history = history(&bob, ch);
+        let received = &history.iter().find_map(|r| r.content.as_ref()).unwrap().attachments[0];
+        let bytes = crate::files::fetch(&bob, received).await.unwrap();
+        assert_eq!(notes::decode(&bytes).unwrap().len(), samples.len());
+        let mut wrong = received.clone();
+        wrong.key = crate::files::encrypt(b"other").0;
+        assert!(crate::files::fetch(&bob, &wrong).await.is_err());
+    }
+
     /// Two real LiveKit clients, without publishing any device tracks.
     #[tokio::test(flavor = "current_thread")]
     async fn voice_join_and_leave_reach_the_other_client() {

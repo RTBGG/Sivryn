@@ -48,6 +48,7 @@ mod guild_settings;
 mod history_view;
 mod home;
 pub mod icons;
+mod inbox;
 mod invites;
 mod login;
 mod media;
@@ -59,8 +60,10 @@ mod place_settings;
 mod profile;
 mod resize;
 mod roles;
+mod security;
 mod settings_view;
 mod shell;
+mod sound;
 mod streams;
 mod updates;
 pub mod widgets;
@@ -126,6 +129,7 @@ pub enum Modal {
     Poll(ChannelId),
     Gifs(ChannelId),
     History(ChannelId, bool),
+    Inbox,
     Gallery(ChannelId),
     CreateGuild,
     JoinGuild,
@@ -133,6 +137,8 @@ pub enum Modal {
     PickScreen,
     StreamQuality,
     Receive,
+    Mixer,
+    Note(ChannelId),
     CallStats,
     GuildSettings(GuildId),
     /// Pick friends to start a DM or group.
@@ -268,6 +274,7 @@ pub struct AppState {
     pub dms: Signal<Vec<DmChannel>>,
     pub friends: Signal<FriendsResponse>,
     /// Status of everyone online that this user can see (offline = absent).
+    pub activity: Signal<HashMap<UserId, sivryn_client_core::protocol::api::Activity>>,
     pub online: Signal<HashMap<UserId, UserStatus>>,
     /// Display names (or account names) of known users.
     pub users: Signal<HashMap<UserId, String>>,
@@ -290,6 +297,11 @@ pub struct AppState {
     /// Channels whose MLS group this device is in.
     pub groups_ready: Signal<HashSet<ChannelId>>,
     /// Local bookmarks and manually unread messages.
+    pub recent_shares: Signal<Vec<(u64, Option<u32>)>>,
+    pub switch_source: Signal<Option<u64>>,
+    pub jump: Signal<Option<(ChannelId, MessageId)>>,
+    pub positions: Signal<HashMap<ChannelId, inbox::Position>>,
+    pub first_unread: Signal<HashMap<ChannelId, MessageId>>,
     pub markers: Signal<comfort::Markers>,
     pub gif_library: Signal<crate::klipy::Library>,
     pub typing: Signal<comfort::Typing>,
@@ -614,6 +626,7 @@ impl AppState {
                 }
             }
         }
+        inbox::remember_unread(self, channel);
         self.channel.set(Some(channel));
         self.voice_chat.set(false);
         self.mark_read(channel);
@@ -737,6 +750,7 @@ impl AppState {
     async fn refresh_presence(mut self) {
         let Some(s) = self.session.cloned() else { return };
         if let Ok(list) = s.api.presence().await {
+            self.activity.set(list.iter().filter_map(|p| p.activity.clone().map(|a| (p.user_id, a))).collect());
             let online: HashMap<UserId, UserStatus> = list.into_iter().map(|p| (p.user_id, p.status)).collect();
             if let Some(mine) = online.get(&s.user.id) {
                 self.my_status.set(*mine);
@@ -887,6 +901,9 @@ impl AppState {
 
     /// Shows a Windows notification for a new message, unless it shouldn't.
     fn maybe_notify(&self, s: &Session, channel: ChannelId, record: &Record) {
+        if self.settings.peek().video.privacy && self.call.peek().as_ref().is_some_and(|c| c.sharing) {
+            return;
+        }
         if record.author == s.user.id || record.kind != MessageKind::Message {
             return;
         }
@@ -925,7 +942,9 @@ impl AppState {
             None => author,
         };
         let attachments = record.content.as_ref().map(|c| c.attachments.len()).unwrap_or(0);
-        let text = if !body.is_empty() {
+        let text = if body.contains("||") {
+            t("format.spoiler").to_owned()
+        } else if !body.is_empty() {
             crate::mentions::plain(&body, |t| self.mention_label(guild, t)).chars().take(200).collect::<String>()
         } else if attachments > 0 {
             format!("📎 {attachments} {}", t("notify.files"))
@@ -1140,7 +1159,12 @@ impl AppState {
                 // New friends share presence from now on.
                 self.refresh_presence().await;
             }
-            Event::PresenceUpdate { user_id, status } => {
+            Event::PresenceUpdate { activity, user_id, status } => {
+                if let Some(a) = activity {
+                    self.activity.write().insert(user_id, a);
+                } else {
+                    self.activity.write().remove(&user_id);
+                }
                 if user_id == s.user.id
                     && let Some(status) = status
                 {
@@ -1213,12 +1237,19 @@ impl AppState {
         if *self.connecting.peek() == Some(channel) || self.call.peek().as_ref().is_some_and(|c| c.channel == channel) {
             call::hang_up(self);
         }
+        if let Some(s) = self.session.peek().as_ref() {
+            for item in self.outbox.peek().iter().filter(|p| p.channel == channel) {
+                outbox::clear(s, item.row.id);
+            }
+        }
         self.outbox.write().retain(|p| p.channel != channel);
         comfort::change(self, |m| {
             m.saved.retain(|(ch, _)| *ch != channel);
             m.unread.remove(&channel);
         });
         self.pins.write().remove(&channel);
+        self.positions.write().remove(&channel);
+        self.first_unread.write().remove(&channel);
         self.composer.write().remove(&channel);
         self.save_draft(channel);
     }
@@ -1250,6 +1281,7 @@ impl AppState {
         });
         self.gif_library.set(session.store.gif_library().unwrap_or_default());
         self.markers.set(session.store.markers().unwrap_or_default());
+        self.outbox.set(outbox::restore(&session));
         self.session.set(Some(session));
         // Outlives the login screen, which unmounts now.
         let task = spawn_forever(self.run_gateway());
@@ -1280,6 +1312,7 @@ impl AppState {
         self.dms.set(Vec::new());
         self.friends.set(FriendsResponse::default());
         self.online.set(HashMap::new());
+        self.activity.write().clear();
         self.users.set(HashMap::new());
         self.avatars.set(HashMap::new());
         self.nicks.set(HashMap::new());
@@ -1297,6 +1330,11 @@ impl AppState {
         self.gif_library.set(Default::default());
         self.typing.set(Default::default());
         self.unread.set(HashMap::new());
+        self.recent_shares.write().clear();
+        self.switch_source.set(None);
+        self.jump.set(None);
+        self.positions.write().clear();
+        self.first_unread.write().clear();
         self.voice.set(HashMap::new());
         self.modal.set(None);
         self.menu.set(None);
@@ -1424,6 +1462,7 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             guilds: root(Vec::new()),
             dms: root(Vec::new()),
             friends: root(FriendsResponse::default()),
+            activity: root(HashMap::new()),
             online: root(HashMap::new()),
             users: root(HashMap::new()),
             avatars: root(HashMap::new()),
@@ -1439,6 +1478,11 @@ fn use_app_state(load: fn() -> Settings) -> AppState {
             composer: root(HashMap::new()),
             outbox: root(Vec::new()),
             groups_ready: root(HashSet::new()),
+            recent_shares: root(vec![]),
+            switch_source: root(None),
+            jump: root(None),
+            positions: root(Default::default()),
+            first_unread: root(Default::default()),
             markers: root(Default::default()),
             gif_library: root(Default::default()),
             typing: root(Default::default()),
@@ -1647,6 +1691,7 @@ pub fn App() -> Element {
     use_effect(move || {
         let s = state.settings.read();
         services.engine.set_config(s.audio.clone());
+        sivryn_media::codec::hardware_decode(s.video.hardware_decode);
         services.hotkeys.set_binds(s.keybinds.clone());
         desktop::apply_settings(s.close_to_tray, s.autostart);
         drop(s);
@@ -1659,8 +1704,49 @@ pub fn App() -> Element {
     let lang = i18n::current().code();
     let font_size = settings.appearance.font_size.clamp(13, 18);
     let compact = if settings.appearance.compact { "compact" } else { "" };
+    let ap = &settings.appearance;
+    crate::files::STILL.store(ap.still, std::sync::atomic::Ordering::Relaxed);
+    let palette = match ap.palette.as_str() {
+        "AMOLED" => "--bg-0:#000000;--bg-1:#000000;--bg-2:#000000;--bg-3:#101010;--bg-4:#1c1c1c;",
+        "Nord" => {
+            "--bg-0:#202531;--bg-1:#272d39;--bg-2:#2e3440;--bg-3:#3b4252;--bg-4:#434c5e;--accent:#5e81ac;--accent-text:#88c0d0;"
+        }
+        "Midnight" => "--bg-0:#070912;--bg-1:#0c1020;--bg-2:#10172b;--bg-3:#19203b;--bg-4:#252f50;",
+        _ => "",
+    };
+    let accent = if ap.accent.len() == 6 && ap.accent.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("--accent:#{0};--accent-hover:#{0};--accent-soft:#{0}35;", ap.accent)
+    } else {
+        String::new()
+    };
+    let dynamic_css = format!(
+        ":root {{font-size:{font_size}px;}} .theme-dark {{{palette}}} .theme-dark, .theme-light {{{accent}}} .button, .composer, .input, .dialog, .tile {{border-radius:{}px;}} .msg.grouped {{padding-top:{}px;}}",
+        ap.radius.min(22),
+        ap.density.min(14)
+    );
+
+    let base = use_memo(move || {
+        let speed = state.settings.read().appearance.motion;
+        let mut css = String::with_capacity(STYLE.len());
+        for line in STYLE.split_inclusive('\n') {
+            if (line.contains("animation:") || line.contains("transition:"))
+                && let Some((before, after)) = line.split_once("ms")
+                && let Some(i) = before.rfind(|c: char| !c.is_ascii_digit())
+                && let Ok(ms) = before[i + 1..].parse::<u32>()
+            {
+                css.push_str(&format!(
+                    "{}{}ms{after}",
+                    &before[..=i],
+                    if speed == 0 { 1 } else { ms * 100 / u32::from(speed) }
+                ));
+            } else {
+                css.push_str(line);
+            }
+        }
+        css
+    });
+
     drop(settings);
-    let dynamic_css = format!(":root {{ font-size: {font_size}px; }}");
 
     // Title bar follows the theme.
     let mut styled_theme = use_signal(|| None::<&'static str>);
@@ -1686,7 +1772,7 @@ pub fn App() -> Element {
                 widgets::slider_pointer_up();
                 call::minimap_pointer_up();
             },
-            style { {STYLE} }
+            style { {base.read().clone()} }
             style { {dynamic_css} }
             if *state.restoring.read() {
                 div { class: "splash",

@@ -100,11 +100,35 @@ pub async fn presence(State(state): State<AppState>, auth: AuthUser) -> ApiResul
         sqlx::query_as("SELECT * FROM users WHERE id = ANY($1)").bind(&ids).fetch_all(&state.db).await?;
     let mut out: Vec<UserPresence> = rows
         .iter()
-        .filter_map(|u| visible_status(&state, u).map(|status| UserPresence { user_id: UserId(u.id), status }))
+        .filter_map(|u| {
+            visible_status(&state, u).map(|status| UserPresence {
+                activity: state.presence.activity(UserId(u.id)),
+                user_id: UserId(u.id),
+                status,
+            })
+        })
         .collect();
     let me = db::user(&state.db, auth.id).await?;
-    out.push(UserPresence { user_id: auth.id, status: me.status() });
+    out.push(UserPresence { activity: state.presence.activity(auth.id), user_id: auth.id, status: me.status() });
     Ok(Json(out))
+}
+
+pub async fn activity(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(mut activity): Json<sivryn_protocol::api::Activity>,
+) -> ApiResult<StatusCode> {
+    activity.text = activity.text.trim().to_owned();
+    let now = Utc::now().timestamp();
+    if activity.text.chars().count() > 80
+        || activity.text.chars().any(char::is_control)
+        || activity.expires > now + 86460
+    {
+        return Err(ApiError::BadRequest("invalid status".into()));
+    }
+    state.presence.set_activity(auth.id, activity);
+    announce_presence(&state, auth.id).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Tells friends and people sharing a guild or DM what `user` looks like now
@@ -115,10 +139,20 @@ pub async fn announce_presence(state: &AppState, user_id: UserId) {
         let others = db::related_users(&state.db, user_id).await?;
         if !others.is_empty() {
             let status = visible_status(state, &user);
-            state.events.publish(Audience::Users(others), Event::PresenceUpdate { user_id, status });
+            state.events.publish(
+                Audience::Users(others),
+                Event::PresenceUpdate {
+                    activity: status.and_then(|_| state.presence.activity(user_id)),
+                    user_id,
+                    status,
+                },
+            );
         }
         let own = state.presence.is_online(user_id).then(|| user.status());
-        state.events.publish(Audience::Users(vec![user_id]), Event::PresenceUpdate { user_id, status: own });
+        state.events.publish(
+            Audience::Users(vec![user_id]),
+            Event::PresenceUpdate { activity: state.presence.activity(user_id), user_id, status: own },
+        );
         ApiResult::Ok(())
     }
     .await;

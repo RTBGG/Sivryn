@@ -125,6 +125,7 @@ pub fn take_request() -> Option<(usize, Edit)> {
 
 /// Scrolls a textarea taller than its box so the caret stays in view.
 pub(crate) fn keep_caret_visible(doc: &mut BaseDocument, node_id: usize) {
+    selection_changed(doc,node_id);
     let scale = doc.viewport.scale_f64();
     let Some(node) = doc.nodes.get_mut(node_id) else { return };
     let layout = node.final_layout;
@@ -181,3 +182,15 @@ mod tests {
         assert!(!release(7));
     }
 }
+
+// Keep offsets only, never clipboard contents or selected text.
+thread_local! {
+    static RANGE: std::cell::Cell<Option<(usize, usize)>> = const {std::cell::Cell::new(None)};
+}
+pub(crate) fn selection_changed(doc:&BaseDocument, id:usize) {
+    let range = doc.nodes.get(id).and_then(|n|n.element_data()?.text_input_data())
+        .filter(|input|input.is_multiline)
+        .map(|input|input.editor.raw_selection().text_range()).filter(|r|!r.is_empty());
+    RANGE.set(range.map(|r|(r.start,r.end)));
+}
+pub fn selected_range()->Option<(usize,usize)> { RANGE.get() }

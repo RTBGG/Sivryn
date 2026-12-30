@@ -199,10 +199,18 @@ pub struct MuteRequest {
 
 /// `GET /api/v1/presence`: status of online users you know (friends, guild
 /// and DM members). Missing means offline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserPresence {
+    #[serde(default)]
+    pub activity: Option<Activity>,
     pub user_id: UserId,
     pub status: UserStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Activity {
+    pub text: String,
+    pub expires: i64,
 }
 
 /// `POST /api/v1/channels/{id}/messages`: send an MLS-encrypted message.
@@ -548,4 +556,15 @@ pub struct BanRequest {
 pub struct UploadedFile {
     pub id: FileId,
     pub size: u64,
+}
+
+/// Account-scoped session metadata. The public ID is independent of the bearer token.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SessionInfo {
+    pub id: uuid::Uuid,
+    pub current: bool,
+    pub name: Option<String>,
+    pub platform: Option<String>,
+    pub last_active: i64,
+    pub created_at: i64,
 }

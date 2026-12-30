@@ -183,7 +183,7 @@ fn Preview(url: String) -> Element {
     });
     let content = loaded.read();
     rsx! {
-        div{class:"gif-preview",onmousemove:mark,
+        div{class:if active{"gif-preview enlarged"}else{"gif-preview"},onmousemove:mark,
             match content.as_ref(){
                 None=>rsx!{"…"},
                 Some(Ok(frames))=>rsx!{FrameCanvas{frames:frames.clone(),cover:true}},
@@ -371,6 +371,7 @@ pub(super) fn GifSearch(channel: ChannelId) -> Element {
             div{class:"dialog wide history-dialog",onclick:move |e|e.stop_propagation(),
                 div{class:"dialog-header",
                     h2{{t("gif.title")}}
+                    button{class:"button ghost",onclick:move |_|{state.modal.set(None);super::emoji_picker::open_for_composer(state,channel);},"Emoji · Sticker"}
                     span{class:"gif-credit","Powered by KLIPY"}
                     IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
                 }

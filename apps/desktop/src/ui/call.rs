@@ -148,6 +148,7 @@ fn VoiceIdle(channel: ChannelId) -> Element {
             div { class: "join-card",
                 div { class: "join-icon", Svg { icon: Icon::Volume, size: 34 } }
                 h2 { "{name}" }
+                super::call_stats::Preflight{}
                 if present.is_empty() {
                     p { class: "muted", {t("call.nobody_here")} }
                 } else {
@@ -180,6 +181,8 @@ const RETRY_SECONDS: &[u64] = &[1, 2, 4, 8, 15];
 /// Also invalidates old event and speaker loops when returning to the same channel.
 pub(super) fn cancel_connection(mut state: AppState) {
     *state.voice_generation.write() += 1;
+    state.recent_shares.write().clear();
+    state.switch_source.set(None);
     state.connecting.set(None);
     state.reconnecting.set(false);
 }
@@ -383,8 +386,23 @@ async fn connect_inner(
     });
 
     spawn_forever(async move {
+        // Give the SDK its normal ICE restart after a network change. Do not
+        // stay stuck on Reconnecting when resuming from a long sleep.
+        let mut stalled = None;
+        let mut watch = tokio::time::interval(Duration::from_secs(3));
+        watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let event = tokio::select! {
+                _=watch.tick()=>{
+                    if *state.voice_generation.peek()!=generation{break;}
+                    if *state.reconnecting.peek(){
+                        if stalled.get_or_insert_with(tokio::time::Instant::now).elapsed()>=Duration::from_secs(30){
+                            begin(state,channel,super::use_services_engine(),JoinMode::Recover);
+                            break;
+                        }
+                    }else{stalled=None;}
+                    continue;
+                }
                 changed=changes.changed()=>{
                     if changed.is_err()||*state.voice_generation.peek()!=generation{break;}
                     if !sync_key(&mut epoch){
@@ -458,6 +476,7 @@ async fn connect_inner(
                     state.reconnecting.set(true)
                 }
                 CallEvent::Reconnected => {
+                    stalled = None;
                     state.reconnecting.set(false);
                     let resume = c.sharing;
                     drop(call);
@@ -648,6 +667,7 @@ pub fn CallView(#[props(default)] compact: bool) -> Element {
     let muted = *state.muted.read() || *state.deafened.read() || state.in_afk_channel();
     let deafened = *state.deafened.read();
     let count = participants.len();
+    let grid = state.settings.read().video.grid;
 
     rsx! {
         div { class: if compact { "call compact" } else { "call" },
@@ -658,6 +678,7 @@ pub fn CallView(#[props(default)] compact: bool) -> Element {
                 span { class: "e2ee-badge", Svg { icon: Icon::ShieldCheck, size: 14 } {t("call.e2ee")} }
                 span { class: "topbar-spacer" }
                 span { class: "muted small", "{count} {t(\"call.in_call\")}" }
+                button{class:"button ghost",title:t("watch.grid"),onclick:move |_|state.update_settings(|s|s.video.grid=(grid+1)%3),"⊞"}
                 // Voice channels have a chat of their own.
                 if state.channel_kind(channel) == Some(sivryn_client_core::protocol::model::ChannelKind::Voice) {
                     IconButton { icon: Icon::Message, size: 18, title: t("channels.open_chat"), onclick: move |_| state.voice_chat.toggle() }
@@ -669,7 +690,7 @@ pub fn CallView(#[props(default)] compact: bool) -> Element {
                     class: match (focus.is_some(), strip_hidden) {
                         (true, true) => "stage-tiles focus strip-hidden",
                         (true, false) => "stage-tiles focus",
-                        _ => "stage-tiles",
+                        _ => match grid{1=>"stage-tiles small-grid",2=>"stage-tiles big-grid",_=>"stage-tiles"},
                     },
                     // First in the flow, so it sits above the (centred) strip.
                     if focus.is_some() {
@@ -1071,6 +1092,7 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
         spawn(async move {
             while let Some(notches) = rx.recv().await {
                 let mut next = *view.peek();
+                next.native = false;
                 next.zoom = step_zoom(next.zoom, notches);
                 if next != *view.peek() {
                     view.set(next);
@@ -1102,6 +1124,9 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
     let mode = super::streams::mode(state, &sid);
     let showing = !matches!(mode, sivryn_media::video::Receive::Audio | sivryn_media::video::Receive::Paused);
     let controls = full_sid.clone();
+    let dbl = full_sid.clone();
+    let capture = feed.frames.clone();
+    let placement = state.settings.read().video.controls;
     let paused = Some(feed_owner.as_str()) == own_identity.as_deref()
         && state.call.read().as_ref().is_some_and(|c| c.share.borrow().as_ref().is_some_and(|s| s.paused()));
 
@@ -1109,6 +1134,7 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
         div {
             class: if large { "tile screen large" } else { "tile screen" },
             onmousemove: mark,
+            ondoubleclick:move |e|{e.stop_propagation();if showing && !paused{super::fullscreen::open(state,super::fullscreen::FullView::Feed(dbl.clone()));}},
             onclick: move |_| toggle_focus(state, Focus::Screen(sid.clone())),
             if paused {span{{t("share.paused")}}}else if showing {VideoCanvas { feed, view: Some(shared.clone()) }} else {span{{super::streams::label(mode)}}}
             if state.settings.read().video.stream_overlay{
@@ -1119,12 +1145,27 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
                 span { "{name}" }
             }
             if hovered {
-                div { class: "tile-controls",
+                div { class: if placement==1{"tile-controls left"}else{"tile-controls"},onclick:move|e|e.stop_propagation(),ondoubleclick:move|e|e.stop_propagation(),
+                    if large{
+                        button{class:"button",title:t("watch.controls"),onclick:move |_|state.update_settings(|s|s.video.controls=(placement+1)%3),"⋯"}
+                    }
+                    if !large || placement!=2{
+                    if large && showing && !paused{
+                        button{class:"button",onclick:move |_|{let native=!view.peek().native;view.set(View{native,..View::default()});},if current.native{"↔"}else{"1:1"}}
+                        IconButton{icon:Icon::Copy,size:16,title:t("watch.copy"),onclick:move |_|{
+                            if let Some(frame)=capture.borrow().clone(){
+                                spawn(async move{
+                                    let ok=tokio::task::spawn_blocking(move || arboard::Clipboard::new().and_then(|mut cb|cb.set_image(arboard::ImageData{width:frame.width as usize,height:frame.height as usize,bytes:frame.rgba()})).is_ok()).await.unwrap_or(false);
+                                    state.toast(t(if ok{"watch.copied"}else{"watch.error"}),!ok);
+                                });
+                            }
+                        }}
+                    }
                     // The sound of someone else's stream (one's own isn't played).
                     if Some(feed_owner.as_str()) != own_identity.as_deref() {
                         super::streams::Controls{sid:controls} StreamVolume { identity: feed_owner.clone() }
                     }
-                    if showing && !paused{FullscreenButton { sid: full_sid }}
+                    if showing && !paused{FullscreenButton { sid: full_sid }}}
                 }
             }
             // While zoomed: the whole picture with a frame for the shown part,
@@ -1257,7 +1298,7 @@ pub(super) fn QualityControls(#[props(default)] draft: Option<Signal<crate::sett
     }
 }
 
-fn pause(c: &CallState, value: bool) {
+pub(super) fn pause(c: &CallState, value: bool) {
     if let Some(audio) = c.share_audio.borrow().as_ref() {
         audio.paused.store(value, std::sync::atomic::Ordering::Release);
     }
@@ -1351,6 +1392,8 @@ pub(super) fn StreamQuality() -> Element {
                                 s.video.screen_hint=v.screen_hint;
                                 s.video.screen_codec=v.screen_codec;
                                 s.video.screen_kbps=v.screen_kbps;
+                                #[cfg(windows)]
+                                if share.source.kind==SourceKind::Window && s.video.remember_profile && let Some(app)=sivryn_media::pip::app_name(share.source.id){s.share_profiles.insert(app,s.video.clone());}
                             });
                         }
                         state.modal.set(None);
@@ -1383,7 +1426,25 @@ pub fn ScreenPicker() -> Element {
         }
         let Some(c) = state.call.cloned() else { return };
         let Some(room) = c.call.borrow().as_ref().map(|vc| vc.room.clone()) else { return };
-        let video = state.settings.peek().video.clone();
+        let mut video = state.settings.peek().video.clone();
+        #[cfg(windows)]
+        let app = (source.kind == SourceKind::Window).then(|| sivryn_media::pip::app_name(source.id)).flatten();
+        #[cfg(not(windows))]
+        let app: Option<String> = None;
+        if let Some(app) = app
+            && video.remember_profile
+        {
+            if let Some(old) = state.settings.peek().share_profiles.get(&app) {
+                video.screen_resolution = old.screen_resolution;
+                video.screen_fps = old.screen_fps;
+                video.screen_kbps = old.screen_kbps;
+                video.screen_hint = old.screen_hint;
+                video.screen_codec = old.screen_codec;
+            }
+            state.update_settings(|s| {
+                s.share_profiles.insert(app, video.clone());
+            });
+        }
         let limits = video.screen_limits(&c.join.screen_share);
         let engine = services.engine.clone();
         starting.set(true);
@@ -1408,8 +1469,19 @@ pub fn ScreenPicker() -> Element {
                 starting.set(false);
                 return;
             }
-            let result =
-                ScreenShare::start(room.clone(), &source, &limits, video.screen_hint, video.screen_codec).await;
+            let result = ScreenShare::start_with(
+                room.clone(),
+                &source,
+                &limits,
+                video.screen_hint,
+                video.screen_codec,
+                sivryn_media::screen::CaptureOptions {
+                    hide_cursor: !video.cursor,
+                    crop: video.crop,
+                    adaptive: video.adaptive,
+                },
+            )
+            .await;
             match result {
                 Ok(share) => {
                     if !state.call.peek().as_ref().is_some_and(|active| Rc::ptr_eq(&active.call, &c.call)) {
@@ -1479,6 +1551,12 @@ pub fn ScreenPicker() -> Element {
                             }
                         }
                     });
+                    if source.kind == SourceKind::Window {
+                        let mut recent = state.recent_shares.write();
+                        recent.retain(|(id, _)| *id != source.id);
+                        recent.insert(0, (source.id, window_process(source.id)));
+                        recent.truncate(2);
+                    }
                     engine.play(Sound::ShareStart);
                     starting.set(false);
                     state.modal.set(None);
@@ -1494,6 +1572,15 @@ pub fn ScreenPicker() -> Element {
         });
     });
 
+    let choices = sources.clone();
+    use_effect(move || {
+        let switch = state.switch_source.write().take();
+        if let Some(id) = switch
+            && let Some(source) = choices.iter().find(|s| s.kind == SourceKind::Window && s.id == id)
+        {
+            pick.call(source.clone());
+        }
+    });
     let windows_tab = video.share_windows_tab;
     let kind = if windows_tab { SourceKind::Window } else { SourceKind::Screen };
     let shown: Vec<ScreenSource> = sources.iter().filter(|s| s.kind == kind).cloned().collect();
@@ -1553,6 +1640,21 @@ pub fn ScreenPicker() -> Element {
                 }
                 div { class: "share-options",
                     QualityControls{}
+                    div{class:"inbox-tabs",
+                        Toggle{on:video.cursor,onchange:move|v|state.update_settings(|s|s.video.cursor=v)} span{{t("share.pointer")}}
+                        Toggle{on:video.adaptive,onchange:move|v|state.update_settings(|s|s.video.adaptive=v)} span{"data-tooltip":t("share.simulcast"),"Simulcast"}
+                        Toggle{on:video.privacy,onchange:move|v|state.update_settings(|s|s.video.privacy=v)} span{{t("share.privacy")}}
+                        Toggle{on:video.remember_profile,onchange:move|v|state.update_settings(|s|s.video.remember_profile=v)} span{{t("share.profiles")}}
+                    }
+                    div{class:"inbox-tabs",
+                        span{{t("share.crop")}}
+                        for (i,arrow) in ["←","↑","→","↓"].into_iter().enumerate(){
+                            button{class:"button ghost",onclick:move |_|state.update_settings(|s|s.video.crop[i]=s.video.crop[i].saturating_sub(5)),"−"}
+                            span{"{arrow} {video.crop[i]}%"}
+                            button{class:"button ghost",onclick:move |_|state.update_settings(|s|s.video.crop[i]=(s.video.crop[i]+5).min(45)),"+"}
+                        }
+                    }
+                    if windows_tab{span{class:"hint",{t("share.hotkey")}}}
                     div { class: "share-option inline",
                         Toggle { on: video.screen_audio, onchange: move |v| state.update_settings(|s| s.video.screen_audio = v) }
                         span { {t("share.audio")} }
@@ -1887,7 +1989,7 @@ mod tests {
         assert_eq!(step_zoom(2.0, -1.0), 1.5);
         assert_eq!(step_zoom(1.0, -1.0), 1.0);
         // At 2× the shown half can't move past the edges.
-        let view = View { sharpness: 50, zoom: 2.0, centre: (0.95, 0.1) };
+        let view = View { native: false, sharpness: 50, zoom: 2.0, centre: (0.95, 0.1) };
         assert_eq!(view.bounds(), ((0.5, 0.0), (1.0, 0.5)));
     }
 }

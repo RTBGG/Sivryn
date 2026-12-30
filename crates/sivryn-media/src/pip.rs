@@ -45,6 +45,7 @@ impl Player {
                 return;
             }
             let mut first = true;
+            let mut converted = None;
             while !c.stop.load(Ordering::Acquire) {
                 if frames.has_changed().is_err() {
                     break;
@@ -53,14 +54,17 @@ impl Player {
                     let snapshot = frames.borrow_and_update();
                     (snapshot.has_changed(), snapshot.clone())
                 };
+                if changed || first {
+                    converted = frame.as_ref().filter(|f| f.packed_i420).map(|f| f.rgba().into_owned());
+                }
                 let (data, w, h) = frame
                     .as_ref()
                     .filter(|f| {
                         f.width <= 16384
                             && f.height <= 16384
-                            && f.data.len() == f.width as usize * f.height as usize * 4
+                            && converted.as_deref().unwrap_or(&f.data).len() == f.width as usize * f.height as usize * 4
                     })
-                    .map(|f| (f.data.as_ptr(), f.width as i32, f.height as i32))
+                    .map(|f| (converted.as_deref().unwrap_or(&f.data).as_ptr(), f.width as i32, f.height as i32))
                     .unwrap_or((std::ptr::null(), 0, 0));
                 let sync = c.incoming.swap(-1, Ordering::AcqRel);
                 if sync >= 0 {
@@ -101,4 +105,50 @@ impl Drop for Player {
 #[test]
 fn native_player_controls() {
     assert!(unsafe { sivryn_pip_probe() });
+}
+
+unsafe extern "C" {
+    fn sivryn_overlay(window: *mut c_void, text: *const u16, corner: i32, scale: i32, alpha: i32) -> *mut c_void;
+    fn sivryn_minimized(id: u64) -> bool;
+    fn sivryn_app(id: u64, out: *mut u16) -> bool;
+}
+pub fn minimized(id: u64) -> bool {
+    unsafe { sivryn_minimized(id) }
+}
+pub fn app_name(id: u64) -> Option<String> {
+    let mut name = [0u16; 260];
+    if !unsafe { sivryn_app(id, name.as_mut_ptr()) } {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&name[..name.iter().position(|v| *v == 0)?]).to_lowercase())
+}
+#[derive(Default)]
+pub struct Overlay(*mut c_void);
+impl Overlay {
+    pub fn show(&mut self, text: &str, corner: u8, scale: u8, alpha: u8) {
+        let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+        // The window and the thread-affine handle stay on the main event loop.
+        self.0 = unsafe {
+            sivryn_overlay(
+                self.0,
+                wide.as_ptr(),
+                corner.into(),
+                scale.clamp(70, 175).into(),
+                alpha.clamp(20, 100).into(),
+            )
+        };
+    }
+}
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.show("", 0, 0, 0);
+    }
+}
+#[test]
+fn overlay_lifetime() {
+    let mut p = Overlay::default();
+    p.show("+Alice", 0, 100, 75);
+    assert!(!p.0.is_null());
+    p.show("", 0, 0, 0);
+    assert!(p.0.is_null());
 }

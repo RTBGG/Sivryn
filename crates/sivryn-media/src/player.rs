@@ -289,7 +289,7 @@ mod imp {
                 d[3] = 255;
             }
         }
-        Some(RgbaFrame { width, height, data })
+        Some(RgbaFrame { packed_i420: false, width, height, data })
     }
 
     /// Float samples in the file's format to interleaved 48 kHz stereo.

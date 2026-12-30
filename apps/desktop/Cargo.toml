@@ -22,7 +22,7 @@ anyrender = "0.6"
 emojis = "0.9"
 unicode-segmentation = "1.14"
 tokio.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 futures.workspace = true
 tracing.workspace = true

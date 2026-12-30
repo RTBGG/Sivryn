@@ -10,6 +10,12 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
+// Native chat tests and the shader readback test create separate WGPU
+// instances. Overlapping creation and teardown can crash the Windows
+// Vulkan loader. Production uses a single UI renderer.
+#[cfg(test)]
+pub(crate) static RENDERER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Probe(DioxusNativeWindowRenderer);
 
 impl ApplicationHandler for Probe {

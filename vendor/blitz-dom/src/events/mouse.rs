@@ -38,6 +38,7 @@ pub(crate) fn handle_mousemove(
                 .extend_selection_to_point(local_x as f32, local_y as f32);
             crate::caret::reset();
         }
+        crate::input_editing::selection_changed(doc,input);
         return true;
     }
 

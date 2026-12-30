@@ -15,12 +15,39 @@ use livekit::webrtc::video_frame::VideoFormatType;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use tokio::sync::watch;
 
-/// One decoded frame, tightly packed RGBA8 (ready for a GPU texture upload).
+/// One decoded frame. Even-sized remote screens keep I420 until the final GPU draw.
 #[derive(Clone)]
 pub struct RgbaFrame {
+    pub packed_i420: bool,
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+}
+
+impl RgbaFrame {
+    /// CPU consumers such as PiP and explicit clipboard captures need RGB.
+    pub fn rgba(&self) -> std::borrow::Cow<'_, [u8]> {
+        if !self.packed_i420 {
+            return std::borrow::Cow::Borrowed(&self.data);
+        }
+        let (w, h) = (self.width, self.height);
+        let mut out = vec![0; w as usize * h as usize * 4];
+        let (y, uv) = self.data.split_at(w as usize * h as usize);
+        let (u, v) = uv.split_at(uv.len() / 2);
+        livekit::webrtc::native::yuv_helper::i420_to_abgr(
+            y,
+            w,
+            u,
+            w / 2,
+            v,
+            w / 2,
+            &mut out,
+            w * 4,
+            w as i32,
+            h as i32,
+        );
+        std::borrow::Cow::Owned(out)
+    }
 }
 
 /// Keep the returned watch value for reuse only when no renderer still
@@ -35,15 +62,27 @@ impl Pixels {
         height: u32,
         fill: impl FnOnce(&mut [u8]),
     ) {
+        self.write(tx, width, height, false, fill);
+    }
+    fn write(
+        &mut self,
+        tx: &watch::Sender<Option<Arc<RgbaFrame>>>,
+        width: u32,
+        height: u32,
+        packed: bool,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
         let mut frame = self
             .0
             .take()
             .filter(|v| Arc::strong_count(v) == 1 && Arc::weak_count(v) == 0)
-            .unwrap_or_else(|| Arc::new(RgbaFrame { width, height, data: Vec::new() }));
+            .unwrap_or_else(|| Arc::new(RgbaFrame { packed_i420: false, width, height, data: Vec::new() }));
         let dst = Arc::make_mut(&mut frame);
         dst.width = width;
         dst.height = height;
-        dst.data.resize(width as usize * height as usize * 4, 0);
+        dst.packed_i420 = packed;
+        let area = width as usize * height as usize;
+        dst.data.resize(if packed { area * 3 / 2 } else { area * 4 }, 0);
         fill(&mut dst.data);
         self.0 = tx.send_replace(Some(frame));
     }
@@ -176,7 +215,30 @@ pub(crate) fn spawn_feed(
                 tracing::info!(%track_sid_log, width, height, "first remote video frame decoded");
                 logged_first = true;
             }
-            if height > max_h {
+            if source == TrackSource::Screenshare
+                && width.is_multiple_of(2)
+                && height.is_multiple_of(2)
+                && height <= max_h
+                && width >= 2
+                && (2..=4096).contains(&height)
+            {
+                let src = frame.buffer.to_i420();
+                let (y, u, v) = src.data();
+                let (sy, su, sv) = src.strides();
+                pixels.write(&tx, width, height, true, |out| {
+                    let mut offset = 0;
+                    for (data, stride, w, h) in
+                        [(y, sy, width, height), (u, su, width / 2, height / 2), (v, sv, width / 2, height / 2)]
+                    {
+                        for row in 0..h {
+                            let i = (row * stride) as usize;
+                            let end = offset + w as usize;
+                            out[offset..end].copy_from_slice(&data[i..i + w as usize]);
+                            offset = end;
+                        }
+                    }
+                });
+            } else if height > max_h {
                 let target = ((width as u64 * max_h as u64 / height as u64) as u32 & !1).max(2);
                 let scaled = frame.buffer.to_i420().scale(target as i32, max_h as i32);
                 pixels.publish(&tx, target, max_h, |data| {

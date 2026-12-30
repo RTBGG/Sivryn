@@ -9,6 +9,7 @@ on:
     tags: ["v*"]
 
 permissions:
+  actions: read
   contents: write
   packages: write
 
@@ -16,14 +17,68 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tested:
+    name: Verify main CI for the exact tagged commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.select.outputs.run }}
+      reuse: ${{ steps.select.outputs.reuse }}
+    steps:
+      - name: Wait for push CI and select its artifact
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          for attempt in {1..240}; do
+            result=$(gh api "$api/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA" \
+              --jq '.workflow_runs | max_by(.id) | [.id, .status, .conclusion] | @tsv')
+            read -r run status conclusion <<< "$result"
+            if [[ "$status" == completed ]]; then
+              [[ "$conclusion" == success ]] || { echo "::error::CI run $run concluded $conclusion"; exit 1; }
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              count=$(gh api "$api/runs/$run/artifacts" --jq "[.artifacts[] | select(.name == \"windows-$GITHUB_SHA\" and .expired == false)] | length")
+              if [[ "$count" == 1 ]]; then echo "reuse=true" >> "$GITHUB_OUTPUT"; fi
+              exit 0
+            fi
+            if [[ -z "$run" && "$attempt" -ge 10 ]]; then
+              echo "::error::No push CI on main for $GITHUB_SHA"; exit 1
+            fi
+            sleep 20
+          done
+          exit 1
+
   desktop:
+    needs: [tested, server-image]
     name: Windows desktop client
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Reuse the tested revision
+        if: needs.tested.outputs.reuse == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ needs.tested.outputs.run }}
+        run: |
+          gh run download "$RUN" -n "windows-$GITHUB_SHA" -D target/release
+          cd target/release
+          test "$(cat source.sha)" = "$GITHUB_SHA"
+          test "$(sha256sum sivryn-desktop.exe)" = "$(cat build.sha256)"
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.tested.outputs.reuse != 'true'
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p sivryn-desktop
+        if: needs.tested.outputs.reuse != 'true'
+        with:
+          shared-key: windows-release-v1
+          save-if: 'false'
+      - if: needs.tested.outputs.reuse != 'true'
+        run: cargo build --release --locked --timings -p sivryn-desktop
 
       # The tag's section of CHANGELOG.md: notes for the release and the update.
       - name: Release notes
@@ -70,6 +125,7 @@ jobs:
             --icon apps/desktop/assets/icons/sivryn.ico --channel win --outputDir releases \
             $( [[ -s release-notes.md ]] && echo --releaseNotes release-notes.md )
           # Sign the feed: the client ignores feeds without a valid signature.
+          trap 'rm -f signing-key.pem' EXIT
           printf '%s\n' "$UPDATE_SIGNING_KEY" > signing-key.pem
           openssl pkeyutl -sign -rawin -inkey signing-key.pem \
             -in releases/releases.win.json -out releases/releases.win.json.sig
@@ -81,6 +137,13 @@ jobs:
             fi
           done
           ls -l dist
+
+      - name: Verify update signature, packages and standalone checksum
+        shell: bash
+        run: |
+          python .github/verify-update.py dist "$GITHUB_REF_NAME"
+          cd dist
+          sha256sum --check SHA256SUMS.txt
 
       - name: Publish to GitHub release
         shell: bash
@@ -98,14 +161,16 @@ jobs:
             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
               flags+=(--prerelease)
             fi
-            gh release create "$GITHUB_REF_NAME" --verify-tag "${notes[@]}" \
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag "${notes[@]}" \
               --title "Sivryn $GITHUB_REF_NAME" "${flags[@]}"
           elif [[ -s release-notes.md ]]; then
             gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md
           fi
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false
 
   server-image:
+    needs: tested
     name: Server image (GHCR)
     runs-on: ubuntu-latest
     steps:
@@ -138,5 +203,4 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.licenses=AGPL-3.0-or-later
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=sivryn-server

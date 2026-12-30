@@ -138,6 +138,7 @@ async fn run(tx: &mut Tx, rx: &mut Rx, state: AppState) -> anyhow::Result<()> {
         crate::routes::users::announce_presence(&state, user_id).await;
     }
 
+    let session_hash = auth::token_hash(&token);
     let mut last_heartbeat = Instant::now();
     let mut watchdog = interval(Duration::from_secs(5));
 
@@ -151,6 +152,7 @@ async fn run(tx: &mut Tx, rx: &mut Rx, state: AppState) -> anyhow::Result<()> {
                         WsMessage::Text(text) => match serde_json::from_str::<ClientMessage>(text.as_str()) {
                             Ok(ClientMessage::Heartbeat { seq }) => {
                                 last_heartbeat = Instant::now();
+                                sqlx::query("UPDATE sessions SET last_active=now() WHERE token_hash=$1 AND (last_active IS NULL OR last_active<now()-interval '1 minute')").bind(&session_hash).execute(&state.db).await?;
                                 send(tx, &ServerMessage::HeartbeatAck { seq }).await?;
                             }
                             Ok(ClientMessage::Identify { .. }) => break Err(anyhow::anyhow!("already identified")),
@@ -174,6 +176,12 @@ async fn run(tx: &mut Tx, rx: &mut Rx, state: AppState) -> anyhow::Result<()> {
                     Err(RecvError::Closed) => break Ok(()),
                 },
                 _ = watchdog.tick() => {
+                    let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE token_hash=$1 AND expires_at>now())")
+                    .bind(&session_hash).fetch_one(&state.db).await?;
+                    if !valid{
+                        send(tx,&ServerMessage::InvalidSession{reason:"expired or revoked".into()}).await?;
+                        break Ok(());
+                    }
                     if last_heartbeat.elapsed() > HEARTBEAT_TIMEOUT {
                         break Ok(());
                     }

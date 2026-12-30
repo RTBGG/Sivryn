@@ -360,3 +360,18 @@ mod imp {
         format!("Windows {}.{} build {}", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber)
     }
 }
+
+pub static UNCLEAN: AtomicBool = AtomicBool::new(false);
+pub fn start_session() {
+    if let Some(dir) = crate::settings::config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("session.running");
+        UNCLEAN.store(path.exists(), Ordering::Relaxed);
+        let _ = std::fs::write(path, b"1");
+    }
+}
+pub fn clean_exit() {
+    if let Some(dir) = crate::settings::config_dir() {
+        let _ = std::fs::remove_file(dir.join("session.running"));
+    }
+}

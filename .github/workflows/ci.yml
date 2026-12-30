@@ -44,8 +44,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p sivryn-media
-      - run: cargo build -p sivryn-desktop
+        with:
+          shared-key: windows-test-v1
+          save-if: ${{ github.event_name == 'push' }}
+      - run: cargo test --locked -p sivryn-media
+      - run: cargo build --locked -p sivryn-desktop
       - run: cargo test -p sivryn-desktop --locked
 
   docker:
@@ -59,3 +62,35 @@ jobs:
           context: .
           file: deploy/Dockerfile
           push: false
+          cache-from: type=gha,scope=sivryn-server
+          cache-to: type=gha,scope=sivryn-server,mode=max
+
+  release-build:
+    name: Optimized Windows artifact
+    if: github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release Alpha ')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release-v1
+      - run: cargo build --release --locked --timings -p sivryn-desktop
+      - name: Record input revision and checksum
+        shell: bash
+        run: |
+          cd target/release
+          printf '%s\n' "$GITHUB_SHA" > source.sha
+          sha256sum sivryn-desktop.exe > build.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-${{ github.sha }}
+          path: |
+            target/release/sivryn-desktop.exe
+            target/release/source.sha
+            target/release/build.sha256
+          retention-days: 3
+          compression-level: 1
+          if-no-files-found: error

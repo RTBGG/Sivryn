@@ -104,6 +104,8 @@ pub enum Event {
     GuildOrderChanged,
     /// `status: None` means offline (or invisible).
     PresenceUpdate {
+        #[serde(default)]
+        activity: Option<crate::api::Activity>,
         user_id: UserId,
         status: Option<UserStatus>,
     },
@@ -167,7 +169,7 @@ mod tests {
 
     #[test]
     fn event_round_trip() {
-        let ev = Event::PresenceUpdate { user_id: UserId::new(), status: Some(UserStatus::Idle) };
+        let ev = Event::PresenceUpdate { activity: None, user_id: UserId::new(), status: Some(UserStatus::Idle) };
         let json = serde_json::to_string(&ServerMessage::Event(ev)).unwrap();
         assert!(json.contains(r#""op":"event""#));
         assert!(json.contains(r#""t":"presence_update""#));

@@ -44,6 +44,12 @@ pub struct AudioConfig {
     pub ptt_release_ms: u32,
     /// Join/leave/mute sounds.
     pub sounds: bool,
+    pub voice_gain: f32,
+    pub stream_gain: f32,
+    pub effects_gain: f32,
+    pub media_gain: f32,
+    pub duck: bool,
+    pub balance: bool,
 }
 
 impl Default for AudioConfig {
@@ -61,6 +67,12 @@ impl Default for AudioConfig {
             sensitivity_db: -50.0,
             ptt_release_ms: 200,
             sounds: true,
+            voice_gain: 1.,
+            stream_gain: 1.,
+            effects_gain: 1.,
+            media_gain: 1.,
+            duck: false,
+            balance: false,
         }
     }
 }

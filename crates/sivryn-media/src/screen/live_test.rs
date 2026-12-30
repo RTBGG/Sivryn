@@ -110,7 +110,7 @@ async fn check_receiver_modes(room: &Room) {
             tokio::time::timeout(Duration::from_secs(6), feed.frames.changed()).await.unwrap().unwrap();
             let frame = feed.frames.borrow();
             let frame = frame.as_ref().unwrap();
-            assert!(frame.data.len() == frame.width as usize * frame.height as usize * 4);
+            assert!(frame.rgba().len() == frame.width as usize * frame.height as usize * 4);
             if view == Viewport::Tile {
                 assert!(frame.height <= 360);
             }
@@ -152,6 +152,10 @@ async fn live_codec_change_and_measured_streams() {
         return;
     }
     let instance = std::env::var("SIVRYN_TEST_INSTANCE").unwrap();
+    let expected = std::env::var("SIVRYN_TEST_DECODER").unwrap_or_default();
+    if expected == "software" {
+        crate::codec::hardware_decode(false);
+    }
     sivryn_client_core::install_crypto_provider();
     tokio::time::timeout(Duration::from_secs(110), async {
         let (room, remote) = encrypted_pair(&instance).await;
@@ -176,6 +180,7 @@ async fn live_codec_change_and_measured_streams() {
         let stop = Arc::new(AtomicBool::new(false));
         let (source, mut output) = Output::channel();
         let mut publisher = Publisher {
+            adaptive: false,
             preferred: None,
             room: room.clone(),
             video_source: source.clone(),
@@ -319,11 +324,45 @@ async fn live_codec_change_and_measured_streams() {
                         continue;
                     }
                     assert!(sent.encrypted && received.encrypted);
-                    if codec == "AV1" || advertised == "quality" {
+                    if matches!(codec, "AV1" | "H264") {
                         check_decoded_screen(&remote).await;
                         check_decoded_audio(&remote).await;
                     }
                     println!("confirmed {codec}, {current:?}, {:?}, {:?}", sent.screens, received.screens);
+                    if !expected.is_empty() && matches!(codec, "AV1" | "H264") {
+                        let decoded = received.screens.iter().find(|s| s.codec == codec).unwrap();
+                        let gpu = decoded.decoder.starts_with("D3D11") || decoded.decoder.contains("NVDEC");
+                        assert_eq!(
+                            gpu,
+                            matches!(expected.as_str(), "hardware" | "handoff"),
+                            "{} {}",
+                            codec,
+                            decoded.decoder
+                        );
+                        if expected == "handoff" && decoded.height == 1440 {
+                            crate::codec::hardware_decode(false);
+                            tokio::time::timeout(Duration::from_secs(12), async {
+                                loop {
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    let sample = rx.sample(&remote).await.unwrap();
+                                    assert!(sample.encrypted);
+                                    if let Some(software) = sample.screens.iter().find(|s| {
+                                        s.codec == codec
+                                            && !s.decoder.is_empty()
+                                            && !s.decoder.starts_with("D3D11")
+                                            && s.fps > 0.0
+                                    }) {
+                                        check_decoded_screen(&remote).await;
+                                        println!("handoff {codec} {}", software.decoder);
+                                        break;
+                                    }
+                                }
+                            })
+                            .await
+                            .expect("failed live decoder switch");
+                            crate::codec::hardware_decode(true);
+                        }
+                    }
                     break;
                 }
                 assert!(attempt < 24, "missing real {codec} measurements");
@@ -348,7 +387,7 @@ async fn live_codec_change_and_measured_streams() {
     .expect("LiveKit media loop");
 }
 
-/// Optional loopback benchmark. Force software H.264 even on NVENC hosts.
+/// Optional loopback benchmark. Software by default, opt in to GPU layers.
 /// A scrolling textured strip creates sustained demand without capturing
 /// the user's desktop. Throughput is measured, not fixed by the test.
 #[tokio::test]
@@ -362,6 +401,7 @@ async fn live_1440p_motion() {
     let limits = ScreenShareLimits { max_fps: 30, ..Default::default() };
     let (source, mut output) = Output::channel();
     let publisher = Publisher {
+        adaptive: true,
         preferred: None,
         room: room.clone(),
         video_source: source,
@@ -370,7 +410,11 @@ async fn live_1440p_motion() {
         stop: Arc::default(),
         budget: Arc::new(AtomicU32::new(100)),
     };
-    let codec = CodecChoice { codec: VideoCodec::H264, hardware: false, direct: None };
+    let hardware = std::env::var("SIVRYN_TEST_SIMULCAST").as_deref() == Ok("1");
+    if hardware {
+        assert!(Capabilities::local().direct(VideoCodec::H264).is_some());
+    }
+    let codec = CodecChoice { codec: VideoCodec::H264, hardware, direct: None };
     let sid = publisher.publish(codec).await.unwrap();
     let frames = tokio::spawn(async move {
         let start = Instant::now();
@@ -382,7 +426,7 @@ async fn live_1440p_motion() {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             *v = (seed >> 24) as u8;
         }
-        for i in 0..660 {
+        for i in 0..1800 {
             tick.tick().await;
             let mut pixels = I420Buffer::new(2560, 1440);
             let (y, u, v) = pixels.data_mut();
@@ -399,6 +443,7 @@ async fn live_1440p_motion() {
     let mut rx = Sampler::default();
     let mut peak = 0f64;
     let mut target_peak = 0f64;
+    let mut layers = 0;
     for _ in 0..16 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let sent = tx.sample(&room).await.unwrap();
@@ -407,11 +452,43 @@ async fn live_1440p_motion() {
             "motion send {:?}, receive {:?}, available {:?}",
             sent.screens, received.screens, sent.available_outgoing_bps
         );
+        assert!(sent.encrypted && received.encrypted);
+        if let Some(s) = sent.screens.first() {
+            layers = layers.max(s.encoder.matches("NVIDIA NVENC").count() + s.encoder.matches("AMD AMF").count());
+        }
         if let Some(bps) = sent.screens.first().and_then(|s| s.target_bps) {
             target_peak = target_peak.max(bps);
         }
         if let Some(bps) = received.screens.first().filter(|s| s.height == 1440).and_then(|s| s.bps) {
             peak = peak.max(bps);
+        }
+    }
+    if hardware {
+        let publication = remote
+            .remote_participants()
+            .values()
+            .flat_map(|p| p.track_publications().into_values())
+            .find(|p| p.source() == TrackSource::Screenshare)
+            .unwrap();
+        assert_eq!(publication.encryption_type(), livekit::e2ee::EncryptionType::Gcm);
+        println!("simulcast {} {:?}", publication.simulcasted(), publication.dimension());
+        for h in [360, 720, 1440] {
+            publication.update_video_dimensions(livekit::track::TrackDimension(h * 16 / 9, h));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let received = rx.sample(&remote).await.unwrap();
+                    assert!(received.encrypted);
+                    if let Some(s) = received.screens.first() {
+                        println!("select {h}: {} {} {}", s.height, s.fps, s.decoder);
+                        if s.height == h && s.fps > 0. && s.bps.is_some_and(|b| b > 0.) {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("simulcast layer selection");
         }
     }
     frames.abort();
@@ -420,6 +497,9 @@ async fn live_1440p_motion() {
     room.close().await.unwrap();
     println!("1440p receive peak {peak:.0}, encoder target peak {target_peak:.0}");
     assert!(peak > 0. && target_peak > 0.);
+    if hardware {
+        assert_eq!(layers, if std::env::var_os("SIVRYN_TEST_LAYER_FAILURE").is_some() { 2 } else { 3 });
+    }
 }
 
 #[tokio::test]
@@ -498,4 +578,17 @@ async fn two_encrypted_screens_keep_independent_demand() {
     })
     .await
     .expect("two encrypted screen shares");
+}
+
+#[tokio::test]
+async fn isolated_preflight_reports_only_transport() {
+    if std::env::var("SIVRYN_TEST_LIVEKIT").as_deref() != Ok("1") {
+        return;
+    }
+    sivryn_client_core::install_crypto_provider();
+    let api = client(&std::env::var("SIVRYN_TEST_INSTANCE").unwrap()).await;
+    let (url, token) = api.voice_probe().await.unwrap();
+    let path = crate::stats::probe(&url, &token, vec![42; 32]).await.unwrap();
+    assert!(matches!(path.as_str(), "UDP" | "TCP" | "TURN · TCP" | "TURN · UDP" | "TURN · TLS"));
+    println!("ICE {path}");
 }

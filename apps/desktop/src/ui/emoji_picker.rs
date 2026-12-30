@@ -83,6 +83,11 @@ pub fn open_for_composer(mut state: AppState, channel: ChannelId) {
 }
 
 fn choose(mut state: AppState, target: PickerTarget, emoji: &str) {
+    super::comfort::change(state, |m| {
+        m.recent_emoji.retain(|v| v != emoji);
+        m.recent_emoji.insert(0, emoji.into());
+        m.recent_emoji.truncate(16);
+    });
     match target {
         PickerTarget::React(channel, message) => {
             state.picker.set(None);
@@ -103,23 +108,51 @@ pub fn EmojiPicker() -> Element {
     let mut state = use_context::<AppState>();
     let mut query = use_signal(String::new);
     let mut group = use_signal(|| GROUPS[0].0);
+    let mut stickers = use_signal(|| false);
     let Some(target) = *state.picker.read() else { return rsx! {} };
 
     let channel = match target {
         PickerTarget::Composer(c) | PickerTarget::React(c, _) => c,
     };
+    let star = move |e: MouseEvent, glyph: &str| {
+        if super::menu::right_click(&e).is_some() {
+            super::comfort::change(state, |m| {
+                if let Some(i) = m.favorite_emoji.iter().position(|v| v == glyph) {
+                    m.favorite_emoji.remove(i);
+                } else {
+                    m.favorite_emoji.insert(0, glyph.to_owned());
+                    m.favorite_emoji.truncate(16);
+                }
+            });
+        }
+    };
+    let marks = state.markers.read();
+    let mut quick = Vec::new();
+    for glyph in marks.favorite_emoji.iter().chain(&marks.recent_emoji).map(String::as_str).chain(emoji::QUICK) {
+        if !quick.contains(&glyph) && !glyph.starts_with(':') {
+            quick.push(glyph);
+        }
+    }
     let q = query.read().clone();
     let needle = q.trim().trim_matches(':').to_lowercase();
     let custom = super::custom_emoji::available(state, channel)
         .into_iter()
-        .filter(|e| e.name.contains(&needle))
+        .filter(|e| e.name.contains(&needle) && e.name.starts_with("sticker_") == *stickers.read())
         .collect::<Vec<_>>();
-    let results: Vec<emoji::Emoji> =
-        if q.trim().is_empty() { emoji::in_group(*group.read()).collect() } else { emoji::search(&q) };
+    let results: Vec<emoji::Emoji> = if *stickers.read() {
+        vec![]
+    } else if q.trim().is_empty() {
+        emoji::in_group(*group.read()).collect()
+    } else {
+        emoji::search(&q)
+    };
 
     rsx! {
         div { class: "menu-backdrop", onmousedown: move |_| state.picker.set(None) }
         div { class: "emoji-picker", onmousedown: move |e| e.stop_propagation(),
+            div{class:"inbox-tabs",button{class:if !*stickers.read(){"button primary"}else{"button"},onclick:move |_|stickers.set(false),"Emoji"}button{class:if *stickers.read(){"button primary"}else{"button"},onclick:move |_|stickers.set(true),"Sticker"}
+                if let PickerTarget::Composer(ch)=target{button{class:"button",onclick:move |_|{state.picker.set(None);state.modal.set(Some(super::Modal::Gifs(ch)));},"GIF"}}
+            }
             div { class: "emoji-search",
                 Svg { icon: Icon::Search, size: 16 }
                 input {
@@ -136,9 +169,10 @@ pub fn EmojiPicker() -> Element {
             }
             if q.trim().is_empty() {
                 div { class: "emoji-quick",
-                    for e in emoji::QUICK {
-                        div { key: "{e}", class: "emoji-cell emoji", "data-tooltip": emoji::label(e),
-                            onclick: move |_| choose(state, target, e), "{e}"
+                    for glyph in quick.into_iter().take(8).map(String::from) {
+                        div { key: "{glyph}", class: if marks.favorite_emoji.contains(&glyph){"emoji-cell emoji starred"}else{"emoji-cell emoji"}, "data-tooltip": format!("{} · {}",emoji::label(&glyph),t("emoji.star")),
+                            onmousedown:{let g=glyph.clone();move |e|star(e,&g)},
+                            onclick:{let g=glyph.clone();move |_| choose(state, target, &g)}, "{glyph}"
                         }
                     }
                 }
@@ -148,9 +182,9 @@ pub fn EmojiPicker() -> Element {
                     div { class: "muted emoji-empty", {t("emoji.none")} }
                 }
                 for e in custom {
-                    div{key:"{e.file_id}",class:"emoji-cell","data-tooltip":":{e.name}:",
+                    div{key:"{e.file_id}",class:if *stickers.read(){"sticker-cell"}else{"emoji-cell"},"data-tooltip":":{e.name}:",
                         onclick:move |_|choose(state,target,&format!(":{}:",e.name)),
-                        super::custom_emoji::Glyph{file:e.file_id,size:28}
+                        super::custom_emoji::Glyph{file:e.file_id,size:if *stickers.read(){80}else{28}}
                     }
                 }
                 for e in results {
@@ -158,7 +192,7 @@ pub fn EmojiPicker() -> Element {
                         key: "{e.emoji}",
                         class: "emoji-cell emoji",
                         "data-tooltip": emoji::label(e.emoji),
-                        onclick: move |_| choose(state, target, e.emoji),
+                        onmousedown:move |event|star(event,e.emoji),onclick: move |_| choose(state, target, e.emoji),
                         "{e.emoji}"
                     }
                 }

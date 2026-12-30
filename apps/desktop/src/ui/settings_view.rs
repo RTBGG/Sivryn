@@ -261,6 +261,7 @@ fn AccountPage() -> Element {
             Svg { icon: Icon::ShieldCheck, size: 18 }
             span { {t("settings.device_hint")} }
         }
+        super::security::ActivityEditor{} super::security::Devices{}
         button {
             class: "button danger",
             onclick: move |_| {
@@ -364,13 +365,35 @@ fn VoicePage() -> Element {
     let services = use_context::<Services>();
     use_context_provider(|| services.engine.clone());
     let state = use_context::<AppState>();
-    let inputs = use_hook(input_devices);
-    let outputs = use_hook(output_devices);
+    let mut devices = use_signal(|| (input_devices(), output_devices(), false));
+    let engine = services.engine.clone();
+    use_future(move || {
+        let e = engine.clone();
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if let Ok((i, o)) = tokio::task::spawn_blocking(|| (input_devices(), output_devices())).await {
+                    let next = (i, o, e.input_missing());
+                    if *devices.peek() != next {
+                        devices.set(next)
+                    }
+                }
+            }
+        }
+    });
+    let snapshot = devices.read();
+    let (inputs, outputs, missing) = &*snapshot;
     let audio = state.settings.read().audio.clone();
     let level = use_signal(|| -100.0f32);
     let mut input_options = vec![opt("", t("settings.system_default"))];
+    if cfg!(windows) {
+        input_options.push(opt("communications", t("mix.comms")));
+    }
     input_options.extend(inputs.iter().map(|d| opt(d.id.clone(), d.name.clone())));
     let mut output_options = vec![opt("", t("settings.system_default"))];
+    if cfg!(windows) {
+        output_options.push(opt("communications", t("mix.comms")));
+    }
     output_options.extend(outputs.iter().map(|d| opt(d.id.clone(), d.name.clone())));
 
     let ns = match audio.noise_suppression {
@@ -389,6 +412,8 @@ fn VoicePage() -> Element {
     let ptt_key = state.settings.read().keybinds.push_to_talk;
     rsx! {
         h1 { class: "section-title", {t("settings.voice")} }
+        if audio.output_device.as_ref().is_some_and(|id|id!="communications" && !outputs.iter().any(|d|&d.id==id)){p{class:"mic-warning",{t("mix.output_missing")}}}
+        if *missing || audio.input_device.as_ref().is_some_and(|id|id!="communications" && !inputs.iter().any(|d|&d.id==id)){p{class:"mic-warning",{t("mix.missing")}}}
         div { class: "two-col",
             Field { label: t("voice.input_device").to_string(),
                 Select {
@@ -515,6 +540,9 @@ fn VideoPage() -> Element {
             h1 { class: "section-title", {t("settings.video")} }
             if !media_foundation_available() {
                 div { class: "callout warning", Svg { icon: Icon::Info, size: 18 } span { {t("video.no_mf")} } }
+            }
+            if cfg!(windows){
+                ToggleRow{label:t("video.decode").to_string(),hint:t("video.decode_hint").to_string(),on:video.hardware_decode,onchange:move|v|state.update_settings(|s|s.video.hardware_decode=v)}
             }
             h2 { class: "subsection", {t("video.camera")} }
             div { class: "two-col",
@@ -680,6 +708,19 @@ fn AppearancePage() -> Element {
                 }
             }
         }
+        Field{label:t("look.palette").to_string(),Segmented{value:appearance.palette.clone(),options:vec![opt("","Standard"),opt("AMOLED","AMOLED"),opt("Midnight","Midnight"),opt("Nord","Nord")],onchange:move |v:String|state.update_settings(|s|{if !v.is_empty(){s.appearance.theme=Theme::Dark;}s.appearance.palette=v})}}
+        Field{label:t("look.accent").to_string(),div{class:"inbox-tabs",for color in ["7c6cff","3179d5","07816b","b34d60","b95017","a93f8f"]{button{class:"button",style:"background:#{color};color:white;",onclick:move |_|state.update_settings(|s|s.appearance.accent=color.into()),if appearance.accent==color{"✓"}else{" "}}}button{class:"button",onclick:move |_|state.update_settings(|s|s.appearance.accent.clear()),"Standard"}}}
+        Field{label:format!("{} · {} px",t("look.radius"),appearance.radius),Slider{value:appearance.radius as f32,min:0.,max:22.,steps:22,onchange:move|v:f32|state.update_settings(|s|s.appearance.radius=v.round() as u8)}}
+        Field{label:format!("{} · {} px",t("look.density"),appearance.density),Slider{value:appearance.density as f32,min:0.,max:14.,steps:14,onchange:move|v:f32|state.update_settings(|s|s.appearance.density=v.round() as u8)}}
+        Field{label:format!("{} · {}%",t("look.motion"),appearance.motion),Slider{value:appearance.motion as f32,min:0.,max:200.,steps:8,onchange:move|v:f32|state.update_settings(|s|s.appearance.motion=v.round() as u8)}}
+        ToggleRow{label:t("look.still").to_owned(),hint:t("look.still_hint").to_owned(),on:appearance.still,onchange:move |v|state.update_settings(|s|s.appearance.still=v)}
+        ToggleRow{label:t("look.overlay").to_owned(),hint:t("look.overlay_hint").to_owned(),on:appearance.overlay,onchange:move |v|state.update_settings(|s|s.appearance.overlay=v)}
+        if appearance.overlay{
+            ToggleRow{label:t("look.speakers").to_owned(),hint:String::new(),on:appearance.speaking_only,onchange:move |v|state.update_settings(|s|s.appearance.speaking_only=v)}
+            Field{label:t("look.corner").to_owned(),Segmented{value:appearance.overlay_corner.to_string(),options:vec![opt("0","↖"),opt("1","↗"),opt("2","↙"),opt("3","↘")],onchange:move |v:String|state.update_settings(|s|s.appearance.overlay_corner=v.parse().unwrap_or_default())}}
+            Field{label:format!("{} · {}%",t("look.scale"),appearance.overlay_scale),Slider{value:appearance.overlay_scale as f32,min:70.,max:175.,steps:21,onchange:move|v:f32|state.update_settings(|s|s.appearance.overlay_scale=v.round() as u8)}}
+            Field{label:format!("{} · {}%",t("look.alpha"),appearance.overlay_alpha),Slider{value:appearance.overlay_alpha as f32,min:20.,max:100.,steps:16,onchange:move|v:f32|state.update_settings(|s|s.appearance.overlay_alpha=v.round() as u8)}}
+        }
         Field { label: t("appearance.language").to_string(),
             Segmented {
                 value: language.to_string(),
@@ -788,6 +829,7 @@ fn PrivacyPage() -> Element {
             on: settings.auto_load_klipy,
             onchange: move |v| state.update_settings(|s| s.auto_load_klipy = v),
         }
+        ToggleRow{label:t("format.compress").to_owned(),hint:t("format.compress_hint").to_owned(),on:settings.compress_images,onchange:move |v|state.update_settings(|s|s.compress_images=v)}
         ToggleRow{label:t("privacy.exif").to_owned(),hint:t("privacy.exif_hint").to_owned(),on:settings.remove_exif,onchange:move |v|state.update_settings(|s|s.remove_exif=v)}
         CacheControls{}
         Field { label: t("privacy.blocked").to_string(),
@@ -880,6 +922,7 @@ fn WindowsPage() -> Element {
 
 #[component]
 fn AboutPage() -> Element {
+    let state = use_context::<AppState>();
     let capabilities = use_resource(|| async { tokio::task::spawn_blocking(Capabilities::local).await.ok() });
     let version = use_hook(crate::updater::current_version);
     let yes_no = |b: bool| if b { t("common.yes") } else { t("common.no") };
@@ -923,8 +966,13 @@ fn AboutPage() -> Element {
             div { class: "info-label", "Media Foundation" }
             div { {yes_no(media_foundation_available())} }
         }
+        div {class:"stat-row",
+            span{{t("video.decode")}}
+            span{if state.settings.read().video.hardware_decode{"Auto · D3D11"}else{"Software"}}
+        }
+        p{class:"hint",{t("video.decode_hint")}}
         p { class: "muted", {t("about.encrypted_codecs")} }
-        super::call_stats::Performance{} super::call_stats::Export{}
+        super::call_stats::Performance{} super::call_stats::Export{} super::call_stats::Preflight{}
         p { class: "muted", {t("about.links")} }
         p {
             span { class: "link mono", onclick: move |_| crate::files::open_link("https://github.com/RTBGG/Sivryn"), "github.com/RTBGG/Sivryn" }

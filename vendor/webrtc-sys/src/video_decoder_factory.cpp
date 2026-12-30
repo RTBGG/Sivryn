@@ -40,6 +40,16 @@
 #endif
 
 namespace livekit_ffi {
+// Sivryn keeps the upstream software decoder as a per-stream fallback.
+#ifdef _WIN32
+std::unique_ptr<webrtc::VideoDecoder> WithWindowsDecoder(
+    const webrtc::Environment&, std::unique_ptr<webrtc::VideoDecoder>, bool av1);
+#else
+static std::unique_ptr<webrtc::VideoDecoder> WithWindowsDecoder(
+    const webrtc::Environment&, std::unique_ptr<webrtc::VideoDecoder> decoder, bool) {
+  return decoder;
+}
+#endif
 
 namespace {
 // H264Decoder::IsSupported() only reflects the WEBRTC_USE_H264 build flag;
@@ -170,12 +180,12 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
     return webrtc::VP9Decoder::Create();
   if (absl::EqualsIgnoreCase(format.name, webrtc::kH264CodecName) &&
       internal_h264_decoder_works_)
-    return webrtc::H264Decoder::Create();
+    return WithWindowsDecoder(env, webrtc::H264Decoder::Create(), false);
 
 
 #if defined(RTC_DAV1D_IN_INTERNAL_DECODER_FACTORY)
   if (absl::EqualsIgnoreCase(format.name, webrtc::kAv1CodecName)) {
-    return webrtc::CreateDav1dDecoder();
+    return WithWindowsDecoder(env, webrtc::CreateDav1dDecoder(), true);
   }
 #endif
 

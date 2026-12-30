@@ -22,6 +22,16 @@ use tokio::sync::watch;
 
 use crate::session::Session;
 
+mod encoded_bytes {
+    use super::*;
+    use serde::Deserialize;
+    pub fn serialize<S: serde::Serializer>(bytes: &Arc<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&B64.encode(bytes.as_slice()))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Arc<Vec<u8>>, D::Error> {
+        B64.decode(String::deserialize(d)?).map(Arc::new).map_err(serde::de::Error::custom)
+    }
+}
 const NONCE_LEN: usize = 24;
 /// Decrypted files kept in memory, so scrolling back doesn't re-download.
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -56,10 +66,11 @@ pub fn decrypt(key: &str, sealed: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// A file chosen to be sent, read and inspected but not uploaded yet.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PendingFile {
     pub name: String,
     pub mime: String,
+    #[serde(with = "encoded_bytes")]
     pub bytes: Arc<Vec<u8>>,
     /// Videos: their length.
     pub duration_ms: Option<u64>,
@@ -531,7 +542,7 @@ impl Images {
 
 fn to_frame(img: image::RgbaImage) -> Arc<RgbaFrame> {
     let (width, height) = img.dimensions();
-    Arc::new(RgbaFrame { width, height, data: img.into_raw() })
+    Arc::new(RgbaFrame { packed_i420: false, width, height, data: img.into_raw() })
 }
 
 /// Bound decoded animation size before retaining frames from the network.
@@ -722,10 +733,13 @@ pub fn round(decoded: &mut Decoded) {
 /// animations loop until nobody watches any more.
 pub fn play(decoded: Decoded) -> watch::Receiver<Option<Arc<RgbaFrame>>> {
     let (tx, rx) = watch::channel(decoded.frames.first().map(|f| f.0.clone()));
-    if decoded.frames.len() > 1 {
+    if decoded.frames.len() > 1 && !STILL.load(std::sync::atomic::Ordering::Relaxed) {
         tokio::spawn(async move {
             loop {
                 for (frame, delay) in &decoded.frames {
+                    if STILL.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     if tx.send(Some(frame.clone())).is_err() {
                         return;
                     }
@@ -743,7 +757,7 @@ pub fn play(decoded: Decoded) -> watch::Receiver<Option<Arc<RgbaFrame>>> {
 pub fn play_gated(decoded: Decoded, mut gate: watch::Receiver<bool>) -> watch::Receiver<Option<Arc<RgbaFrame>>> {
     let first = decoded.frames.first().map(|f| f.0.clone());
     let (tx, rx) = watch::channel(first.clone());
-    if decoded.frames.len() > 1 {
+    if decoded.frames.len() > 1 && !STILL.load(std::sync::atomic::Ordering::Relaxed) {
         tokio::spawn(async move {
             loop {
                 // Resting: the first frame until the gate opens.
@@ -753,6 +767,9 @@ pub fn play_gated(decoded: Decoded, mut gate: watch::Receiver<bool>) -> watch::R
                     }
                 }
                 for (frame, delay) in &decoded.frames {
+                    if STILL.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     if !*gate.borrow() {
                         break;
                     }
@@ -810,6 +827,32 @@ pub fn human_size(bytes: u64) -> String {
         b => format!("{:.2} GB", b as f64 / 1024.0 / 1024.0 / 1024.0),
     }
 }
+
+/// Only re-encode opaque stills when doing so saves space. Leave EXIF
+/// orientation intact on JPEGs that have not been rotated into place.
+pub fn compress(file: PendingFile) -> PendingFile {
+    if !matches!(file.mime.as_str(), "image/jpeg" | "image/png")
+        || file.bytes.len() < 96 * 1024
+        || file.bytes.windows(4).any(|s| matches!(s, b"acTL" | b"Exif" | b"eXIf"))
+    {
+        return file;
+    }
+    let Ok(img) = image::load_from_memory(&file.bytes) else { return file };
+    if img.color().has_alpha() && img.to_rgba8().pixels().any(|p| p[3] != 255) {
+        return file;
+    }
+    let rgb = if img.width().max(img.height()) > 2560 { img.thumbnail(2560, 2560) } else { img }.to_rgb8();
+    let mut bytes = Vec::new();
+    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 87).encode_image(&rgb).is_err()
+        || bytes.len() >= file.bytes.len()
+    {
+        return file;
+    }
+    let base = file.name.rsplit_once('.').map_or(&*file.name, |x| x.0);
+    prepare(format!("{base}.jpg"), bytes)
+}
+
+pub static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {

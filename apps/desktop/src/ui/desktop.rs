@@ -115,6 +115,7 @@ pub fn quit(state: AppState) {
     spawn_forever(async move {
         // A moment for leaving the call to reach the server.
         tokio::time::sleep(Duration::from_millis(300)).await;
+        crate::diagnostics::clean_exit();
         std::process::exit(0);
     });
 }

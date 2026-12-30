@@ -408,6 +408,14 @@ async fn voice_join_issues_scoped_livekit_token() {
 
     let join: VoiceJoinResponse =
         app.post_ok(&format!("/channels/{voice}/voice/join"), &alice.token, json!(null)).await;
+    let (_, probe): (String, String) = app.post_ok("/voice/probe", &alice.token, json!(null)).await;
+    let payload: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(probe.split('.').nth(1).unwrap()).unwrap()).unwrap();
+    let grants = &payload["video"];
+    assert_eq!(grants["room"], format!("probe-{}", alice.user.id));
+    for allowed in ["canPublish", "canSubscribe", "canPublishData"] {
+        assert_eq!(grants[allowed], false);
+    }
     assert_eq!(join.livekit_url, "wss://livekit.test");
     assert_eq!(join.screen_share.max_height, 1440);
     assert!(join.e2ee);
@@ -711,5 +719,45 @@ async fn klipy_key_is_only_available_to_members_of_the_instance() {
     let response = reqwest::Client::new().get(format!("{}/api/v1/instance", app.url)).send().await.unwrap();
     assert!(!response.text().await.unwrap().contains("example-client-key"));
     assert_eq!(api.klipy_app_key().await.unwrap().as_deref(), Some("example-client-key"));
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn session_list_and_revocation_are_account_scoped() {
+    let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
+    let owner = app.register("owner").await;
+    let other = app.register("other").await;
+    let second: Value = app.post_ok("/auth/login", "", json!({"username":"owner","password":common::PASSWORD})).await;
+    let second = second["token"].as_str().unwrap();
+    let list: Vec<sivryn_protocol::api::SessionInfo> = app.get_ok("/auth/sessions", &owner.token).await;
+    assert_eq!(list.len(), 2);
+    let path = |current| format!("/auth/sessions/{}", list.iter().find(|row| row.current == current).unwrap().id);
+    assert_eq!(app.delete(&path(true), &owner.token).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(app.delete(&path(false), &other.token).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(app.delete(&path(false), &owner.token).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(app.get("/users/@me", second).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.get("/users/@me", &owner.token).await.0, StatusCode::OK);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn activity_expires_and_is_never_visible_to_strangers() {
+    let Some(app) = TestApp::spawn(RegistrationMode::Open).await else { return };
+    let owner = app.register("owner").await;
+    let other = app.register("other").await;
+    let now = chrono::Utc::now().timestamp();
+    for (expires, expected) in [(now + 60, true), (now - 1, false)] {
+        let r = app.post("/presence", &owner.token, json!({"text":"test","expires":expires})).await;
+        assert_eq!(r.0, StatusCode::NO_CONTENT);
+        let result: Value = app.get_ok("/presence", &owner.token).await;
+        assert_eq!(result[0]["activity"]["text"].as_str() == Some("test"), expected);
+        let outsider: Value = app.get_ok("/presence", &other.token).await;
+        assert_eq!(outsider.as_array().unwrap().len(), 1);
+        assert!(outsider[0]["activity"].is_null());
+    }
+    assert_eq!(
+        app.post("/presence", &owner.token, json!({"text":"x".repeat(81),"expires":now+60})).await.0,
+        StatusCode::BAD_REQUEST
+    );
     app.cleanup().await;
 }

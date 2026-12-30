@@ -10,7 +10,7 @@ use tokio::sync::watch;
 
 const SHADER: &str = r#"
 // Where the picture goes in clip space, and which part of the frame it shows.
-struct Rect { top_left: vec2<f32>, bottom_right: vec2<f32>, uv_min: vec2<f32>, uv_max: vec2<f32>, detail: f32 };
+struct Rect { top_left: vec2<f32>, bottom_right: vec2<f32>, uv_min: vec2<f32>, uv_max: vec2<f32>, detail: f32, yuv: f32 };
 
 @group(0) @binding(0) var frame: texture_2d<f32>;
 @group(0) @binding(1) var frame_sampler: sampler;
@@ -39,9 +39,30 @@ fn vs(@builtin(vertex_index) index: u32) -> VertexOut {
 // shimmering, enlarging keeps hard texel edges with smoothed transitions.
 const MAX_TAPS: i32 = 16;
 
+// Full-width Y followed by densely packed U and V in one R8 texture.
+fn plane(i:i32,width:i32)->f32{
+    return textureLoad(frame, vec2(i%width,i/width),0).r;
+}
+fn pixel(xy:vec2<i32>,last:vec2<i32>)->vec4<f32>{
+    let p=clamp(xy,vec2(0),last);
+    if rect.yuv==0.0 {return textureLoad(frame,p,0);}
+    let w=last.x+1;
+    let area=w*(last.y+1);
+    let offset=area+(p.y/2)*(w/2)+p.x/2;
+    let y=(textureLoad(frame,p,0).r-16.0/255.0)*1.164384;
+    let u=plane(offset,w)-128.0/255.0;
+    let v=plane(offset+area/4,w)-128.0/255.0;
+    let rgb=vec3(y+1.596027*v,y-0.391762*u-0.812968*v,y+2.017232*u);
+    return vec4(clamp(rgb,vec3(0.0),vec3(1.0)),1.0);
+}
+fn nearby(uv:vec2<f32>,dims:vec2<f32>,last:vec2<i32>)->vec3<f32>{
+    if rect.yuv==0.0 {return textureSampleLevel(frame,frame_sampler,uv,0.0).rgb;}
+    return pixel(vec2<i32>(floor(uv*dims)),last).rgb;
+}
+
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
-    let size = textureDimensions(frame);
+    var size = textureDimensions(frame); if rect.yuv>0.0{size.y=size.y*2u/3u;}
     let dims = vec2<f32>(size);
     let last = vec2<i32>(size) - vec2(1);
     let centre = in.uv * dims;
@@ -61,12 +82,12 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
         for (var x = first.x; x < end.x; x += step.x) {
             let wx = min(hi.x, f32(x + step.x)) - max(lo.x, f32(x));
             let w = max(wx, 0.0) * max(wy, 0.0);
-            sum += textureLoad(frame, clamp(vec2(x, y), vec2(0), last), 0) * w;
+            sum += pixel(vec2(x,y),last) * w;
             total += w;
         }
     }
     if total <= 0.0 {
-        return textureLoad(frame, clamp(vec2<i32>(centre), vec2(0), last), 0);
+        return pixel(vec2<i32>(centre),last);
     }
     let color = sum / total;
     // Keep the area filter for anti-aliasing, then restore local contrast
@@ -74,10 +95,10 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
     if rect.detail > 0.0 {
         let dx = vec2(2.0 * half.x / dims.x, 0.0);
         let dy = vec2(0.0, 2.0 * half.y / dims.y);
-        let near = (textureSampleLevel(frame, frame_sampler, in.uv - dx, 0.0).rgb
-                  + textureSampleLevel(frame, frame_sampler, in.uv + dx, 0.0).rgb
-                  + textureSampleLevel(frame, frame_sampler, in.uv - dy, 0.0).rgb
-                  + textureSampleLevel(frame, frame_sampler, in.uv + dy, 0.0).rgb) * 0.25;
+        let near = (nearby(in.uv - dx,dims,last)
+                  + nearby(in.uv + dx,dims,last)
+                  + nearby(in.uv - dy,dims,last)
+                  + nearby(in.uv + dy,dims,last)) * 0.25;
         let delta = dot(color.rgb - near, vec3(0.2126, 0.7152, 0.0722));
         let boost = clamp(delta * rect.detail, -0.10, 0.10);
         return vec4(clamp(color.rgb + vec3(boost), vec3(0.0), vec3(1.0)), color.a);
@@ -90,6 +111,7 @@ fn fs(in: VertexOut) -> @location(0) vec4<f32> {
 /// centre given as fractions of the frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
+    pub native: bool,
     pub zoom: f32,
     pub sharpness: u8,
     pub centre: (f32, f32),
@@ -97,7 +119,7 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        Self { sharpness: 50, zoom: 1.0, centre: (0.5, 0.5) }
+        Self { native: false, sharpness: 50, zoom: 1.0, centre: (0.5, 0.5) }
     }
 }
 
@@ -303,8 +325,20 @@ impl Gpu {
     }
 
     fn upload(&mut self, frame: &RgbaFrame) {
-        let size = wgpu::Extent3d { width: frame.width, height: frame.height, depth_or_array_layers: 1 };
-        let needs_new = self.frame.as_ref().is_none_or(|(t, _)| t.width() != frame.width || t.height() != frame.height);
+        let (format, height, stride) = if frame.packed_i420 {
+            (wgpu::TextureFormat::R8Unorm, frame.height * 3 / 2, frame.width)
+        } else {
+            (wgpu::TextureFormat::Rgba8Unorm, frame.height, frame.width * 4)
+        };
+        let size = wgpu::Extent3d { width: frame.width, height, depth_or_array_layers: 1 };
+        let max = self.device.limits().max_texture_dimension_2d;
+        if frame.width > max || height > max || stride as usize * height as usize != frame.data.len() {
+            return;
+        }
+        let needs_new = self
+            .frame
+            .as_ref()
+            .is_none_or(|(t, _)| t.width() != frame.width || t.height() != height || t.format() != format);
         if needs_new {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("sivryn video frame"),
@@ -312,7 +346,7 @@ impl Gpu {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -337,7 +371,7 @@ impl Gpu {
                 aspect: wgpu::TextureAspect::All,
             },
             &frame.data,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(frame.width * 4), rows_per_image: None },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: None },
             size,
         );
         self.dirty = true;
@@ -349,8 +383,12 @@ impl Gpu {
         // Letterbox: fit the frame into the canvas, keeping its aspect ratio
         // (or cover it, and what lies outside the canvas is clipped).
         let canvas_aspect = output.width() as f32 / output.height() as f32;
-        let frame_aspect = frame.width() as f32 / frame.height() as f32;
-        let (sx, sy) = if cover {
+        let yuv = frame.format() == wgpu::TextureFormat::R8Unorm;
+        let frame_height = if yuv { frame.height() * 2 / 3 } else { frame.height() };
+        let frame_aspect = frame.width() as f32 / frame_height as f32;
+        let (sx, sy) = if view.native && screen {
+            (frame.width() as f32 / output.width() as f32, frame_height as f32 / output.height() as f32)
+        } else if cover {
             if frame_aspect > canvas_aspect {
                 (frame_aspect / canvas_aspect, 1.0)
             } else {
@@ -363,6 +401,7 @@ impl Gpu {
         };
         let ((u0, v0), (u1, v1)) = view.bounds();
         let mut rect = [-sx, sy, sx, -sy, u0, v0, u1, v1, 0., 0., 0., 0.];
+        rect[9] = if yuv { 1. } else { 0. };
         if screen {
             // Centre on physical pixels, including odd-sized windows. A half
             // pixel offset would blend adjacent rows even at original size.
@@ -496,6 +535,67 @@ mod tests {
         }
         for width in [1920., 1600., 1280.] {
             assert!(super::screen_detail(2560. / width) > 0.);
+        }
+    }
+
+    #[tokio::test]
+    async fn device_draws_i420_and_switches_back_to_rgba() {
+        if std::env::var_os("SIVRYN_TEST_GPU").is_none() {
+            return;
+        }
+        let _renderer = crate::gpu_test::RENDERER.lock().await;
+        let instance = wgpu::Instance::default();
+        let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.unwrap();
+        println!("Adapter {:?}", adapter.get_info().name);
+        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await.unwrap();
+        let mut gpu = super::Gpu::new(&device, &queue);
+        let size = wgpu::Extent3d { width: 4, height: 2, depth_or_array_layers: 1 };
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        for frame in [
+            super::RgbaFrame {
+                packed_i420: true,
+                width: 4,
+                height: 2,
+                data: vec![81, 81, 145, 145, 16, 16, 235, 235, 90, 54, 240, 34],
+            },
+            super::RgbaFrame { packed_i420: false, width: 4, height: 2, data: [120, 60, 90, 255].repeat(8) },
+        ] {
+            gpu.upload(&frame);
+            gpu.draw(&output, false, super::View::default(), true);
+            let dst = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 512,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                output.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &dst,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None },
+                },
+                size,
+            );
+            queue.submit([encoder.finish()]);
+            dst.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::Wait).unwrap();
+            let mapped = dst.slice(..).get_mapped_range();
+            let expected = frame.rgba();
+            for y in 0..2 {
+                for i in 0..16 {
+                    assert!(mapped[y * 256 + i].abs_diff(expected[y * 16 + i]) <= 3, "pixel {i} row {y}");
+                }
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-//! Session-local outbox. One sender per channel preserves submission order.
+//! Account-local encrypted outbox. One sender per channel preserves submission order.
 //! Uploads and the sealed request survive a failed attempt.
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -32,12 +32,88 @@ pub(super) struct Pending {
     pub files: Vec<PendingFile>,
     pub editing: Option<MessageId>,
     strip: bool,
+    compress: bool,
     pub transfer: Option<(String, tokio::sync::watch::Sender<bool>)>,
     previews: bool,
     content: MessageContent,
     pub(super) request: Option<SendMessageRequest>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored {
+    device: sivryn_client_core::protocol::DeviceId,
+    channel: ChannelId,
+    id: MessageId,
+    created_at: i64,
+    files: Vec<PendingFile>,
+    editing: Option<MessageId>,
+    strip: bool,
+    compress: bool,
+    previews: bool,
+    content: MessageContent,
+    request: Option<SendMessageRequest>,
+}
+
+impl Pending {
+    fn persist(&self, s: &Session) -> bool {
+        let item = Stored {
+            device: s.device_id,
+            channel: self.channel,
+            id: self.row.id,
+            created_at: self.row.created_at,
+            files: self.files.clone(),
+            editing: self.editing,
+            strip: self.strip,
+            compress: self.compress,
+            previews: self.previews,
+            content: self.content.clone(),
+            request: self.request.clone(),
+        };
+        serde_json::to_vec(&item).is_ok_and(|bytes| s.store.put(&format!("pending:{}", item.id), &bytes).is_ok())
+    }
+}
+pub(super) fn restore(s: &Session) -> Vec<Pending> {
+    s.store
+        .pending_keys()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|k| {
+            let p: Stored = serde_json::from_slice(&s.store.get(&k).ok()??).ok()?;
+            if p.device != s.device_id {
+                return None;
+            }
+            let row = ChatMessage {
+                local_id: Some(p.id),
+                id: p.id,
+                arrived: None,
+                leaving: false,
+                author: s.user.id,
+                created_at: p.created_at,
+                content: Some(p.content.clone()),
+                edited: false,
+                reactions: vec![],
+            };
+            Some(Pending {
+                channel: p.channel,
+                row,
+                status: Status::Failed(t("pending.restore").into()),
+                files: p.files,
+                editing: p.editing,
+                strip: p.strip,
+                compress: p.compress,
+                previews: p.previews,
+                transfer: None,
+                content: p.content,
+                request: p.request,
+            })
+        })
+        .collect()
+}
+pub(super) fn clear(s: &Session, id: MessageId) {
+    if s.store.forget(&format!("pending:{id}")).is_err() {
+        tracing::warn!("failed clearing pending record");
+    }
+}
 pub(super) fn enqueue(
     mut state: AppState,
     channel: ChannelId,
@@ -58,7 +134,7 @@ pub(super) fn enqueue(
         edited: false,
         reactions: vec![],
     };
-    state.outbox.write().push(Pending {
+    let pending = Pending {
         channel,
         row,
         status: Status::Queued,
@@ -66,10 +142,15 @@ pub(super) fn enqueue(
         editing,
         previews: state.settings.peek().link_previews,
         strip: state.settings.peek().remove_exif,
+        compress: state.settings.peek().compress_images,
         transfer: None,
         content,
         request: None,
-    });
+    };
+    if !pending.persist(&s) {
+        state.toast(t("pending.error"), true);
+    }
+    state.outbox.write().push(pending);
     dispatch(state, channel);
 }
 
@@ -77,6 +158,9 @@ pub(super) fn resolve(mut state: AppState, id: MessageId, retry: bool) {
     let mut queue = state.outbox.write();
     let Some(i) = queue.iter().position(|p| p.row.id == id && matches!(p.status, Status::Failed(_))) else { return };
     if !retry {
+        if let Some(s) = state.session.peek().as_ref() {
+            clear(s, id);
+        }
         queue.remove(i);
         return;
     }
@@ -150,6 +234,11 @@ impl Pending {
             update(state, 0);
             let send = async {
                 let mut file = file.clone();
+                if self.compress {
+                    file = tokio::task::spawn_blocking(move || files::compress(file))
+                        .await
+                        .map_err(|_| t("transfer.invalid").to_owned())?;
+                }
                 if self.strip {
                     file = tokio::task::spawn_blocking(move || files::without_exif(file))
                         .await
@@ -175,6 +264,9 @@ impl Pending {
                 }
             };
             self.content.attachments.push(uploaded);
+            if active(state, s) {
+                self.persist(s);
+            }
             if !active(state, s) {
                 return Err(String::new());
             }
@@ -205,6 +297,9 @@ impl Pending {
             entry.content = self.content.clone();
         } else {
             return Err(String::new());
+        }
+        if !self.persist(s) {
+            state.toast(t("pending.error"), true);
         }
         s.api.send_message(channel, request).await.map_err(send_error)
     }
@@ -264,6 +359,7 @@ fn complete(mut state: AppState, s: &Session, item: Pending, msg: Message) {
         super::gifs::change_library(state, |library| library.sent(slug));
     }
     let record = chat::store_own(s, msg, item.content);
+    clear(s, item.row.id);
     state.on_new_records(s, channel, vec![record], Delivery::Live);
     if item.editing.is_none()
         && let Some(message) =

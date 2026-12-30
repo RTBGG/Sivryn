@@ -67,6 +67,11 @@
 #endif
 
 namespace livekit_ffi {
+#ifdef _WIN32
+bool HasScreenEncoder();
+std::unique_ptr<webrtc::VideoEncoder> WithScreenEncoder(
+    const webrtc::Environment&, std::unique_ptr<webrtc::VideoEncoder>);
+#endif
 
 namespace {
 
@@ -471,6 +476,11 @@ std::vector<std::string> VideoEncoderFactory::InternalFactory::BackendCodecs(
       }
       break;
   }
+#ifdef _WIN32
+  if (backend == VideoEncoderBackend::Hardware && HasScreenEncoder() &&
+      std::find(codecs.begin(), codecs.end(), "H264") == codecs.end())
+    codecs.push_back("H264");
+#endif
   return codecs;
 }
 
@@ -491,6 +501,11 @@ VideoEncoderFactory::InternalFactory::GetImplementations() const {
 
   for (const auto& format : Factory().GetImplementations()) {
     formats.push_back(WithBackend(format, VideoEncoderBackend::Software));
+#ifdef _WIN32
+    if (HasScreenEncoder() && IsSameCodecName(format.name, "H264") &&
+        format.parameters.contains("packetization-mode") && format.parameters.at("packetization-mode") == "1")
+      formats.push_back(WithBackend(format, VideoEncoderBackend::Hardware));
+#endif
   }
 
   // libwebrtc only sends a negotiated codec that appears here, so a codec
@@ -596,6 +611,15 @@ VideoEncoderFactory::InternalFactory::Create(
   auto requested_backend = BackendFromFormat(format);
   auto stripped_format = StripBackendParameter(format);
   bool requested_backend_unavailable = false;
+#ifdef _WIN32
+  if (requested_backend == VideoEncoderBackend::Hardware && HasScreenEncoder() &&
+      IsSameCodecName(stripped_format.name, "H264") &&
+      stripped_format.parameters.contains("packetization-mode") &&
+      stripped_format.parameters.at("packetization-mode") == "1") {
+    auto original = webrtc::FuzzyMatchSdpVideoFormat(Factory().GetSupportedFormats(), stripped_format);
+    if (original) return WithScreenEncoder(env, Factory().Create(env, *original));
+  }
+#endif
 
   if (requested_backend == VideoEncoderBackend::Software) {
     auto original_format =

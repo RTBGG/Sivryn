@@ -4,9 +4,9 @@ use sivryn_protocol::media::VideoCodec;
 use std::{ffi::c_void, ptr::NonNull};
 
 unsafe extern "C" {
-    fn sivryn_amf_open(av1: i32, w: i32, h: i32, fps: i32, rate: i32) -> *mut c_void;
-    fn sivryn_amf_close(encoder: *mut c_void);
-    fn sivryn_amf_encode(
+    pub(super) fn sivryn_amf_open(av1: i32, w: i32, h: i32, fps: i32, rate: i32) -> *mut c_void;
+    pub(super) fn sivryn_amf_close(encoder: *mut c_void);
+    pub(super) fn sivryn_amf_encode(
         encoder: *mut c_void,
         y: *const u8,
         sy: i32,

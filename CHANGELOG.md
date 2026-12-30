@@ -3,6 +3,58 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.33
+
+Update the server for session management, temporary activity and the connection test.
+The server applies migration 0011 on startup. Chat and call media remain end-to-end encrypted.
+
+### Calls and streaming
+
+- Follow Windows audio or communications defaults as devices change. A missing pinned
+  microphone stays silent until it returns. Adjust voices, streams, notifications and media
+  separately in the mixer, with speaker meters, optional level balancing and stream ducking.
+- Enable the click-through voice overlay for windowed games under Appearance.
+  Choose a corner, size, opacity and active speakers only. Ctrl+Shift+F9 toggles visibility.
+- Receive AV1 and H.264 with Windows D3D11 hardware decoding when available. Change this
+  under Video. Connection statistics show the actual decoder and transport. Unsupported
+  streams fall back to software. The main viewer can convert YUV to RGB on the GPU.
+- Enable Simulcast when sharing to prefer H.264 and offer up to three resolutions.
+  The layers share the bitrate budget and can fall back to software independently.
+  Tested locally with NVIDIA NVENC. AMD AMF remains experimental. Explicit AV1 keeps
+  one resolution.
+- Crop the capture area, hide the cursor, reuse app-specific quality settings and suppress
+  notifications while sharing. Minimized windows pause automatically. Ctrl+Shift+F10
+  switches to the previous shared window in the same call.
+- Double-click a stream for fullscreen, use 1:1 viewing, copy a frame to the clipboard,
+  move or hide controls and adjust the grid. The pop-out player remembers its bounds.
+- Test connectivity from About without sharing media. Inspect ICE transport and likely
+  bottlenecks in calls. Stalled reconnections trigger another join attempt.
+
+### Chat and personalization
+
+- Record and review an Opus voice note outside a call. Send it as an encrypted attachment,
+  view its waveform and play it at 0.5× to 2× speed.
+- Scroll through older local history with a bounded message view. Return to the previous
+  position in each channel, jump to unread or latest messages and open search hits in place.
+- Filter the local inbox by server or chat. Browse unread messages, mentions, replies,
+  reactions to your messages and saved items. Mark the selected scope as read.
+- Format selected text, hide spoilers with double pipes, highlight code, quote multiple
+  lines, continue lists and optionally compress eligible images before upload.
+- Pick recent and favorite emoji, use quick reactions, enlarge GIF previews on hover or
+  pause animations. Guild emoji named with the `sticker_` prefix appear as stickers.
+- Customize colors, corner radius, spacing and motion. Set a temporary status or opt in
+  to displaying a selected foreground game. These are server-visible presence metadata.
+
+### Accounts and reliability
+
+- Review active sessions, sign out another session and get notified of new sessions.
+  Compare channel device codes and optionally transfer locked history offline between
+  verified devices on the same account. Keep the encrypted file and secret separate.
+- Recover pending sends from encrypted local storage after restarting. Review and retry
+  them manually. The client also reports unexpected exits and high memory usage.
+- Use separate Windows test and release caches. Verify CI, the build revision, checksums
+  and the signed update feed before publishing release assets.
+
 ## v0.1.0-alpha.32
 
 ### Streams and calls

@@ -26,6 +26,8 @@ pub mod pip;
 pub mod player;
 pub mod screen;
 pub mod screen_audio;
+#[cfg(windows)]
+mod simulcast;
 pub mod stats;
 pub mod thumbnails;
 pub mod video;

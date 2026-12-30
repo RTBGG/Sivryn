@@ -220,7 +220,7 @@ async fn profiles_and_status() {
 
     // Without a gateway connection nobody is online; your own status is always known.
     let presence: Vec<UserPresence> = app.get_ok("/presence", &alice.token).await;
-    assert_eq!(presence, [UserPresence { user_id: alice.user.id, status: UserStatus::Online }]);
+    assert_eq!(presence, [UserPresence { activity: None, user_id: alice.user.id, status: UserStatus::Online }]);
     assert_eq!(profile.status, None);
     app.cleanup().await;
 }

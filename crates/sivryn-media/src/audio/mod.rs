@@ -26,6 +26,7 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
 mod comparison;
+pub mod notes;
 pub use comparison::{Comparison, Recording};
 mod config;
 pub(crate) mod dsp;
@@ -90,8 +91,45 @@ pub fn output_devices() -> Vec<AudioDevice> {
 
 fn find_device(id: Option<&str>, input: bool) -> Option<cpal::Device> {
     let host = cpal::default_host();
-    let by_id = id.and_then(|id| id.parse().ok()).and_then(|id| host.device_by_id(&id));
+    let by_id = match id {
+        Some("communications") => communications(input).and_then(|id| host.device_by_id(&id)),
+        Some(id) => id.parse().ok().and_then(|id| host.device_by_id(&id)),
+        None => None,
+    };
+    if input && id.is_some() {
+        return by_id;
+    }
     by_id.or_else(|| if input { host.default_input_device() } else { host.default_output_device() })
+}
+
+#[cfg(windows)]
+fn communications(input: bool) -> Option<cpal::DeviceId> {
+    use windows::Win32::{Media::Audio::*, System::Com::*};
+    // Balance COM initialization on this worker; copy and release the endpoint ID.
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let id = (|| {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device =
+                enumerator.GetDefaultAudioEndpoint(if input { eCapture } else { eRender }, eCommunications).ok()?;
+            let raw = device.GetId().ok()?;
+            let name = raw.to_string().ok();
+            CoTaskMemFree(Some(raw.0.cast()));
+            Some(cpal::DeviceId::new(cpal::HostId::Wasapi, name?))
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        id
+    }
+}
+#[cfg(not(windows))]
+fn communications(_: bool) -> Option<cpal::DeviceId> {
+    None
+}
+
+fn resolved(id: Option<&str>, input: bool) -> Option<String> {
+    find_device(id, input).and_then(|d| d.id().ok()).map(|v| v.to_string())
 }
 
 /// One remote audio track (a microphone or a screen share's audio).
@@ -107,6 +145,8 @@ struct Remote {
     speaker: Option<String>,
     /// Frames the speaking state still lasts.
     speaking_hold: u32,
+    gain: f32,
+    level: f32,
     /// Times the buffer ran dry or was cut back, reported now and then.
     underruns: u32,
     cutbacks: u32,
@@ -123,6 +163,8 @@ impl Remote {
             task: None,
             speaker: None,
             speaking_hold: 0,
+            gain: 1.,
+            level: 0.,
             underruns: 0,
             cutbacks: 0,
         }
@@ -142,6 +184,10 @@ struct Inner {
     input_level: AtomicU32,
     clipped_at: Mutex<Option<Instant>>,
     recording: Mutex<Option<Recording>>,
+    note: Mutex<Option<Vec<f32>>>,
+    missing: AtomicBool,
+    duck_gain: AtomicU32,
+    meters: Mutex<[f32; 4]>,
     sample: Mutex<Option<(Arc<[f32]>, usize)>>,
     transmitting: AtomicBool,
     /// Participants whose voice is playing right now (from the mixer).
@@ -167,6 +213,7 @@ impl Inner {
     fn capture_wanted(&self) -> bool {
         lock(&self.mic).is_some()
             || self.mic_test.load(Ordering::Relaxed)
+            || lock(&self.note).as_ref().is_some_and(|v| v.len() < notes::MAX)
             || lock(&self.recording).as_ref().is_some_and(|r| !r.full())
     }
 
@@ -201,6 +248,10 @@ impl AudioEngine {
                 input_level: AtomicU32::new((-100.0f32).to_bits()),
                 clipped_at: Mutex::new(None),
                 recording: Mutex::new(None),
+                note: Default::default(),
+                missing: AtomicBool::new(false),
+                duck_gain: AtomicU32::new(1f32.to_bits()),
+                meters: Default::default(),
                 sample: Mutex::new(None),
                 transmitting: AtomicBool::new(false),
                 speaking: Mutex::new(Vec::new()),
@@ -253,6 +304,13 @@ impl AudioEngine {
     }
 
     /// Processed microphone level in dBFS, for meters.
+    pub fn input_missing(&self) -> bool {
+        self.inner.missing.load(Ordering::Relaxed)
+    }
+    pub fn meters(&self) -> ([f32; 4], HashMap<String, f32>) {
+        let meters = *lock(&self.inner.meters);
+        (meters, lock(&self.inner.remotes).iter().map(|r| (r.volume_key.clone(), r.level)).collect())
+    }
     pub fn level_db(&self) -> f32 {
         f32::from_bits(self.inner.level.load(Ordering::Relaxed))
     }
@@ -288,6 +346,7 @@ impl AudioEngine {
     pub(crate) fn set_in_call(&self, in_call: bool) {
         self.inner.in_call.store(in_call, Ordering::Release);
         if in_call {
+            self.finish_note();
             self.cancel_comparison();
         }
         if !in_call {
@@ -343,6 +402,8 @@ impl AudioEngine {
             task: Some(task),
             speaker,
             speaking_hold: 0,
+            gain: 1.,
+            level: 0.,
             underruns: 0,
             cutbacks: 0,
         });
@@ -497,6 +558,8 @@ fn run_capture(inner: &Arc<Inner>) {
     let mut version = u64::MAX;
     let mut input: Option<InputStream> = None;
     let mut input_device: Option<Option<String>> = None;
+    let mut last_id = None;
+    let mut refresh = Instant::now();
     let mut retry_at = Instant::now();
     let mut chain = CaptureChain {
         config: AudioConfig::default(),
@@ -528,16 +591,27 @@ fn run_capture(inner: &Arc<Inner>) {
             }
         }
 
+        if Instant::now() >= refresh || input.is_none() && Instant::now() >= retry_at {
+            let current = resolved(chain.config.input_device.as_deref(), true);
+            if current != last_id {
+                input = None;
+                last_id = current;
+                retry_at = Instant::now();
+            }
+            refresh = Instant::now() + Duration::from_secs(2);
+        }
         if input.as_ref().is_some_and(|i| i.failed.load(Ordering::Relaxed)) {
             input = None;
         }
         if input.is_none() && Instant::now() >= retry_at {
             match open_input(chain.config.input_device.as_deref()) {
                 Ok(stream) => {
+                    inner.missing.store(false, Ordering::Relaxed);
                     input = Some(stream);
                     input_device = Some(chain.config.input_device.clone());
                 }
                 Err(e) => {
+                    inner.missing.store(true, Ordering::Relaxed);
                     tracing::warn!(error = %e, "could not open microphone; retrying");
                     retry_at = Instant::now() + Duration::from_secs(2);
                 }
@@ -589,6 +663,11 @@ fn process_frame(inner: &Inner, chain: &mut CaptureChain, frame: &mut [f32; FRAM
         recording.push(&input, level, clipped);
     }
 
+    if let Some(note) = lock(&inner.note).as_mut()
+        && note.len() + FRAME <= notes::MAX
+    {
+        note.extend_from_slice(frame);
+    }
     let (want, hold) = match config.voice_mode {
         VoiceMode::VoiceActivity if config.auto_sensitivity => {
             // Hysteresis: start on clear speech, keep going through softer parts.
@@ -686,6 +765,8 @@ fn run_playout(inner: &Arc<Inner>) {
     let mut config = AudioConfig::default();
     let mut output: Option<OutputStream> = None;
     let mut output_device: Option<Option<String>> = None;
+    let mut last_id = None;
+    let mut refresh = Instant::now();
     let mut retry_at = Instant::now();
     let mut idle_since: Option<Instant> = None;
     let mut mix = [0.0f32; FRAME * 2];
@@ -708,6 +789,15 @@ fn run_playout(inner: &Arc<Inner>) {
             if output_device.as_ref() != Some(&config.output_device) {
                 output = None;
             }
+        }
+        if Instant::now() >= refresh || output.is_none() && Instant::now() >= retry_at {
+            let current = resolved(config.output_device.as_deref(), false);
+            if current != last_id {
+                output = None;
+                last_id = current;
+                retry_at = Instant::now();
+            }
+            refresh = Instant::now() + Duration::from_secs(2);
         }
         if output.as_ref().is_some_and(|o| o.failed.load(Ordering::Relaxed)) {
             output = None;
@@ -785,6 +875,15 @@ fn mix_frame(inner: &Inner, config: &AudioConfig, mix: &mut [f32; FRAME * 2]) {
     let deafened = inner.deafened.load(Ordering::Relaxed);
     let volumes = lock(&inner.volumes).clone();
     let mut speaking = Vec::new();
+    let mut peaks = [0f32; 4];
+    let mut duck = f32::from_bits(inner.duck_gain.load(Ordering::Relaxed));
+    let target = if config.duck && (!lock(&inner.speaking).is_empty() || inner.transmitting.load(Ordering::Relaxed)) {
+        0.32
+    } else {
+        1.
+    };
+    duck += (target - duck) * if target < duck { 0.25 } else { 0.025 };
+    inner.duck_gain.store(duck.to_bits(), Ordering::Relaxed);
     for remote in lock(&inner.remotes).iter_mut() {
         let live = remote.task.is_some();
         let mut buf = lock(&remote.buffer);
@@ -803,14 +902,23 @@ fn mix_frame(inner: &Inner, config: &AudioConfig, mix: &mut [f32; FRAME * 2]) {
             } else if live && buf.len() > DRIFT_REMOTE_BUFFER {
                 buf.drain(..2);
             }
-            let volume = master * volumes.get(&remote.volume_key).copied().unwrap_or(1.0);
+            let (index, group) = if remote.speaker.is_some() {
+                (0, config.voice_gain * if config.balance { remote.gain } else { 1. })
+            } else if remote.volume_key.ends_with(":screen") {
+                (1, config.stream_gain * duck)
+            } else {
+                (3, config.media_gain)
+            };
+            let volume = group * master * volumes.get(&remote.volume_key).copied().unwrap_or(1.0);
             for out in mix.iter_mut() {
                 match buf.pop_front() {
                     Some(s) => {
                         energy += s * s;
                         played += 1;
                         if !deafened {
-                            *out += s * volume;
+                            let sample = s * volume;
+                            peaks[index] = peaks[index].max(sample.abs());
+                            *out += sample;
                         }
                     }
                     None => {
@@ -824,6 +932,11 @@ fn mix_frame(inner: &Inner, config: &AudioConfig, mix: &mut [f32; FRAME * 2]) {
             }
         }
         drop(buf);
+        remote.level = (energy / played.max(1) as f32).sqrt();
+        if remote.level > 0.015 {
+            let target = (0.12 / remote.level).clamp(0.55, 1.8);
+            remote.gain += (target - remote.gain) * if target < remote.gain { 0.06 } else { 0.006 };
+        }
         if let Some(speaker) = &remote.speaker {
             let level = if played == 0 { -100.0 } else { 10.0 * (energy / played as f32).max(1e-10).log10() };
             if level > SPEAKING_DB {
@@ -868,10 +981,11 @@ fn mix_frame(inner: &Inner, config: &AudioConfig, mix: &mut [f32; FRAME * 2]) {
     }
     {
         let mut sounds = lock(&inner.sounds);
-        let volume = master.min(1.0);
+        let volume = master.min(1.0) * config.effects_gain;
         for (samples, pos) in sounds.iter_mut() {
             for pair in mix.as_chunks_mut::<2>().0 {
                 let Some(&s) = samples.get(*pos) else { break };
+                peaks[2] = peaks[2].max((s * volume).abs());
                 pair[0] += s * volume;
                 pair[1] += s * volume;
                 *pos += 1;
@@ -880,6 +994,7 @@ fn mix_frame(inner: &Inner, config: &AudioConfig, mix: &mut [f32; FRAME * 2]) {
         sounds.retain(|(samples, pos)| *pos < samples.len());
     }
 
+    *lock(&inner.meters) = peaks;
     for s in mix.iter_mut() {
         *s = dsp::soft_clip(*s);
     }
@@ -931,6 +1046,39 @@ mod tests {
         assert!(engine.level_db() > -20.0);
     }
 
+    #[test]
+    fn mixer_reduces_streams_and_leaves_local_media_independent() {
+        let engine = AudioEngine::new(AudioConfig::default());
+        let config = AudioConfig { duck: true, media_gain: 0., ..Default::default() };
+        for key in ["player:test", "abc:screen"] {
+            let buf = Arc::new(Mutex::new(VecDeque::from(vec![0.2; FRAME * 2 * 150])));
+            lock(&engine.inner.remotes).push(Remote::local(key, buf));
+        }
+        let mut mix = [0.; FRAME * 2];
+        engine.inner.transmitting.store(true, Ordering::Relaxed);
+        for _ in 0..30 {
+            mix_frame(&engine.inner, &config, &mut mix);
+        }
+        let peaks = engine.meters().0;
+        assert_eq!(peaks[3], 0.);
+        assert!((0.05..0.08).contains(&peaks[1]));
+        engine.inner.transmitting.store(false, Ordering::Relaxed);
+        for _ in 0..100 {
+            mix_frame(&engine.inner, &config, &mut mix);
+        }
+        assert!(engine.meters().0[1] > 0.17);
+    }
+
+    #[test]
+    fn missing_pinned_input_never_opens_default_and_calls_discard_notes() {
+        assert!(find_device(Some("sivryn-invalid-input"), true).is_none());
+        let engine = AudioEngine::new(AudioConfig::default());
+        *lock(&engine.inner.note) = Some(vec![0.1; FRAME]);
+        engine.set_in_call(true);
+        assert!(engine.finish_note().is_none());
+        assert!(!engine.record_note());
+        engine.set_in_call(false);
+    }
     #[test]
     fn local_streams_are_mixed() {
         let engine = AudioEngine::new(AudioConfig::default());

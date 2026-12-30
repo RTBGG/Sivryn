@@ -16,7 +16,7 @@ pub enum Delivery {
 }
 
 /// One decrypted record from the server.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Record {
     pub id: MessageId,
     pub author: UserId,

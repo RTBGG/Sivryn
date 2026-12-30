@@ -161,6 +161,48 @@ pub fn outside_code(text: &str) -> Vec<&str> {
     out
 }
 
+/// Only paired markers outside code delimit spoilers. Preserve literal
+/// pipes in code and unmatched markers at the end of a message.
+pub fn spoiler_parts(body: &str) -> Option<Vec<&str>> {
+    if !body.contains("||") {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut from = 0;
+    let mut open = None;
+    for segment in outside_code(body) {
+        for (_, marker) in segment.match_indices("||") {
+            let at = body.substr_range(marker)?.start;
+            if let Some(start) = open.take() {
+                parts.push(&body[from..start]);
+                parts.push(&body[start + 2..at]);
+                from = at + 2;
+            } else {
+                open = Some(at);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.push(&body[from..]);
+    Some(parts)
+}
+
+#[test]
+fn spoilers_ignore_code_and_preserve_unmatched_pipes() {
+    assert_eq!(spoiler_parts("`x || y` ||ä`b`|| c ||"), Some(vec!["`x || y` ", "ä`b`", " c ||"]));
+    assert_eq!(
+        spoiler_parts(
+            "~~~
+a || b || c
+~~~"
+        ),
+        None
+    );
+    assert_eq!(spoiler_parts("a ||b|| c ||d||"), Some(vec!["a ", "b", " c ", "d", ""]));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +225,78 @@ mod tests {
         assert!(typing_code("~~~rust\n:sm"));
         assert!(typing_code("```\n:sm"));
         assert!(!typing_code("`done` :sm"));
+    }
+}
+
+pub fn wrap(value: &str, (a, b): (usize, usize), tag: &str) -> Option<String> {
+    let s = value.get(a..b).filter(|s| !s.is_empty())?;
+    let inner = if tag == ">" { format!("> {}", s.replace('\n', "\n> ")) } else { format!("{tag}{s}{tag}") };
+    Some(format!("{}{}{}", &value[..a], inner, &value[b..]))
+}
+
+pub fn continue_list(value: String, old: &str) -> String {
+    if value.strip_suffix('\n') != Some(old) || typing_code(old) {
+        return value;
+    }
+    let line = old.rsplit('\n').next().unwrap_or_default();
+    let Some((prefix, rest)) = line.split_once(' ') else { return value };
+    let next = match prefix {
+        "-" | "*" | "+" | ">" => prefix.to_owned(),
+        _ => match prefix.strip_suffix('.').and_then(|n| n.parse::<u32>().ok()).and_then(|n| n.checked_add(1)) {
+            Some(n) => format!("{n}."),
+            None => return value,
+        },
+    };
+    if rest.trim().is_empty() {
+        return old[..old.len() - line.len()].to_owned();
+    }
+    format!("{value}{next} ")
+}
+
+/// Text runs only. Never pass code through the HTML or URL parser.
+pub fn highlight(mut s: &str) -> Vec<(&str, &'static str)> {
+    let mut out = vec![];
+    while !s.is_empty() && out.len() < 1500 {
+        let c = s.chars().next().unwrap();
+        let (n, class) = if s.starts_with("//") || s.starts_with("# ") {
+            (s.find('\n').unwrap_or(s.len()), "syntax-comment")
+        } else if matches!(c, '"' | '\'') {
+            let end = s[1..].find([c, '\n']).map_or(s.len(), |i| i + 2);
+            (end, "syntax-string")
+        } else if c.is_alphanumeric() || c == '_' {
+            let end = s.find(|x: char| !x.is_alphanumeric() && x != '_').unwrap_or(s.len());
+            let class = match &s[..end] {
+                "let" | "var" | "void" | "pub" | "const" | "fn" | "async" | "await" | "use" | "def" | "class"
+                | "for" | "while" | "loop" | "else" | "struct" | "impl" | "enum" | "return" | "function" | "if"
+                | "match" | "true" | "false" | "import" | "from" | "null" | "None" | "mut" | "new" | "in" => {
+                    "syntax-key"
+                }
+                _ if c.is_ascii_digit() => "syntax-number",
+                _ => "",
+            };
+            (end, class)
+        } else {
+            (c.len_utf8(), "")
+        };
+        out.push((&s[..n], class));
+        s = &s[n..];
+    }
+    if !s.is_empty() {
+        out.push((s, ""))
+    }
+    out
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    #[test]
+    fn editor_does_not_split_unicode_or_corrupt_code() {
+        assert_eq!(wrap("x😎\ny!", (1, 7), ">").as_deref(), Some("x> 😎\n> y!"));
+        assert_eq!(wrap("😎", (1, 2), "*"), None);
+        assert_eq!(continue_list("3. a\n".into(), "3. a"), "3. a\n4. ");
+        assert_eq!(continue_list("- \n".into(), "- "), "");
+        let s = "fn main(){\"abc 😎\"; // x\nlet i=1;}";
+        assert_eq!(highlight(s).iter().map(|x| x.0).collect::<String>(), s);
     }
 }

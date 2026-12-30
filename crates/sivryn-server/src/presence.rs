@@ -5,10 +5,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use sivryn_protocol::UserId;
+use sivryn_protocol::{UserId, api::Activity};
 
 #[derive(Clone, Default)]
 pub struct Presence {
+    activity: Arc<Mutex<HashMap<UserId, Activity>>>,
     connections: Arc<Mutex<HashMap<UserId, usize>>>,
 }
 
@@ -37,6 +38,23 @@ impl Presence {
         }
     }
 
+    pub fn activity(&self, user: UserId) -> Option<Activity> {
+        self.activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&user)
+            .filter(|a| a.expires > chrono::Utc::now().timestamp())
+            .cloned()
+    }
+    pub fn set_activity(&self, user: UserId, a: Activity) {
+        let mut m = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, a| a.expires > chrono::Utc::now().timestamp());
+        if a.text.is_empty() {
+            m.remove(&user);
+        } else {
+            m.insert(user, a);
+        }
+    }
     pub fn is_online(&self, user: UserId) -> bool {
         self.connections.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&user)
     }

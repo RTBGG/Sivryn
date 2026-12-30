@@ -776,6 +776,8 @@ pub fn FileAttachment(attachment: Attachment) -> Element {
 pub fn AttachmentView(attachment: Attachment) -> Element {
     if attachment.mime.starts_with("image/") {
         rsx! { ImageAttachment { attachment } }
+    } else if attachment.name == "Sivryn.opus" && attachment.mime == "audio/ogg" {
+        rsx! {super::sound::VoiceNote{attachment}}
     } else if attachment.mime.starts_with("video/") || attachment.mime.starts_with("audio/") {
         rsx! { VideoAttachment { attachment } }
     } else {

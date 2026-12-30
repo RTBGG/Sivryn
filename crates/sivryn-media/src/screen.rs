@@ -61,6 +61,14 @@ pub fn list_sources() -> Vec<ScreenSource> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureOptions {
+    /// Percentage removed from left, top, right and bottom.
+    pub crop: [u8; 4],
+    pub hide_cursor: bool,
+    pub adaptive: bool,
+}
+
 /// A running screen share. Dropping it stops capture and unpublishes.
 pub struct ScreenShare {
     capture_micros: Arc<std::sync::atomic::AtomicU64>,
@@ -113,7 +121,22 @@ impl ScreenShare {
         hint: ContentHint,
         preferred: Option<VideoCodec>,
     ) -> Result<Self, MediaError> {
-        let caps = tokio::task::spawn_blocking(Capabilities::local).await.map_err(|_| MediaError::NoCommonCodec)?;
+        Self::start_with(room, source, limits, hint, preferred, CaptureOptions::default()).await
+    }
+    pub async fn start_with(
+        room: Arc<Room>,
+        source: &ScreenSource,
+        limits: &ScreenShareLimits,
+        hint: ContentHint,
+        preferred: Option<VideoCodec>,
+        options: CaptureOptions,
+    ) -> Result<Self, MediaError> {
+        let mut caps =
+            tokio::task::spawn_blocking(Capabilities::local).await.map_err(|_| MediaError::NoCommonCodec)?.clone();
+        if options.adaptive {
+            caps.for_simulcast();
+        }
+        let preferred = preferred.or(options.adaptive.then_some(VideoCodec::H264));
         let codec = caps.for_room(&room, &limits.codec_preference, preferred).ok_or(MediaError::NoCommonCodec)?;
         let (video_source, output) = Output::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -165,12 +188,22 @@ impl ScreenShare {
                     capture_micros,
                     paused,
                     render,
+                    options,
                     pixels: Default::default(),
                 },
             )
             .await?,
         );
-        let mut publisher = Publisher { preferred, room, video_source, limits: limits.clone(), hint, stop, budget };
+        let mut publisher = Publisher {
+            adaptive: options.adaptive,
+            preferred,
+            room,
+            video_source,
+            limits: limits.clone(),
+            hint,
+            stop,
+            budget,
+        };
         let (ready, rx) = tokio::sync::oneshot::channel();
         share.publisher = Some(tokio::spawn(async move {
             if let Err(e) = publisher.run(codec, ready, updates).await {
@@ -212,6 +245,7 @@ fn video_source_id() -> u64 {
 /// One owner serializes track changes. The underlying capture, preview and
 /// separate audio track survive a codec switch.
 struct Publisher {
+    adaptive: bool,
     preferred: Option<VideoCodec>,
     room: Arc<Room>,
     video_source: watch::Sender<Option<Target>>,
@@ -233,16 +267,21 @@ impl Publisher {
             NativeVideoSource::new(resolution, true)
         };
         let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source.clone()));
+        let (top, layers) = layers(
+            limits.max_width,
+            limits.max_height,
+            limits.max_fps,
+            limits.max_bitrate_bps,
+            self.adaptive && codec.simulcast(),
+        );
         let options = TrackPublishOptions {
+            simulcast_layers: layers,
             source: TrackSource::Screenshare,
             video_codec: codec.livekit_codec(),
             video_encoder: codec.encoder_backend(),
-            video_encoding: Some(VideoEncoding {
-                max_bitrate: limits.max_bitrate_bps,
-                max_framerate: limits.max_fps as f64,
-            }),
+            video_encoding: Some(VideoEncoding { max_bitrate: top, max_framerate: limits.max_fps as f64 }),
             scalability_mode: codec.scalability_mode(),
-            simulcast: codec.simulcast(),
+            simulcast: codec.simulcast() && (!self.adaptive || top < limits.max_bitrate_bps),
             // WebRTC semantics: MaintainResolution drops frames to keep text
             // sharp, MaintainFramerate lowers resolution to keep motion smooth.
             degradation_preference: Some(match hint {
@@ -297,6 +336,9 @@ impl Publisher {
         mut updates: watch::Receiver<(ScreenShareLimits, ContentHint, Option<VideoCodec>)>,
     ) -> Result<(), MediaError> {
         let mut caps = Capabilities::local().clone();
+        if self.adaptive {
+            caps.for_simulcast();
+        }
         let mut sid = match self.publish_with_fallback(&mut codec, &mut caps).await {
             Ok(id) => id,
             Err(e) => {
@@ -323,7 +365,7 @@ impl Publisher {
                 changed = self.limits != limits || self.hint != hint;
                 self.limits = limits;
                 self.hint = hint;
-                self.preferred = preferred;
+                self.preferred = preferred.or(self.adaptive.then_some(VideoCodec::H264));
                 if changed {
                     self.budget.store(100, Ordering::Relaxed);
                 }
@@ -441,6 +483,7 @@ impl Output {
 }
 
 struct Delivery {
+    options: CaptureOptions,
     capture_micros: Arc<std::sync::atomic::AtomicU64>,
     paused: Arc<AtomicBool>,
     render: Arc<AtomicU32>,
@@ -461,6 +504,8 @@ impl Delivery {
             self.limits.max_width = target.limits.max_width;
             self.limits.max_height = target.limits.max_height;
         }
+        let (cropped, w, h) = crop_frame(i420, w, h, self.options.crop);
+        i420 = cropped;
         let scale = if self.hint == ContentHint::Motion {
             (self.budget.load(Ordering::Relaxed) as f64 / 100.0).sqrt()
         } else {
@@ -531,6 +576,7 @@ async fn spawn_capture(
                 let percent = if hint == ContentHint::Detail { cadence.load(Ordering::Relaxed) } else { 100 };
                 Duration::from_secs_f64(100.0 / (fps.max(1) as f64 * percent as f64))
             };
+            let hide_cursor = delivery.options.hide_cursor;
             let mut pointer = crate::cursor::CursorOverlay::new(&source);
 
             #[cfg(windows)]
@@ -566,7 +612,9 @@ async fn spawn_capture(
                                     let (y, u, v) = i420.data_mut();
                                     // RGBA, which libyuv calls "ABGR".
                                     yuv_helper::abgr_to_i420(data, w * 4, y, sy, u, su, v, sv, ew as i32, eh as i32);
-                                    pointer.draw(&mut i420);
+                                    if !hide_cursor {
+                                        pointer.draw(&mut i420);
+                                    }
                                     delivery.frame(i420, ew, eh);
                                     delivery
                                         .capture_micros
@@ -607,7 +655,9 @@ async fn spawn_capture(
                     let (sy, su, sv) = i420.strides();
                     let (y, u, v) = i420.data_mut();
                     yuv_helper::argb_to_i420(frame.data(), frame.stride(), y, sy, u, su, v, sv, w, h);
-                    pointer.draw(&mut i420);
+                    if !hide_cursor {
+                        pointer.draw(&mut i420);
+                    }
                     delivery.frame(i420, w as u32, h as u32);
                     if let Ok(start) = started.lock() {
                         delivery.capture_micros.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -638,6 +688,73 @@ async fn spawn_capture(
 }
 
 /// Largest even size within `max_w × max_h` that keeps the aspect ratio.
+fn layers(w: u32, h: u32, fps: u32, bps: u64, adaptive: bool) -> (u64, Option<Vec<livekit::options::VideoPreset>>) {
+    use livekit::options::VideoPreset;
+    if !adaptive || bps < 1_500_000 || h <= 360 || w < 640 {
+        return (bps, None);
+    }
+    let mut extra = vec![];
+    let mut top = bps;
+    for (height, rate, cap) in [(360, 15, 500_000), (720, 30, 2_500_000)] {
+        if h <= height || (height == 720 && (bps < 5_000_000 || w < 960)) {
+            continue;
+        }
+        let layer = cap.min(bps / 5);
+        extra.push(VideoPreset::new(
+            ((u64::from(w) * u64::from(height) / u64::from(h)) as u32 & !1).max(2),
+            height,
+            layer,
+            fps.min(rate) as f64,
+        ));
+        top -= layer;
+    }
+    (top, Some(extra))
+}
+
+fn crop_frame(frame: I420Buffer, w: u32, h: u32, margins: [u8; 4]) -> (I420Buffer, u32, u32) {
+    if margins == [0; 4] || w < 4 || h < 4 {
+        return (frame, w, h);
+    }
+    let edge = |n: u32, p: u8| (n * u32::from(p.min(45))).div_ceil(200) * 2;
+    let x = edge(w, margins[0]).min(w - 2);
+    let y = edge(h, margins[1]).min(h - 2);
+    let cw = (w - x).saturating_sub(edge(w, margins[2])).max(2);
+    let ch = (h - y).saturating_sub(edge(h, margins[3])).max(2);
+    let mut out = I420Buffer::new(cw, ch);
+    let (a, b, c) = frame.strides();
+    let (d, e, f) = out.strides();
+    let (yy, u, v) = frame.data();
+    let (dy, du, dv) = out.data_mut();
+    for (src, dst, stride, pitch, div) in [(yy, dy, a, d, 1), (u, du, b, e, 2), (v, dv, c, f, 2)] {
+        for row in 0..ch / div {
+            let start = ((row + y / div) * stride + x / div) as usize;
+            let at = (row * pitch) as usize;
+            let width = (cw / div) as usize;
+            dst[at..at + width].copy_from_slice(&src[start..start + width]);
+        }
+    }
+    (out, cw, ch)
+}
+
+#[test]
+fn crop_respects_plane_strides_and_budget() {
+    let mut src = I420Buffer::new(100, 50);
+    let sy = src.strides().0;
+    let (y, u, v) = src.data_mut();
+    y[(sy * 6 + 10) as usize] = 57;
+    u.fill(123);
+    v.fill(42);
+    let (out, w, h) = crop_frame(src, 100, 50, [10; 4]);
+    assert_eq!((w, h), (80, 38));
+    let (y, u, v) = out.data();
+    assert_eq!((y[0], u[0], v[0]), (57, 123, 42));
+    let (top, low) = layers(2560, 1440, 60, 12_000_000, true);
+    let low = low.unwrap();
+    assert_eq!(low.len(), 2);
+    assert_eq!(top + low.iter().map(|p| p.encoding.max_bitrate).sum::<u64>(), 12_000_000);
+    assert!(layers(640, 360, 15, 500_000, true).1.is_none());
+}
+
 fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if w <= max_w && h <= max_h {
         return (w, h);
@@ -658,6 +775,7 @@ mod tests {
         let (_tx, video_source) = Output::channel();
         let (preview, rx) = watch::channel(None);
         let mut delivery = Delivery {
+            options: Default::default(),
             preview,
             video_source,
             limits: ScreenShareLimits {

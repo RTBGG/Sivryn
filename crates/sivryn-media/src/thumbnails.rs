@@ -126,7 +126,7 @@ pub(crate) fn downscale(data: &[u8], stride: usize, width: i32, height: i32, edg
             out[o..o + 4].copy_from_slice(&[(r / n) as u8, (g / n) as u8, (b / n) as u8, 255]);
         }
     }
-    Some(RgbaFrame { width: tw, height: th, data: out })
+    Some(RgbaFrame { packed_i420: false, width: tw, height: th, data: out })
 }
 
 #[cfg(test)]

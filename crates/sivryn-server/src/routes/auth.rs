@@ -140,3 +140,68 @@ pub async fn oidc_start(State(state): State<AppState>) -> ApiResult<()> {
     }
     Err(ApiError::NotImplemented("OIDC login is not implemented yet"))
 }
+
+use sivryn_protocol::api::SessionInfo;
+
+pub async fn sessions(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<Vec<SessionInfo>>> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT s.public_id, s.token_hash=$2 AS current_session, d.name, s.platform,
+        (extract(epoch from coalesce(s.last_active,s.created_at))*1000)::bigint AS active,
+        (extract(epoch from s.created_at)*1000)::bigint AS created
+        FROM sessions s LEFT JOIN devices d ON d.id=s.device_id AND d.user_id=s.user_id
+        WHERE s.user_id=$1 AND s.expires_at>now() ORDER BY s.created_at DESC",
+    )
+    .bind(auth.id.0)
+    .bind(auth::token_hash(&auth.token))
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| SessionInfo {
+                id: r.get("public_id"),
+                current: r.get("current_session"),
+                name: r.get("name"),
+                platform: r.get("platform"),
+                last_active: r.get("active"),
+                created_at: r.get("created"),
+            })
+            .collect(),
+    ))
+}
+
+pub async fn label(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json((device, platform)): Json<(sivryn_protocol::DeviceId, String)>,
+) -> ApiResult<StatusCode> {
+    db::require_own_device(&state.db, device, auth.id).await?;
+    if !matches!(platform.as_str(), "windows" | "macos" | "linux" | "android" | "ios") {
+        return Err(ApiError::BadRequest("invalid platform".into()));
+    }
+    sqlx::query("UPDATE sessions SET device_id=$1, platform=$2, last_active=now() WHERE token_hash=$3 AND user_id=$4")
+        .bind(device.0)
+        .bind(platform)
+        .bind(auth::token_hash(&auth.token))
+        .bind(auth.id.0)
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn revoke(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let result = sqlx::query("DELETE FROM sessions WHERE public_id=$1 AND user_id=$2 AND token_hash<>$3")
+        .bind(id)
+        .bind(auth.id.0)
+        .bind(auth::token_hash(&auth.token))
+        .execute(&state.db)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

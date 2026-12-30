@@ -5,7 +5,7 @@ use sivryn_media::stats::{CallStats, ConnectionQuality, QualityLimitationReason,
 use std::time::Duration;
 
 #[cfg(windows)]
-fn working_set() -> Option<usize> {
+pub(super) fn working_set() -> Option<usize> {
     use windows::Win32::System::{
         ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::GetCurrentProcess,
@@ -17,7 +17,7 @@ fn working_set() -> Option<usize> {
         .then_some(info.WorkingSetSize)
 }
 #[cfg(not(windows))]
-fn working_set() -> Option<usize> {
+pub(super) fn working_set() -> Option<usize> {
     None
 }
 
@@ -148,7 +148,7 @@ fn report(snapshot: Option<&CallStats>) -> serde_json::Value {
         json!({"encrypted":s.encrypted,"ping_ms":s.ping_ms,"jitter_ms":s.jitter_ms,"loss_percent":s.loss_percent,
         "available_outgoing_bps":s.available_outgoing_bps,"audio_bps":s.audio_bps,"screens":screens})
     });
-    json!({"version":crate::updater::current_version(),"os":crate::diagnostics::os_version(),"graphics":graphics,
+    json!({"previous_unclean_exit":crate::diagnostics::UNCLEAN.load(std::sync::atomic::Ordering::Relaxed),"version":crate::updater::current_version(),"os":crate::diagnostics::os_version(),"graphics":graphics,
     "encoders":caps.encode,"decoders":caps.decode,"hardware":caps.hardware,"nvenc":caps.nvenc,"amf":caps.amf,"call":call})
 }
 
@@ -244,6 +244,7 @@ pub fn Statistics() -> Element {
                                 })}
                             }
                         }
+                        {row("ICE",s.ice.clone().unwrap_or_else(||"—".into()))}
                         {row("Ping",metric(s.ping_ms,1.0,"ms",0))}
                         {row("Audio-Jitter",metric(s.jitter_ms,1.0,"ms",1))}
                         {row(t("stats.loss"),metric(s.loss_percent,1.0,"%",1))}
@@ -264,6 +265,7 @@ pub fn Statistics() -> Element {
                             {row(t("share.resolution"),if screen.width>0 {format!("{} × {}",screen.width,screen.height)} else {String::new()})}
                             {row(t("share.fps"),metric((screen.width>0).then_some(screen.fps),1.0,"FPS",0))}
                             {row("Codec",screen.codec.clone())}
+                            {row(t("health.bottleneck"),t(if s.loss_percent.unwrap_or_default()>3. || matches!(screen.limitation,Some(QualityLimitationReason::Bandwidth)){"stats.bandwidth"}else if matches!(screen.limitation,Some(QualityLimitationReason::Cpu)) || screen.processing_ms.unwrap_or_default()*screen.fps>950. {if screen.sender.is_some(){"stats.receive"}else{"stats.send"}}else{"stats.none_reported"}).into())}
                             {row(if screen.sender.is_none(){"Encoder Ø"}else{"Decoder Ø"},metric(screen.processing_ms,1.,"ms",2))}
                             if let Some(n)=screen.dropped{{row(t("perf.loss"),n.to_string())}}
                             if screen.sender.is_none(){
@@ -281,6 +283,7 @@ pub fn Statistics() -> Element {
                                 }.into())}
                             }else{
                                 {row("Decoder",screen.decoder.clone())}
+                                if screen.efficient_decoder{span{class:"hint",{t("health.decoder")}}}
                                 {row(t("stats.bitrate"),metric(screen.bps,1e6,"Mbit/s",2))}
                             }
                         }
@@ -299,6 +302,7 @@ mod tests {
     fn report_never_exports_sender_or_arbitrary_metadata() {
         let private = "alice@192.0.2.23?token=secret";
         let snapshot = super::CallStats {
+            ice: None,
             quality: super::ConnectionQuality::Good,
             ping_ms: Some(41.),
             jitter_ms: None,
@@ -360,4 +364,28 @@ mod tests {
         assert_eq!(super::metric(Some(0.0), 1.0, "%", 1), "0.0 %");
         assert_eq!(super::metric(Some(10_400_000.0), 1_000_000.0, "Mbit/s", 2), "10.40 Mbit/s");
     }
+}
+
+#[component]
+pub(super) fn Preflight() -> Element {
+    let state = use_context::<AppState>();
+    let mut label = use_signal(String::new);
+    rsx! {div{class:"row",button{class:"button",disabled:*label.read()=="…",onclick:move |_|{
+        let Some(s)=state.session.peek().clone()else{return};
+        label.set("…".into());
+        spawn(async move{
+            let mut times=vec![];
+            for _ in 0..3{
+                let start=std::time::Instant::now();
+                if matches!(tokio::time::timeout(std::time::Duration::from_secs(4),s.api.instance_info()).await,Ok(Ok(_))){times.push(start.elapsed().as_millis())}
+            }
+            times.sort_unstable();
+            let transport=async{
+                let (url,token)=s.api.voice_probe().await.ok()?;
+                let mut key=vec![0;32];getrandom::fill(&mut key).ok()?;
+                sivryn_media::stats::probe(&url,&token,key).await
+            }.await.unwrap_or_else(||"—".into());
+            label.set(format!("ICE · {transport} · HTTP · {}/3 · {} ms",times.len(),times.get(times.len()/2).map(u128::to_string).unwrap_or_else(||"—".into())));
+        });
+    },{t("health.check")}}span{class:"muted","{label}"}}}
 }

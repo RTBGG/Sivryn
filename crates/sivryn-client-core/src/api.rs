@@ -255,6 +255,15 @@ impl ApiClient {
     }
 
     /// Ends the session on the server. The token is useless afterwards.
+    pub async fn sessions(&self) -> Result<Vec<sivryn_protocol::api::SessionInfo>, ClientError> {
+        self.get("/auth/sessions").await
+    }
+    pub async fn label_session(&self, device: DeviceId) -> Result<(), ClientError> {
+        self.post("/auth/sessions", &(device, std::env::consts::OS)).await
+    }
+    pub async fn revoke_session(&self, session: &sivryn_protocol::api::SessionInfo) -> Result<(), ClientError> {
+        self.delete(&format!("/auth/sessions/{}", session.id)).await
+    }
     pub async fn logout(&self) -> Result<(), ClientError> {
         self.post("/auth/logout", &()).await
     }
@@ -275,6 +284,9 @@ impl ApiClient {
         self.get(&format!("/devices/{device}/welcomes")).await
     }
 
+    pub async fn voice_probe(&self) -> Result<(String, String), ClientError> {
+        self.post("/voice/probe", &()).await
+    }
     pub async fn join_voice(&self, channel: ChannelId) -> Result<VoiceJoinResponse, ClientError> {
         self.post(&format!("/channels/{channel}/voice/join"), &()).await
     }
@@ -292,6 +304,9 @@ impl ApiClient {
     }
 
     /// Users you can see who are online right now.
+    pub async fn set_activity(&self, value: &sivryn_protocol::api::Activity) -> Result<(), ClientError> {
+        self.post("/presence", value).await
+    }
     pub async fn presence(&self) -> Result<Vec<UserPresence>, ClientError> {
         self.get("/presence").await
     }

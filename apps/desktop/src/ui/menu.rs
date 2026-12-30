@@ -613,7 +613,7 @@ pub fn run(mut state: AppState, action: MenuAction) {
                 Ok(bytes) => tokio::task::spawn_blocking(move || {
                     let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?.to_rgba8();
                     let (width, height) = img.dimensions();
-                    copy_image(&sivryn_media::RgbaFrame { width, height, data: img.into_raw() })
+                    copy_image(&sivryn_media::RgbaFrame { packed_i420: false, width, height, data: img.into_raw() })
                 })
                 .await
                 .map_err(|e| e.to_string())

@@ -136,6 +136,11 @@ fn main() {
     println!("cargo:rustc-link-lib=static=webrtc");
     match target_os.as_str() {
         "windows" => {
+            builder.file("src/sivryn_decoder.cpp");
+            builder.file("src/sivryn_encoder.cpp");
+            for lib in ["mfplat", "mfuuid", "oleaut32", "dxguid"] {
+                println!("cargo:rustc-link-lib=dylib={lib}");
+            }
             println!("cargo:rustc-link-lib=dylib=msdmo");
             println!("cargo:rustc-link-lib=dylib=wmcodecdspuuid");
             println!("cargo:rustc-link-lib=dylib=dmoguids");

@@ -10,7 +10,10 @@ use std::{
 };
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Markers {
+    pub recent_emoji: Vec<String>,
+    pub favorite_emoji: Vec<String>,
     pub saved: Vec<(ChannelId, MessageId)>,
     pub unread: HashMap<ChannelId, MessageId>,
 }

@@ -28,6 +28,10 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
 
 ## blitz-dom 0.2.4
 
+- `src/stick_bottom.rs` restores channel offsets and scrolls to a requested message.
+  `src/input_editing.rs` and `src/events/mouse.rs` expose the selected source range
+  for the formatting toolbar. `src/hover.rs` keeps observers on the owning UI thread.
+
 - `src/stick_bottom.rs` and `src/lib.rs` expose an opt-in scroll observer
   for native wheel and scrollbar movement. The GIF picker loads the next
   page near the bottom and releases offscreen previews. The listener is
@@ -225,6 +229,13 @@ Source [LiveKit Rust SDK](https://github.com/livekit/rust-sdks), crates.io
 `webrtc-sys` 0.4.1 (Apache-2.0, see LICENSE-APACHE and NOTICE.md). Upstream
 sources retain the build inputs for all platforms. Trailing whitespace is trimmed.
 
+- On Windows, `src/video_decoder_factory.cpp` wraps AV1 and H.264 with the D3D11
+  Media Foundation decoder in `src/sivryn_decoder.cpp`. It accepts hardware NV12
+  decoder surfaces after WebRTC frame decryption. Keep the upstream software fallback.
+- `src/video_encoder_factory.cpp` and `src/sivryn_encoder.cpp` expose a probed
+  H.264 encoder to the WebRTC simulcast adapter on Windows. The media crate registers
+  the NVENC or AMF callbacks. Each layer retains a software fallback, WebRTC rate
+  control and the usual encrypted transport.
 - `src/frame_cryptor.cpp` wraps the video transformer's RTP-facing side.
   Audio and non-AV1 video continue through the existing transformer.
 - `src/packet_trailer_av1.cpp` and `include/livekit/packet_trailer_av1.h`

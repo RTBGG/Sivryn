@@ -286,7 +286,24 @@ impl MlsDevice {
         })
     }
 
-    /// Users (by identity, i.e. user ID) with devices in the channel's group.
+    /// Signing public key as displayed for out-of-band comparison.
+    pub fn public_code(&self) -> String {
+        self.signer.public().iter().map(|b| format!("{b:02x}")).collect()
+    }
+    pub fn member_codes(&self, channel: ChannelId) -> Vec<(String, String)> {
+        let Some(group) = self.groups.get(&channel) else { return vec![] };
+        group
+            .members()
+            .filter_map(|m| {
+                let id = BasicCredential::try_from(m.credential).ok()?;
+                Some((
+                    String::from_utf8_lossy(id.identity()).into_owned(),
+                    m.signature_key.iter().map(|b| format!("{b:02x}")).collect(),
+                ))
+            })
+            .collect()
+    }
+    /// Users with devices in the channel group.
     pub fn member_identities(&self, channel: ChannelId) -> Vec<String> {
         let Some(group) = self.groups.get(&channel) else { return Vec::new() };
         let mut out: Vec<String> = group
@@ -497,6 +514,22 @@ mod tests {
         let (_, reply) = bob.encrypt(channel, &content("still here")).unwrap();
         assert!(matches!(alice.process(channel, &reply).unwrap(), Incoming::Message(m) if m.body == "still here"));
         assert_eq!(alice.media_key(channel).unwrap(), bob.media_key(channel).unwrap());
+    }
+
+    #[test]
+    fn device_codes_distinguish_devices_for_the_same_user() {
+        let channel = ChannelId::new();
+        let mut alice = MlsDevice::new("alice").unwrap();
+        let mut laptop = MlsDevice::new("alice").unwrap();
+        alice.create_group(channel).unwrap();
+        let pending = alice.add_members(channel, &laptop.key_packages(1).unwrap()).unwrap();
+        alice.confirm_commit(channel).unwrap();
+        laptop.join(channel, pending.welcome.as_deref().unwrap(), &pending.ratchet_tree).unwrap();
+        let members = alice.member_codes(channel);
+        assert!(members.contains(&("alice".to_owned(), laptop.public_code())));
+        assert!(members.contains(&("alice".to_owned(), alice.public_code())));
+        assert_ne!(alice.public_code(), laptop.public_code());
+        assert_eq!(laptop.member_codes(channel), members);
     }
 
     #[test]

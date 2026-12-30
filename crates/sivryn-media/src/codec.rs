@@ -4,6 +4,20 @@ use livekit::options::VideoCodec as LkCodec;
 use livekit::webrtc::rtp_sender::VideoEncoderBackend;
 use sivryn_protocol::media::VideoCodec;
 
+/// Only affects incoming video. The Windows factory keeps the standard
+/// WebRTC decoder available for every format when hardware is unavailable.
+pub fn hardware_decode(allow: bool) {
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "C" {
+            fn sivryn_hardware_decode(allow: bool);
+        }
+        sivryn_hardware_decode(allow)
+    }
+    #[cfg(not(windows))]
+    let _ = allow;
+}
+
 /// Video codecs the local GPU can encode in hardware.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardwareEncoders {
@@ -112,8 +126,23 @@ impl Capabilities {
             }
             #[cfg(not(windows))]
             let (nvenc, amf) = (vec![], vec![]);
-            Self { decode, encode, hardware, nvenc, amf }
+            let caps = Self { decode, encode, hardware, nvenc, amf };
+            #[cfg(windows)]
+            if let Some(backend) = caps.direct(VideoCodec::H264) {
+                crate::simulcast::register(backend);
+            }
+            caps
         })
+    }
+
+    pub(crate) fn for_simulcast(&mut self) {
+        // Use the WebRTC adapter so every layer gets its own rate control,
+        // keyframe requests and per-layer fallback.
+        if self.direct(VideoCodec::H264).is_some() {
+            self.hardware.push(VideoCodec::H264);
+        }
+        self.nvenc.clear();
+        self.amf.clear();
     }
 
     pub fn direct(&self, codec: VideoCodec) -> Option<Direct> {

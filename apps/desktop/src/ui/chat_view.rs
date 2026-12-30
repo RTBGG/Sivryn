@@ -63,10 +63,19 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
     let name = state.channel_name(channel);
     let ready = state.groups_ready.read().contains(&channel);
     let show_members = !side && state.settings.read().member_list && kind != ChannelKind::Dm;
+    let view = super::inbox::use_window(state, channel);
+    let watch = view.watch;
+    let restore = view.restore.map(|y| y.to_string());
+    let follow = if view.follow { "on" } else { "off" };
+    let target = view.target;
+    let point = target.read().clone();
     let messages = state.messages.read();
     let list = messages.get(&channel).map(Vec::as_slice).unwrap_or_default();
     let queue = state.outbox.read();
-    let rows: Vec<_> = list.iter().chain(queue.iter().filter(|p| p.channel == channel).map(|p| &p.row)).collect();
+    let rows: Vec<_> = list[view.range]
+        .iter()
+        .chain(queue.iter().filter(|p| view.follow && p.channel == channel).map(|p| &p.row))
+        .collect();
     let compact = state.settings.read().appearance.compact;
     let me = state.me();
     let icon = match kind {
@@ -132,7 +141,7 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
             div { class: "chat-body",
                 div { class: "chat-column",
                     div { class: "message-viewport",
-                        div { class: "messages", "data-stick-bottom": "{channel}",
+                        div { class: "messages", "data-stick-bottom": "{channel}", "data-motion":"{state.settings.read().appearance.motion}","data-scroll-watch":"{watch}","data-scroll-to":"{point}","data-restore":restore,"data-follow":"{follow}",
                             // Pushes a short history to the bottom, next to the message box.
                             div { class: "messages-spacer" }
                             if rows.is_empty() {
@@ -156,11 +165,17 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
                                         reply: reply_preview(state, list, msg),
                                         grouped: !compact && continues_group(&rows, i),
                                         arriving: msg.arrived.is_some_and(|at| at >= opened),
-                                        compact,
+                                        compact,focused:point==msg.id.to_string(),
                                     }
                                 }
                             }
                             div { class: "messages-end" }
+                        }
+                        if view.below {
+                            button{class:"button primary jump-latest",onclick:move |_|super::inbox::latest(state,channel,target),{t("inbox.latest")}}
+                        }
+                        if let Some(id)=state.first_unread.read().get(&channel).copied(){
+                            button{class:"button jump-unread",onclick:move |_|{state.first_unread.write().remove(&channel);state.jump.set(Some((channel,id)));},{t("inbox.first")}}
                         }
                     }
                     if ready {
@@ -234,6 +249,9 @@ fn reply_preview(state: AppState, list: &[ChatMessage], msg: &ChatMessage) -> Op
 
 fn excerpt(state: AppState, m: &ChatMessage) -> String {
     let Some(content) = &m.content else { return t("chat.locked").into() };
+    if content.body.contains("||") {
+        return t("format.spoiler").to_owned();
+    }
     // Excerpts are shown in the open channel.
     let guild = state.channel.peek().and_then(|c| state.guild_of(c));
     let body: String =
@@ -249,6 +267,7 @@ fn excerpt(state: AppState, m: &ChatMessage) -> String {
 
 #[component]
 fn MessageView(
+    #[props(default)] focused: bool,
     channel: ChannelId,
     msg: ChatMessage,
     reply: Option<(Option<UserId>, String)>,
@@ -302,7 +321,7 @@ fn MessageView(
         (false, true) => "msg grouped",
         (false, false) => "msg",
     };
-    let highlight = if editing || replying { " highlight" } else { "" };
+    let highlight = if focused || editing || replying { " highlight" } else { "" };
     let motion = if msg.leaving {
         " leaving"
     } else if arriving {
@@ -321,6 +340,9 @@ fn MessageView(
     };
     let actions = rsx! {
         div { class: "msg-actions",
+            for glyph in emoji::QUICK.into_iter().take(3){
+                div{class:"msg-action emoji","data-tooltip":emoji::label(glyph),onclick:move |_|toggle_reaction(state,channel,id,glyph.to_owned()),"{glyph}"}
+            }
             div { class: "msg-action", title: t("menu.add_reaction"), onclick: move |_| emoji_picker::open_for_reaction(state, channel, id),
                 Svg { icon: Icon::Smile, size: 18 }
             }
@@ -520,9 +542,22 @@ fn use_reaction_badges(reactions: &[(String, Vec<UserId>)]) -> Rc<RefCell<Vec<Re
 }
 
 /// Text with clickable links, attachments, previews and reactions.
+#[component]
+fn Spoiler(text: String) -> Element {
+    let mut visible = use_signal(|| false);
+    rsx! {span{class:"spoiler",onclick:move |_|visible.toggle(),if *visible.read(){"{text}"}else{" ░░ Spoiler ░░ "}}}
+}
+
 fn formatted_body(state: AppState, channel: ChannelId, body: &str, jumbo: bool, edited: bool) -> Element {
     let list = if body.contains(':') { custom_emoji::available(state, channel) } else { Vec::new() };
     let jumbo = jumbo || custom_emoji::jumbo(&list, body);
+    if let Some(parts) = crate::markdown::spoiler_parts(body) {
+        return rsx! {div{class:"msg-body selectable",for (i,part) in parts.into_iter().enumerate(){
+            if i%2==1{Spoiler{key:"{i}-{part}",text:part.to_owned()}}else{span{"{part}"}}
+        }
+        if edited {span{class:"msg-edited"," ({t(\"chat.edited\")})"}}
+        }};
+    }
     let blocks = crate::markdown::blocks(body);
     let count = blocks.len();
     let size = if jumbo { "jumbo" } else { "" };
@@ -537,7 +572,7 @@ fn formatted_body(state: AppState, channel: ChannelId, body: &str, jumbo: bool, 
                             move |_|menu::copy_to_clipboard(&code)
                         }}
                     }
-                    div{class:"selectable",{code.strip_suffix('\n').unwrap_or(&code).to_string()}}
+                    div{class:"selectable",for (text,kind) in crate::markdown::highlight(code.strip_suffix('\n').unwrap_or(&code)){span{class:"{kind}","{text}"}}}
                     if edited && i+1==count{span{class:"msg-edited",{t("chat.edited")}}}
                 }
             }else{
@@ -1026,6 +1061,10 @@ fn pick_suggestion(mut state: AppState, channel: ChannelId, suggestion: &Suggest
 fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element {
     let mut state = use_context::<AppState>();
     let composer = state.composer.read().get(&channel).cloned().unwrap_or_default();
+    let mut selection = use_signal(|| None::<(usize, usize)>);
+    let mut read_selection = move || {
+        selection.set(blitz_dom::input_editing::selected_range());
+    };
     // Escape dismisses suggestions until the draft changes.
     let mut selected = use_signal(|| 0usize);
     let last_typing = use_signal(|| None::<std::time::Instant>);
@@ -1154,6 +1193,20 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                     }
                 }
             }
+            if let Some(range)=*selection.read(){
+                div{class:"inbox-tabs",
+                    for (tag,label) in [("**","B"),("*","I"),("~~","S"),("`","Code"),(">","❯"),("||","Spoiler")]{
+                        button{class:"button ghost",onmousedown:move |e|{
+                            e.prevent_default();
+                            let draft=state.composer.peek().get(&channel).and_then(|c|crate::markdown::wrap(&c.draft,range,tag));
+                            if let Some(draft)=draft {
+                                state.composer.write().entry(channel).or_default().draft=draft;state.save_draft(channel);
+                            }
+                            selection.set(None);focus_composer(channel);
+                        },"{label}"}
+                    }
+                }
+            }
             div { class: if drag { "composer drop" } else { "composer" },
                 div { class: "composer-button", title: t("chat.attach"), onclick: move |_| pick_files(state, channel),
                     Svg { icon: Icon::CirclePlus, size: 20 }
@@ -1175,10 +1228,13 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                                 super::menu::open(state, x, y, super::menu::text_input_items());
                             }
                         },
+                        onmouseup:move |_|read_selection(),
+                        onkeyup:move |_|read_selection(),
                         value: "{composer.draft}",
                         placeholder: "{placeholder}",
                         oninput: move |e| {
-                            let text = e.value();
+                            selection.set(None);
+                            let text = crate::markdown::continue_list(e.value(),&state.composer.peek().get(&channel).map(|c|c.draft.clone()).unwrap_or_default());
                             // Replacing a textarea value moves the caret to the end in Blitz.
                             // Leave mid-text edits alone until sending.
                             let draft = if text.ends_with(':') { emoji::expand(&text) } else { text };
@@ -1229,7 +1285,7 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                     }
                 }
                 if composer.editing.is_none(){
-                    div{class:"composer-button",title:t("poll.new"),onclick:move |_|state.modal.set(Some(Modal::Poll(channel))),Svg{icon:Icon::Poll,size:18}}
+                    div{class:"composer-button",title:t("note.title"),onclick:move |_|state.modal.set(Some(Modal::Note(channel))),Svg{icon:Icon::Mic,size:18}}div{class:"composer-button",title:t("poll.new"),onclick:move |_|state.modal.set(Some(Modal::Poll(channel))),Svg{icon:Icon::Poll,size:18}}
                     div{class:"composer-button gif-open",title:t("gif.title"),onclick:move |_|state.modal.set(Some(Modal::Gifs(channel))),"GIF"}
                 }
                 div { class: "composer-button", title: t("emoji.title"), onclick: move |_| emoji_picker::open_for_composer(state, channel),
@@ -1358,6 +1414,47 @@ mod tests {
         let state = doc.vdom.in_scope(ScopeId::APP, consume_context::<AppState>);
         let channel = state.channel.peek().unwrap();
         (doc, state, channel)
+    }
+
+    #[tokio::test]
+    async fn native_jump_into_a_long_channel_and_back_to_latest() {
+        use crate::messages::Record;
+        use blitz_dom::Document;
+        let (mut doc, mut state, channel) = test_chat();
+        let author = UserId::new();
+        let records = (0..650)
+            .map(|i| Record {
+                id: MessageId::new(),
+                author,
+                created_at: i,
+                kind: MessageKind::Message,
+                target: None,
+                content: Some(MessageContent { body: format!("Line #{i}."), ..Default::default() }),
+            })
+            .collect::<Vec<_>>();
+        let rows = fold(&records);
+        let id = rows[30].id;
+        state.messages.write().insert(channel, rows);
+        while doc.poll(None) {}
+        doc.resolve(0.);
+        let list = doc.query_selector(".messages").unwrap().unwrap();
+        assert!(doc.get_node(list).unwrap().text_content().contains("Line #649."));
+        assert!(!doc.get_node(list).unwrap().text_content().contains("Line #30."));
+        state.jump.set(Some((channel, id)));
+        for _ in 0..5 {
+            while doc.poll(None) {}
+            tokio::task::yield_now().await;
+        }
+        doc.resolve(1.);
+        let hit = doc.query_selector(".msg.highlight").unwrap().unwrap();
+        assert!(doc.get_node(hit).unwrap().text_content().contains("Line #30."));
+        let y = doc.get_node(hit).unwrap().absolute_position(0., 0.).y;
+        assert!((0.0..720.).contains(&y), "jump offset {y}");
+        assert!(!doc.get_node(list).unwrap().text_content().contains("Line #649."));
+        click(&mut doc, ".jump-latest");
+        while doc.poll(None) {}
+        doc.resolve(1.3);
+        assert!(doc.get_node(list).unwrap().text_content().contains("Line #649."));
     }
 
     #[tokio::test]
@@ -1666,15 +1763,13 @@ mod tests {
         while doc.poll(None) {}
         doc.resolve(0.5);
     }
-    // Keep native renderer setup and teardown sequential on Vulkan.
-    static CHAT_RENDERER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
     async fn native_paste_adds_png_to_draft_without_sending_or_replacing_text() {
         use super::super::clipboard::TEST_IMAGE;
         use blitz_dom::Document;
         use blitz_traits::events::{BlitzKeyEvent, KeyState, UiEvent};
-        let _renderer = CHAT_RENDERER.lock().await;
+        let _renderer = crate::gpu_test::RENDERER.lock().await;
         let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
         doc.vdom.in_scope(ScopeId::APP, || {
             provide_context(dioxus_native::DioxusNativeWindowRenderer::new());
@@ -1797,7 +1892,7 @@ mod tests {
             .await
             .expect(selector);
         }
-        let _renderer = CHAT_RENDERER.lock().await;
+        let _renderer = crate::gpu_test::RENDERER.lock().await;
         TEST_HTTP
             .scope(Default::default(), async {
                 let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
@@ -2026,7 +2121,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_then_retry_encrypted_album_and_navigate_in_both_directions() {
         use blitz_dom::Document;
-        let _renderer = CHAT_RENDERER.lock().await;
+        let _renderer = crate::gpu_test::RENDERER.lock().await;
         let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
         doc.vdom.in_scope(ScopeId::APP, || {
             provide_context(dioxus_native::DioxusNativeWindowRenderer::new());
@@ -2112,6 +2207,11 @@ mod tests {
         let row = doc.query_selector(".send-status").unwrap().unwrap();
         assert!(doc.get_node(row).unwrap().text_content().contains("test.txt"));
         assert_eq!(state.outbox.peek()[0].row.body(), Some("retry 😄"));
+        let restored = outbox::restore(&session);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].row.id, id);
+        assert_eq!(restored[0].files[0].bytes.as_slice(), b"hello");
+        assert!(matches!(restored[0].status, outbox::Status::Failed(_)));
         state.session.set(Some(session.clone()));
         doc.vdom.in_scope(ScopeId::APP, || {
             outbox::resolve(state, id, true);
@@ -2127,6 +2227,7 @@ mod tests {
         assert_eq!(saved.reply_to, Some(reply));
         assert_eq!(saved.attachments[0].name, "test.txt");
         assert_eq!(saved.body, "retry 😄");
+        assert!(outbox::restore(&session).is_empty());
     }
 
     #[tokio::test]

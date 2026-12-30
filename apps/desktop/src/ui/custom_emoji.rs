@@ -62,7 +62,7 @@ pub(super) fn render(list: &[GuildEmoji], text: &str, class: &str, jumbo: bool) 
     rsx! {
         for (part,file) in split(list,text){
             if let Some(file)=file{
-                span{class:"guild-inline","data-tooltip":"{part}",Glyph{file,size:if jumbo{44}else{22}}}
+                span{class:"guild-inline","data-tooltip":"{part}",Glyph{file,size:if jumbo && part.starts_with(":sticker_"){144}else if jumbo{44}else{22}}}
             }else{span{class:"{class}","{part}"}}
         }
     }
@@ -139,7 +139,7 @@ pub(super) fn Manage(guild: GuildId) -> Element {
     };
     rsx! {
         h1{class:"section-title","{t(\"custom.title\")} · {count}/100"}
-        p{class:"muted",{t("custom.name_hint")}}
+        p{class:"muted",{t("custom.name_hint")}} p{class:"muted",{t("emoji.sticker_hint")}}
         div{class:"row custom-upload",
             input{class:"input",placeholder:":party_cat:",value:"{name}",oninput:move |e|name.set(e.value())}
             button{class:"button primary",disabled:*busy.read(),onclick:upload,{t("custom.upload")}}

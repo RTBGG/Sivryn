@@ -61,6 +61,7 @@ fn main() {
     links::register();
     // An update downloaded in an earlier session: install it and restart.
     updater::apply_pending();
+    diagnostics::start_session();
     tracing::info!("initializing client and fonts");
     sivryn_client_core::install_crypto_provider();
     ui::register_fonts();
@@ -79,5 +80,6 @@ fn main() {
     tracing::info!(hidden, "opening the window");
     diagnostics::log_displays();
     dioxus_native::launch_cfg(ui::App, Vec::new(), vec![Box::new(window)]);
+    diagnostics::clean_exit();
     tracing::info!("window closed");
 }

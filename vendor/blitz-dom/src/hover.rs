@@ -4,7 +4,7 @@
 use crate::{BaseDocument, Node, local_name};
 use blitz_traits::events::{HitResult, MouseEventButtons};
 use parley::Cluster;
-use std::sync::OnceLock;
+use std::cell::RefCell;
 
 pub enum Target<'a> {
     Tooltip(&'a str),
@@ -29,16 +29,18 @@ pub(crate) struct TextHit<'a> {
 }
 
 type Handler = Box<dyn Fn(Option<Hover<'_>>) + Send + Sync>;
-static HANDLER: OnceLock<Handler> = OnceLock::new();
+// The handler belongs to the event loop on this UI thread. A different
+// document being laid out on a worker must never clear the active tooltip.
+thread_local! {
+    static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+}
 
 pub fn set_handler(handler: impl Fn(Option<Hover<'_>>) + Send + Sync + 'static) {
-    let _ = HANDLER.set(Box::new(handler));
+    HANDLER.with_borrow_mut(|current| *current=Some(Box::new(handler)));
 }
 
 pub fn clear() {
-    if let Some(handler) = HANDLER.get() {
-        handler(None);
-    }
+    HANDLER.with_borrow(|h|if let Some(handler)=h {handler(None);});
 }
 
 fn input_text<'a>(node: &'a Node, hit: &HitResult, scale: f32) -> Option<TextHit<'a>> {
@@ -92,12 +94,12 @@ fn target<'a>(doc: &'a BaseDocument, hit: &HitResult, text: Option<TextHit<'a>>,
 
 pub(crate) fn pointer_move(doc: &BaseDocument, x: f32, y: f32, buttons: MouseEventButtons) -> Option<usize> {
     let (hit, text) = doc.try_root_element()?.hit_with_text(x, y).unzip();
-    if let Some(handler) = HANDLER.get() {
+    HANDLER.with_borrow(|h|if let Some(handler)=h {
         handler(if buttons == MouseEventButtons::None {
             hit.as_ref().and_then(|h| target(doc, h, text.flatten(), x, y))
         } else {
             None
         });
-    }
+    });
     hit.map(|hit| hit.node_id)
 }

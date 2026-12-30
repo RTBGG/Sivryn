@@ -29,6 +29,26 @@ pub struct VoiceJoinOptions {
     reconnect: bool,
 }
 
+/// An isolated ICE probe cannot enter a channel, receive media or ring a peer.
+pub async fn probe(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<(String, String)>> {
+    let grants = VideoGrants {
+        room_join: true,
+        room: format!("probe-{}", auth.id),
+        can_publish: Some(false),
+        can_publish_data: Some(false),
+        can_subscribe: Some(false),
+        can_update_own_metadata: Some(false),
+        ..Default::default()
+    };
+    let token = AccessToken::with_api_key(&state.config.livekit.api_key, &state.config.livekit.api_secret)
+        .with_identity("probe")
+        .with_ttl(Duration::from_secs(30))
+        .with_grants(grants)
+        .to_jwt()
+        .map_err(|e| anyhow::anyhow!("signing probe token: {e}"))?;
+    Ok(Json((state.config.livekit.public_url.clone(), token)))
+}
+
 pub async fn join(
     State(state): State<AppState>,
     auth: AuthUser,

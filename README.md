@@ -13,20 +13,34 @@ server under your own domain with a single `docker compose up`.
 - **Voice and video** over a LiveKit SFU. Sivryn's own audio engine brings AI noise
   suppression (DeepFilterNet3 or RNNoise), echo cancellation, voice activity or push-to-talk
   with global hotkeys, per-user volume and screen share audio that never echoes your friends'
-  voices back. Cameras are published with simulcast.
+  voices back. Follow the Windows default or communications device. A disconnected
+  pinned microphone stays silent until it returns. The in-call mixer has separate
+  streams, voices, media and notification levels, optional balancing and ducking.
+  Under Appearance, enable the voice overlay for windowed games. Ctrl+Shift+F9 hides
+  or shows it. Cameras are published with simulcast.
 - **Microphone test.** Check input and filtered levels, watch voice activation and compare
   a five-second local sample with RNNoise and DeepFilterNet outside calls. Pause briefly
   before speaking to get a suggested manual threshold. Leaving the page clears the sample.
 - **Screen sharing.** Choose a preset or adjust resolution, frame rate, motion or detail,
   bitrate and preferred codec. Use the gear during sharing to apply a new quality level.
   Windows probes NVENC and experimental AMD AMF for AV1 and H.264. WebRTC remains
-  available if direct hardware encoding fails. Enable the stream overlay and adjust
+  available if direct hardware encoding fails. Enable Simulcast with automatic codec
+  selection for H.264 layers. Use the share dialog to hide the cursor, crop the edges
+  or remember app quality profiles. Ctrl+Shift+F10 switches between recent windows
+  within a call. Minimized windows pause. Enable the stream overlay and adjust
   windowed sharpening under Settings → Video. Open connection statistics in a call to
   inspect real rates or save a local JSON diagnostic report. About also offers the export.
   The sharing gear lets you pause, switch source or toggle stream sound. Resume explicitly
   after a reconnect. The gear on another person's stream controls your own reception.
   Single-layer 720p/1080p limits reduce display resolution locally. Audio only stops video
   and Pause also stops stream sound. Both leave call audio available.
+- **Hardware decoding.** Settings → Video enables D3D11 decoding by default for
+  AV1 and H.264. Sivryn tries the available adapters and Windows Media Foundation
+  transforms after frame decryption. Unsupported configurations fall back to software.
+  Reopen a stream after enabling. Check the decoder in the call statistics. For
+  example, `D3D11 DXVA NVIDIA` means the stream is using the NVIDIA decoder.
+  GPU color conversion is independent of the decoder. A copy through system memory
+  is still needed for the WebRTC frame buffer.
 - **Picture-in-picture.** Pop out a stream on Windows and drag it to another display.
   Double-click or press F11 for fullscreen, Esc to leave fullscreen, T to pin or unpin,
   M to mute, and the wheel or +/- for volume. Settings → Video can open the player
@@ -34,10 +48,25 @@ server under your own domain with a single `docker compose up`.
 - **End-to-end encryption.** Text channels use MLS (RFC 9420). Voice, camera, screen
   video and shared audio require an MLS media key. Keys change with the channel's
   MLS epoch. Signaling and participant metadata are visible to the service.
-  Upgrade server and clients to Alpha 28 together and rejoin existing calls.
+  Upgrade the server to Alpha 33 for sessions, activity and the connection check.
+  Database migration 0011 runs on startup. Rejoin calls after upgrading.
   Encrypted AV1 requires Alpha 28 or later on all endpoints.
   Servers can let new members read earlier messages through history keys that only travel
   inside MLS.
+- **Account and devices.** Account settings show active sessions and allow remote
+  sign-out. Compare the public device code over an independent channel. For offline
+  history transfer, first synchronize both devices on the same account, open the same
+  chat and enter the other device's public code on each. Export on the source device.
+  Keep the file and secret separate. Anyone with both can read the exported content.
+  Import fills matching locked records only, up to 10,000 recent messages and 32 MiB.
+  It does not import identity keys, MLS state or attachment files. No transfer service
+  is involved. Delete both copies of the export after use.
+- **Presence.** A temporary status and optional foreground game name are visible to
+  your contacts, fellow guild members and the server. Game detection only reports
+  the executable name you choose. Leave the field empty to disable it.
+- **Voice notes.** Outside a call, record up to 90 seconds, preview or discard the
+  recording and attach it to the draft. The Ogg Opus file follows the ordinary
+  encrypted attachment path. Recipients can play it at 0.5× to 2× speed.
 - **Chat history.** Search locally decrypted messages and file names from one or
   all chats. Combine filters, e.g. `von:alex in:chat hat:bild nach:2026-01-01`.
   `hat:` accepts `bild`, `video`, `datei` and `link`. English equivalents are
@@ -48,7 +77,8 @@ server under your own domain with a single `docker compose up`.
   The encrypted account store keeps text drafts, mentions and replies
   per channel. Paste a screenshot with Ctrl+V or use Paste in the message
   box. On Windows, copied image files also work. Review attachments in the
-  draft and crop still images before sending. Draft attachments are session-only. Markdown supports inline code,
+  draft and crop still images before sending. Draft attachments are session-only until
+  you send the message. Markdown supports inline code,
   fenced code blocks with a copy button, emphasis, lists, quotes and headings.
   Right-click a message to pin it. Shared pins require server 0.1.0-alpha.27
   or later and Manage Messages in guild channels. The server stores pin metadata
@@ -74,12 +104,15 @@ server under your own domain with a single `docker compose up`.
   sharing. Replies, edits, reactions, emoji, @mentions of people and #channels, link previews and files (images, GIFs, videos with
   an inline player), all end-to-end encrypted.
 - **Sending and reconnecting.** Messages appear immediately and link previews load in
-  the background. Retry or discard failed sends and edits before signing out or
-  quitting. Sivryn catches up on missed messages and can rejoin interrupted calls
+  the background. Pending sends, including attachments, are saved in the encrypted
+  account store. After a restart, retry or discard them manually on that device.
+  Sivryn catches up on missed messages and can rejoin interrupted calls
   with your mute and deafen settings intact.
 - **Emoji shortcuts.** Type `:smile:` for 😄 or start with `:sm` to see suggestions. Use
   the arrow keys and Tab or Enter to pick one, or click it. Escape dismisses the list.
   Hover over an emoji to see its shortcut. Reactions also show who reacted.
+  Right-click a picker emoji to favorite it. For guild stickers, upload server emoji
+  with names starting with `sticker_`.
 - **Easy to self-host:** Docker Compose with automatic HTTPS via Caddy, PostgreSQL and LiveKit.
   Media runs on two ports.
 - **Native desktop client** built with Dioxus Native: a GPU-rendered UI with no webview,
@@ -187,6 +220,30 @@ to Coolify's proxy, lets Coolify generate all secrets and needs no repository fi
 Registration mode and screen share limits are listed under the resource's environment variables.
 For a fresh database, set `SIVRYN_POSTGRES_VERSION=19` before the first deployment.
 
+### Optional TURN relay
+
+If a network blocks direct media, try the connection test in About. To add the
+embedded LiveKit relay, replace the disabled `turn` section in
+[`deploy/livekit.yaml`](deploy/livekit.yaml). For a deployment with a dedicated
+public IP for TURN, use a separate DNS name and a valid certificate for that name.
+
+```yaml
+turn:
+  enabled: true
+  domain: turn.example.org
+  tls_port: 443
+  udp_port: 3478
+  cert_file: /etc/turn/fullchain.pem
+  key_file: /etc/turn/privkey.pem
+```
+
+Mount the certificate and key read-only in the LiveKit container and expose
+TCP 443 and UDP 3478 on the TURN address. The default Caddy mapping already
+binds TCP 443 on all interfaces. Bind it to the web IP before assigning TCP 443
+on a second IP to LiveKit, or use a separate host. Update firewall rules and
+restart LiveKit. Test from a restricted network and check for TURN in call
+statistics. See the [LiveKit deployment guide](https://docs.livekit.io/home/self-hosting/deployment/).
+
 ### Screen share quality
 
 Every limit is configurable per instance in `deploy/.env`:
@@ -198,7 +255,11 @@ Every limit is configurable per instance in `deploy/.env`:
 | `SIVRYN_SCREENSHARE_MAX_BITRATE` | `12000000` | bits per second |
 | `SIVRYN_SCREENSHARE_CODECS` | `av1,h264` | Preference order among compatible codecs. The sender prefers hardware encoding and uses H.264 or VP8 for legacy viewers |
 
-The bitrate is an upper limit for the main video layer. WebRTC adapts to
+The bitrate is a ceiling. In optional H.264 simulcast mode, a 1440p share can
+allocate up to 0.5 Mbit/s for 360p and 2.5 Mbit/s for 720p, leaving the rest
+for the highest layer. Lower limits reduce or omit extra layers. The Windows
+adapter allows up to three simultaneous H.264 hardware sessions with independent
+software fallback. Explicit AV1 keeps a single resolution. WebRTC adapts to
 scene complexity and available bandwidth. In the sender's connection
 statistics, compare the server limit and encoder target with the actual
 outgoing bitrate (all screen layers combined). The estimated upload covers
@@ -246,7 +307,13 @@ On a test instance with LiveKit configured, also set `SIVRYN_TEST_LIVEKIT=1` to 
 voice channel joins, encrypted audio and video, codec changes and key rotation.
 For an isolated 1440p30 software H.264 benchmark, set `SIVRYN_TEST_MOTION=1`
 and run `cargo test -p sivryn-media live_1440p_motion -- --nocapture`.
-These tests generate their own inputs without accessing the microphone or desktop.
+Set `SIVRYN_TEST_SIMULCAST=1` for the same benchmark with three hardware layers
+and viewer resolution changes. On NVENC hosts, add `SIVRYN_TEST_LAYER_FAILURE=1`
+to simulate a failed 720p session. Use `SIVRYN_TEST_DECODER=hardware`, `software`
+or `handoff` with `cargo test -p sivryn-media live_codec_change_and_measured_streams`
+to assert the receive path, including a live GPU-to-software switch on a 1440p host.
+Run these modes in separate test processes. They generate synthetic input.
+Set `SIVRYN_TEST_GPU=1` for the desktop color conversion and readback test.
 The native UI tests run without a window and exercise the composer, hover targets and animations.
 
 The first build of `sivryn-media` and `sivryn-desktop` downloads a prebuilt libwebrtc
@@ -266,13 +333,19 @@ Design decisions and their trade-offs are documented in [docs/ARCHITECTURE.md](d
 
 ### Releases
 
-Pushing a version tag runs [`release.yml`](.github/workflows/release.yml):
+Push the version commit to `main` and tag that exact revision. For alpha releases,
+start the commit message with `Release Alpha ` to build the optimized Windows
+artifact in [CI](.github/workflows/ci.yml). The tag workflow waits for successful
+push CI on the matching SHA. It verifies the artifact's revision and checksum or
+rebuilds if the artifact has expired or is missing. Test and release caches are
+separate. Tag builds only read caches. A typical push looks like this.
 
 ```sh
 git tag -a v0.1.0-alpha.2 -m "Sivryn v0.1.0-alpha.2"
-git push origin v0.1.0-alpha.2
+git push --atomic origin main refs/tags/v0.1.0-alpha.2
 ```
 
+The [release workflow](.github/workflows/release.yml) validates the signed feed and current packages before publication.
 It attaches the installer (`Sivryn.Desktop-win-Setup.exe`), the update packages and feed,
 a portable `sivryn-desktop-<tag>-windows-x64.exe` and `SHA256SUMS.txt` to the GitHub release
 and pushes the server image to `ghcr.io/rtbgg/sivryn-server:<version>`. Tags with a suffix such

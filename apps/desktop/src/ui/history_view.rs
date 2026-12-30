@@ -380,7 +380,8 @@ pub(super) fn HistoryDialog(
                             }else{p{class:"muted",{t("find.missing")}}}
                             div{class:"row",
                                 if focus.read().is_none(){
-                                    button{class:"button ghost",onclick:move |_|focus.set(Some((ch,id))),{if gallery{t("library.goto")}else{t("find.context")}}}
+                                    button{class:"button",onclick:move |_|super::inbox::go(state,ch,id),{t("library.goto")}}
+                                    button{class:"button ghost",onclick:move |_|focus.set(Some((ch,id))),{t("find.context")}}
                                 }
                                 if state.markers.read().saved.contains(&(ch,id)){
                                     button{class:"button ghost",onclick:move |_|super::comfort::bookmark(state,ch,id),{t("saved.remove")}}

@@ -56,14 +56,14 @@ fn key_name(_vk: u16) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn is_down(vk: u16) -> bool {
+pub(crate) fn is_down(vk: u16) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     // SAFETY: reads the asynchronous key state; no side effects.
     (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
 }
 
 #[cfg(not(windows))]
-fn is_down(_vk: u16) -> bool {
+pub(crate) fn is_down(_vk: u16) -> bool {
     false
 }
 

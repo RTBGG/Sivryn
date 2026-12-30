@@ -37,6 +37,7 @@ pub struct Settings {
     /// Attach previews of the first link to messages you send.
     pub link_previews: bool,
     pub remove_exif: bool,
+    pub compress_images: bool,
     /// Fetch visible KLIPY GIFs directly from the provider in chat.
     pub auto_load_klipy: bool,
     /// Folded channel categories.
@@ -55,6 +56,7 @@ pub struct Settings {
     pub sidebar_width: f64,
     pub voice_chat_width: f64,
     pub video: VideoSettings,
+    pub share_profiles: HashMap<String, VideoSettings>,
     pub keybinds: Keybinds,
     pub appearance: Appearance,
     pub notifications: Notifications,
@@ -74,6 +76,7 @@ impl Default for Settings {
             member_list: true,
             link_previews: true,
             remove_exif: false,
+            compress_images: false,
             auto_load_klipy: true,
             collapsed_categories: Default::default(),
             confirm_voice_switch: true,
@@ -84,6 +87,7 @@ impl Default for Settings {
             sidebar_width: 252.0,
             voice_chat_width: 380.0,
             video: VideoSettings::default(),
+            share_profiles: HashMap::new(),
             keybinds: Keybinds::default(),
             appearance: Appearance::default(),
             notifications: Notifications::default(),
@@ -106,6 +110,14 @@ pub struct VideoSettings {
     pub screen_codec: Option<VideoCodec>,
     pub screen_sharpness: u8,
     pub stream_overlay: bool,
+    pub hardware_decode: bool,
+    pub cursor: bool,
+    pub crop: [u8; 4],
+    pub privacy: bool,
+    pub adaptive: bool,
+    pub remember_profile: bool,
+    pub grid: u8,
+    pub controls: u8,
     pub auto_pip: bool,
     /// Share the shared window's (or the system's) sound along with the picture.
     pub screen_audio: bool,
@@ -125,6 +137,14 @@ impl Default for VideoSettings {
             screen_codec: None,
             screen_sharpness: 50,
             stream_overlay: false,
+            hardware_decode: true,
+            cursor: true,
+            crop: [0; 4],
+            privacy: true,
+            adaptive: false,
+            remember_profile: false,
+            grid: 0,
+            controls: 0,
             auto_pip: false,
             screen_audio: true,
             share_windows_tab: false,
@@ -251,11 +271,38 @@ pub struct Appearance {
     pub font_size: u8,
     /// Tighter message list without avatars on every line.
     pub compact: bool,
+    pub palette: String,
+    pub accent: String,
+    pub radius: u8,
+    pub density: u8,
+    pub motion: u8,
+    pub still: bool,
+    pub overlay: bool,
+    pub speaking_only: bool,
+    pub overlay_corner: u8,
+    pub overlay_scale: u8,
+    pub overlay_alpha: u8,
 }
 
 impl Default for Appearance {
     fn default() -> Self {
-        Self { theme: Theme::default(), language: Language::default(), font_size: 15, compact: false }
+        Self {
+            theme: Theme::default(),
+            language: Language::default(),
+            font_size: 15,
+            compact: false,
+            palette: String::new(),
+            accent: String::new(),
+            radius: 10,
+            density: 4,
+            motion: 100,
+            still: false,
+            overlay: false,
+            speaking_only: false,
+            overlay_corner: 0,
+            overlay_scale: 100,
+            overlay_alpha: 85,
+        }
     }
 }
 

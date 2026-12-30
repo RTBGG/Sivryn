@@ -204,7 +204,7 @@ impl Store {
         self.cipher.decrypt(&nonce, Payload { msg: ciphertext, aad: aad.as_bytes() }).map_err(|_| StoreError::Corrupt)
     }
 
-    fn put(&self, key: &str, value: &[u8]) -> Result<(), StoreError> {
+    pub(crate) fn put(&self, key: &str, value: &[u8]) -> Result<(), StoreError> {
         let sealed = self.seal(&format!("kv:{key}"), value);
         self.db.execute(
             "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -213,10 +213,59 @@ impl Store {
         Ok(())
     }
 
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    pub(crate) fn get(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let sealed: Option<Vec<u8>> =
             self.db.query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0)).optional()?;
         sealed.map(|s| self.open_sealed(&format!("kv:{key}"), &s)).transpose()
+    }
+
+    pub fn forget(&self, key: &str) -> Result<(), StoreError> {
+        self.db.execute("DELETE FROM kv WHERE key=?1", [key])?;
+        Ok(())
+    }
+    pub fn pending_keys(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.db.prepare("SELECT key FROM kv WHERE key GLOB 'pending:*' ORDER BY key")?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// An offline, per-channel transfer. The code is shown locally and never sent to the server.
+    pub fn export_chat(&self, ch: ChannelId, devices: [&str; 2]) -> Result<(String, Vec<u8>), StoreError> {
+        let records = self.records(ch, 10_000)?;
+        let bytes = serde_json::to_vec(&("sivryn-chat-v1", self.account(), ch, devices, records))
+            .map_err(|_| StoreError::Corrupt)?;
+        if bytes.len() > 32 * 1024 * 1024 {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(crate::files::encrypt(&bytes))
+    }
+    /// Only fill locked records already synced with the server. Never resurrect deleted
+    /// messages, create new identities, overwrite local content or import MLS keys.
+    pub fn import_chat(
+        &self,
+        ch: ChannelId,
+        expected: [&str; 2],
+        key: &str,
+        sealed: &[u8],
+    ) -> Result<usize, StoreError> {
+        if sealed.len() > 32 * 1024 * 1024 + 40 {
+            return Err(StoreError::Corrupt);
+        }
+        let bytes = crate::files::decrypt(key.trim(), sealed).map_err(|_| StoreError::Corrupt)?;
+        let (version, account, channel, devices, records): (String, AccountId, ChannelId, [String; 2], Vec<Record>) =
+            serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
+        if version != "sivryn-chat-v1" || devices != expected || &account != self.account() || ch != channel {
+            return Err(StoreError::Corrupt);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let mut count = 0;
+        for r in records {
+            let Some(content) = r.content else { continue };
+            let json = serde_json::to_vec(&content).map_err(|_| StoreError::Corrupt)?;
+            count+=tx.execute("UPDATE messages SET body=?1 WHERE id=?2 AND channel_id=?3 AND author_id=?4 AND created_at=?5 AND kind=?6 AND target_id IS ?7 AND body IS NULL",
+                params![self.seal(&format!("msg:{}",r.id),&json),r.id.to_string(),ch.to_string(),r.author.to_string(),r.created_at,r.kind.as_str(),r.target.map(|id|id.to_string())])?;
+        }
+        tx.commit()?;
+        Ok(count)
     }
 
     pub fn gif_library(&self) -> Result<crate::klipy::Library, StoreError> {
@@ -354,6 +403,18 @@ impl Store {
         self.records_before(channel, limit, None)
     }
 
+    pub fn first_after(&self, ch: ChannelId, id: Option<MessageId>) -> Option<MessageId> {
+        let v: String = self
+            .db
+            .query_row(
+                "SELECT id FROM messages WHERE channel_id=?1 AND kind='message' AND id>?2 ORDER BY id LIMIT 1",
+                params![ch.to_string(), id.map(|i| i.to_string()).unwrap_or_default()],
+                |r| r.get(0),
+            )
+            .ok()?;
+        v.parse().ok()
+    }
+
     pub fn records_before(
         &self,
         channel: ChannelId,
@@ -365,7 +426,7 @@ impl Store {
                  SELECT id FROM messages WHERE channel_id = ?1 AND kind = 'message' AND id < ?3 ORDER BY id DESC LIMIT ?2
              )
              SELECT id, author_id, created_at, body, kind, target_id FROM messages
-             WHERE id IN (SELECT id FROM recent) OR target_id IN (SELECT id FROM recent)",
+             WHERE channel_id=?1 AND (id IN (SELECT id FROM recent) OR target_id IN (SELECT id FROM recent))",
         )?;
         let rows = stmt.query_map(
             params![channel.to_string(), limit as i64, before.map(|id| id.to_string()).unwrap_or_else(|| "~".into())],
@@ -477,6 +538,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transfer_is_account_bound_and_only_unlocks_existing_messages() {
+        let a = store();
+        let mut b = store();
+        let ch = ChannelId::new();
+        let r = record(Some("private content"));
+        a.insert(ch, std::slice::from_ref(&r)).unwrap();
+        let pair = ["sender", "receiver"];
+        let (key, mut data) = a.export_chat(ch, pair).unwrap();
+        assert!(!data.windows(15).any(|p| p == b"private content"));
+        assert!(b.import_chat(ch, pair, &key, &data).is_err());
+        b.account = a.account.clone();
+        assert!(b.import_chat(ch, ["sender", "other-device"], &key, &data).is_err());
+        assert!(b.import_chat(ch, ["receiver", "sender"], &key, &data).is_err());
+        assert!(b.import_chat(ChannelId::new(), pair, &key, &data).is_err());
+        assert_eq!(b.import_chat(ch, pair, &key, &data).unwrap(), 0);
+        b.insert(ch, &[Record { content: None, ..r.clone() }]).unwrap();
+        assert_eq!(b.import_chat(ch, pair, &key, &data).unwrap(), 1);
+        assert_eq!(b.record(r.id).unwrap(), Some(r));
+        assert_eq!(b.import_chat(ch, pair, &key, &data).unwrap(), 0);
+        data[30] ^= 1;
+        assert!(b.import_chat(ch, pair, &key, &data).is_err());
+    }
     #[test]
     fn encrypted_draft_roundtrip_excludes_files_and_edit_sessions() {
         let s = store();
