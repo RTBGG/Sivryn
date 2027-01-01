@@ -478,6 +478,20 @@ impl ElementCx<'_> {
         if let Some(input_data) = self.text_input {
             let transform = Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
+            // A placeholder is paint-only. Keep it on one line even for a
+            // wrapping composer and leave a little room for the actual caret.
+            if input_data.editor.raw_text().is_empty()
+                && let Some(hint) = input_data.placeholder.as_ref().and_then(|hint| hint.try_layout())
+            {
+                let width = self.frame.content_box.width() as f32;
+                if width > 20.0 {
+                    let cut = (hint.width() > width).then_some(width);
+                    maybe_with_layer(scene, true, 0.58, self.transform, &self.frame.padding_box_path(), |scene| {
+                        crate::text::stroke_text_cut(self.scale, scene, hint.lines().take(1), self.context.dom, pos, cut);
+                    });
+                }
+            }
+
             // Sivryn patch: password inputs are masked, see draw_password_input.
             if self.node.attr(local_name!("type")) == Some("password") {
                 return self.draw_password_input(scene, transform, input_data);

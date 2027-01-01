@@ -65,6 +65,8 @@ mod settings_view;
 mod shell;
 mod sound;
 mod streams;
+#[cfg(test)]
+mod test_ui;
 mod updates;
 pub mod widgets;
 
@@ -127,7 +129,6 @@ pub enum Modal {
     Saved(ChannelId),
     Thread(ChannelId, MessageId),
     Poll(ChannelId),
-    Gifs(ChannelId),
     History(ChannelId, bool),
     Inbox,
     Gallery(ChannelId),
@@ -169,6 +170,8 @@ pub enum Modal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPage {
     Account,
+    Activity,
+    Devices,
     Privacy,
     Voice,
     Video,
@@ -241,6 +244,8 @@ fn close_topmost(mut state: AppState) {
         state.viewer.set(None);
     } else if state.menu.peek().is_some() {
         state.menu.set(None);
+    } else if state.picker.peek().is_some() {
+        emoji_picker::close(state);
     } else if state.modal.peek().is_some() {
         state.modal.set(None);
     } else if state.settings_page.peek().is_some() {
@@ -341,7 +346,7 @@ pub struct AppState {
     pub deafened: Signal<bool>,
     pub modal: Signal<Option<Modal>>,
     pub menu: Signal<Option<ContextMenu>>,
-    pub picker: Signal<Option<emoji_picker::PickerTarget>>,
+    picker: Signal<Option<emoji_picker::PickerTarget>>,
     pub viewer: Signal<Option<ViewerImage>>,
     viewer_request: Signal<u64>,
     /// A file is being dragged over the window.
@@ -614,6 +619,7 @@ impl AppState {
 
     /// Opens a channel (guild channel or DM) and marks it read.
     pub fn open_channel(mut self, channel: ChannelId) {
+        emoji_picker::dismiss(self);
         match self.guild_of(channel) {
             Some(guild) => {
                 self.home.set(false);
@@ -1678,6 +1684,7 @@ pub fn App() -> Element {
         let open = state.full_view.read().is_some()
             || state.viewer.read().is_some()
             || state.menu.read().is_some()
+            || state.picker.read().is_some()
             || state.modal.read().is_some()
             || state.settings_page.read().is_some();
         ESCAPABLE.store(open, std::sync::atomic::Ordering::Relaxed);
@@ -1714,13 +1721,9 @@ pub fn App() -> Element {
         "Midnight" => "--bg-0:#070912;--bg-1:#0c1020;--bg-2:#10172b;--bg-3:#19203b;--bg-4:#252f50;",
         _ => "",
     };
-    let accent = if ap.accent.len() == 6 && ap.accent.bytes().all(|b| b.is_ascii_hexdigit()) {
-        format!("--accent:#{0};--accent-hover:#{0};--accent-soft:#{0}35;", ap.accent)
-    } else {
-        String::new()
-    };
+    let accent = settings_view::accent_css(&ap.accent);
     let dynamic_css = format!(
-        ":root {{font-size:{font_size}px;}} .theme-dark {{{palette}}} .theme-dark, .theme-light {{{accent}}} .button, .composer, .input, .dialog, .tile {{border-radius:{}px;}} .msg.grouped {{padding-top:{}px;}}",
+        ":root {{font-size:{font_size}px;}} .theme-dark {{{palette}}} {accent} .button, .composer, .input, .dialog, .tile {{border-radius:{}px;}} .msg.grouped {{padding-top:{}px;}}",
         ap.radius.min(22),
         ap.density.min(14)
     );
@@ -1759,6 +1762,7 @@ pub fn App() -> Element {
         // Keyed by theme and language: Blitz bakes icon colors and text at build
         // time, so switching either rebuilds the tree.
         div { key: "{theme}-{lang}", class: "root theme-{theme} {compact}",
+            onmousedown: move |_| emoji_picker::dismiss(state),
             // Drags that may leave their element (sliders, the zoom overview)
             // and hover follow every move over the whole window, overlays too.
             onmousemove: move |e| {
@@ -1794,7 +1798,7 @@ pub fn App() -> Element {
             if state.ringing.read().is_some() {
                 call::IncomingCall {}
             }
-            if state.picker.read().is_some() {
+            if emoji_picker::floating(state) {
                 emoji_picker::EmojiPicker {}
             }
             if state.menu.read().is_some() {

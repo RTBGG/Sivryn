@@ -187,7 +187,10 @@ pub fn StatusDot(status: Option<UserStatus>, #[props(default)] class: String) ->
 #[component]
 pub fn Toggle(on: bool, onchange: EventHandler<bool>) -> Element {
     rsx! {
-        div {
+        button {
+            r#type: "button",
+            role: "switch",
+            aria_checked: on,
             class: if on { "toggle on" } else { "toggle" },
             onclick: move |_| onchange.call(!on),
             div { class: "knob" }
@@ -387,8 +390,10 @@ pub fn Segmented(value: String, options: Vec<SelectOption>, onchange: EventHandl
     rsx! {
         div { class: "segmented",
             for option in options.iter() {
-                div {
+                button {
                     key: "{option.value}",
+                    r#type: "button",
+                    aria_pressed: option.value == value,
                     class: if option.value == value { "seg active" } else { "seg" },
                     onclick: {
                         let v = option.value.clone();
@@ -411,7 +416,12 @@ pub fn IconButton(
     #[props(default = 20)] size: u32,
 ) -> Element {
     rsx! {
-        div { class: "icon-button {class}", title: "{title}", onclick: move |e| onclick.call(e),
+        button {
+            r#type: "button",
+            class: "icon-button {class}",
+            "data-tooltip": (!title.is_empty()).then_some(title.as_str()),
+            aria_label: "{title}",
+            onclick: move |e| onclick.call(e),
             Svg { icon, size }
         }
     }

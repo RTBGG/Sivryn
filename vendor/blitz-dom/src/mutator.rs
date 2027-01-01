@@ -236,6 +236,18 @@ impl DocumentMutator<'_> {
             element.id = Some(Atom::from(value))
         }
 
+        if *attr == local_name!("placeholder") {
+            if let Some(input) = element.text_input_data_mut() {
+                input.set_placeholder(
+                    &mut self.doc.font_ctx.lock().unwrap(),
+                    &mut self.doc.layout_ctx,
+                    value,
+                    self.doc.viewport.scale_f64() as f32,
+                );
+            }
+            return;
+        }
+
         if *attr == local_name!("value") {
             if let Some(input_data) = element.text_input_data_mut() {
                 // Update text input value
@@ -294,6 +306,12 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("id") {
             element.id = None;
+        }
+
+        if name.local == local_name!("placeholder") {
+            if let Some(input) = element.text_input_data_mut() {
+                input.placeholder = None;
+            }
         }
 
         // Update text input value

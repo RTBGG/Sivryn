@@ -145,24 +145,46 @@ fn VoiceIdle(channel: ChannelId) -> Element {
     let connecting = *state.connecting.read() == Some(channel);
     rsx! {
         div { class: "join",
+            if !*state.voice_chat.read() {
+                div { class: "standalone-inbox", super::inbox::InboxButton {} }
+            }
             div { class: "join-card",
-                div { class: "join-icon", Svg { icon: Icon::Volume, size: 34 } }
+                div { class: "join-icon",
+                    Svg { icon: Icon::Volume, size: 34 }
+                }
                 h2 { "{name}" }
-                super::call_stats::Preflight{}
                 if present.is_empty() {
                     p { class: "muted", {t("call.nobody_here")} }
                 } else {
                     div { class: "join-present",
                         for p in present.iter() {
-                            Avatar { key: "{p.user_id}", name: state.username(p.user_id), id: Some(p.user_id), size: 32 }
+                            Avatar {
+                                key: "{p.user_id}",
+                                name: state.username(p.user_id),
+                                id: Some(p.user_id),
+                                size: 32,
+                            }
                         }
                     }
                     p { class: "muted", "{present.len()} {t(\"call.people_here\")}" }
                 }
                 button {
                     class: if connecting { "button primary large busy" } else { "button primary large" },
-                    onclick: move |_| if connecting { hang_up(state); } else { join_channel(state, channel); },
-                    if connecting { {t("common.cancel")} } else { {t("call.join")} }
+                    onclick: move |_| {
+                        if connecting {
+                            hang_up(state);
+                        } else {
+                            join_channel(state, channel);
+                        }
+                    },
+                    if connecting {
+                        {t("common.cancel")}
+                    } else {
+                        {t("call.join")}
+                    }
+                }
+                if !connecting {
+                    super::call_stats::Preflight {}
                 }
             }
         }
@@ -678,11 +700,12 @@ pub fn CallView(#[props(default)] compact: bool) -> Element {
                 span { class: "e2ee-badge", Svg { icon: Icon::ShieldCheck, size: 14 } {t("call.e2ee")} }
                 span { class: "topbar-spacer" }
                 span { class: "muted small", "{count} {t(\"call.in_call\")}" }
-                button{class:"button ghost",title:t("watch.grid"),onclick:move |_|state.update_settings(|s|s.video.grid=(grid+1)%3),"⊞"}
+                IconButton{icon:Icon::Grid,size:18,title:t("watch.grid"),onclick:move |_|state.update_settings(|s|s.video.grid=(grid+1)%3)}
                 // Voice channels have a chat of their own.
                 if state.channel_kind(channel) == Some(sivryn_client_core::protocol::model::ChannelKind::Voice) {
                     IconButton { icon: Icon::Message, size: 18, title: t("channels.open_chat"), onclick: move |_| state.voice_chat.toggle() }
                 }
+                if !*state.voice_chat.read() {super::inbox::InboxButton{}}
             }
             }
             div { class: if focus.is_some() { "stage focus" } else { "stage" },
@@ -936,7 +959,7 @@ pub(super) fn StreamVolume(identity: String, #[props(default)] inline: bool) -> 
         }
     };
     let speaker = rsx! {
-        div { class: "icon-button", title: t("call.stream_volume"), onclick: toggle,
+        div { class: "icon-button", "data-tooltip": t("call.stream_volume"), onclick: toggle,
             if shown <= 0.0 { Svg { icon: Icon::VolumeX, size: 16 } } else { Svg { icon: Icon::Volume, size: 16 } }
         }
     };
@@ -967,7 +990,7 @@ fn FullscreenButton(sid: String) -> Element {
     rsx! {
         div {
             class: "tile-fullscreen",
-            title: t("media.fullscreen"),
+            "data-tooltip": t("media.fullscreen"),
             onclick: move |e| {
                 e.stop_propagation();
                 super::fullscreen::open(state, super::fullscreen::FullView::Feed(sid.clone()));
@@ -1147,11 +1170,11 @@ fn VideoTile(feed: VideoFeed, large: bool) -> Element {
             if hovered {
                 div { class: if placement==1{"tile-controls left"}else{"tile-controls"},onclick:move|e|e.stop_propagation(),ondoubleclick:move|e|e.stop_propagation(),
                     if large{
-                        button{class:"button",title:t("watch.controls"),onclick:move |_|state.update_settings(|s|s.video.controls=(placement+1)%3),"⋯"}
+                        button{class:"button","data-tooltip":t("watch.controls"),aria_label:t("watch.controls"),onclick:move |_|state.update_settings(|s|s.video.controls=(placement+1)%3),"⋯"}
                     }
                     if !large || placement!=2{
                     if large && showing && !paused{
-                        button{class:"button",onclick:move |_|{let native=!view.peek().native;view.set(View{native,..View::default()});},if current.native{"↔"}else{"1:1"}}
+                        button{class:"button","data-tooltip":t(if current.native{"watch.fit"}else{"watch.native"}),aria_pressed:current.native,onclick:move |_|{let native=!view.peek().native;view.set(View{native,..View::default()});},if current.native{"↔"}else{"1:1"}}
                         IconButton{icon:Icon::Copy,size:16,title:t("watch.copy"),onclick:move |_|{
                             if let Some(frame)=capture.borrow().clone(){
                                 spawn(async move{
@@ -1221,80 +1244,116 @@ pub(super) fn QualityControls(#[props(default)] draft: Option<Signal<crate::sett
     let ceiling = (server.max_bitrate_bps as f32 / 1e6).max(0.1);
     let custom = !ScreenProfile::ALL.into_iter().any(|p| p.matches(&video));
     rsx! {
-        div{class:"share-option",
-            span{class:"field-label",{t("share.profile")} if custom{" · " {t("share.custom")}}}
-            div{class:"segmented",
-                for preset in ScreenProfile::ALL{
-                    div{key:"{preset:?}",class:if preset.matches(&video) {"seg active"} else {"seg"},
-                        onclick:move |_|edit(&|v|preset.apply(v)),
-                        {match preset {
-                            ScreenProfile::Saver=>t("share.saver"),ScreenProfile::Balanced=>t("share.balanced"),
-                            ScreenProfile::Gaming=>"Gaming",ScreenProfile::High=>t("share.high"),ScreenProfile::Text=>t("share.text"),
-                        }}
-                    }
+        div { class: "share-option",
+            span { class: "field-label",
+                {t("share.profile")}
+                if custom {
+                    " · "
+                    {t("share.custom")}
                 }
             }
-        }
-        div { class: "share-option",
-            span { class: "field-label", {t("share.resolution")} }
             div { class: "segmented",
-                for r in ScreenResolution::ALL {
+                for preset in ScreenProfile::ALL {
                     div {
-                        key: "{r:?}",
-                        class: if video.screen_resolution == r { "seg active" } else { "seg" },
-                        onclick: move |_| edit(&|v| v.screen_resolution = r),
-                        "{r.label()}"
+                        key: "{preset:?}",
+                        class: if preset.matches(&video) { "seg active" } else { "seg" },
+                        onclick: move |_| edit(&|v| preset.apply(v)),
+                        {
+                            match preset {
+                                ScreenProfile::Saver => t("share.saver"),
+                                ScreenProfile::Balanced => t("share.balanced"),
+                                ScreenProfile::Gaming => "Gaming",
+                                ScreenProfile::High => t("share.high"),
+                                ScreenProfile::Text => t("share.text"),
+                            }
+                        }
                     }
                 }
             }
         }
-        div { class: "share-option",
-            span { class: "field-label", {t("share.fps")} }
-            div { class: "segmented",
-                for fps in SCREEN_FPS {
+        div { class: "share-pair",
+            div { class: "share-option",
+                span { class: "field-label", {t("share.resolution")} }
+                div { class: "segmented",
+                    for r in ScreenResolution::ALL {
+                        div {
+                            key: "{r:?}",
+                            class: if video.screen_resolution == r { "seg active" } else { "seg" },
+                            onclick: move |_| edit(&|v| v.screen_resolution = r),
+                            "{r.label()}"
+                        }
+                    }
+                }
+            }
+            div { class: "share-option",
+                span { class: "field-label", {t("share.fps")} }
+                div { class: "segmented",
+                    for fps in SCREEN_FPS {
+                        div {
+                            key: "{fps}",
+                            class: if video.screen_fps == fps { "seg active" } else { "seg" },
+                            onclick: move |_| edit(&|v| v.screen_fps = fps),
+                            "{fps} FPS"
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "share-pair",
+            div { class: "share-option",
+                span { class: "field-label", {t("share.optimize")} }
+                div { class: "segmented",
                     div {
-                        key: "{fps}",
-                        class: if video.screen_fps == fps { "seg active" } else { "seg" },
-                        onclick: move |_| edit(&|v| v.screen_fps = fps),
-                        "{fps} FPS"
+                        class: if video.screen_hint == ContentHint::Detail { "seg active" } else { "seg" },
+                        onclick: move |_| edit(&|v| v.screen_hint = ContentHint::Detail),
+                        {t("share.detail")}
+                    }
+                    div {
+                        class: if video.screen_hint == ContentHint::Motion { "seg active" } else { "seg" },
+                        onclick: move |_| edit(&|v| v.screen_hint = ContentHint::Motion),
+                        {t("share.motion")}
                     }
                 }
             }
-        }
-        div { class: "share-option",
-            span { class: "field-label", {t("share.optimize")} }
-            div { class: "segmented",
-                div {
-                    class: if video.screen_hint == ContentHint::Detail { "seg active" } else { "seg" },
-                    onclick: move |_| edit(&|v| v.screen_hint = ContentHint::Detail),
-                    {t("share.detail")}
-                }
-                div {
-                    class: if video.screen_hint == ContentHint::Motion { "seg active" } else { "seg" },
-                    onclick: move |_| edit(&|v| v.screen_hint = ContentHint::Motion),
-                    {t("share.motion")}
-                }
-            }
-        }
 
-        div{class:"share-option",
-            span{class:"field-label",{t("stats.bitrate")} " · {mbps:.2} Mbit/s"}
-            div{class:"quality-rate",
-                super::widgets::Slider{value:mbps,min:0.,max:ceiling,steps:(ceiling*4.).ceil().clamp(2.,120.) as u32,
-                    onchange:move |rate:f32|edit(&|v|v.screen_kbps=(rate.max(0.1)*1000.).round() as u32)}
-                div{class:if video.screen_kbps==0{"seg active"}else{"seg"},onclick:move |_|edit(&|v|v.screen_kbps=0),{t("share.server")}}
-            }
-        }
-        div{class:"share-option",
-            span{class:"field-label",{t("share.codec")}}
-            div{class:"segmented",
-                for (codec,label) in [(None,"Auto"),(Some(VideoCodec::Av1),"AV1"),(Some(VideoCodec::H264),"H.264")]{
-                    div{key:"{label}",class:if video.screen_codec==codec{"seg active"}else{"seg"},
-                        onclick:move |_|edit(&|v|v.screen_codec=codec),"{label}"}
+            div { class: "share-option",
+                span { class: "field-label", {t("share.codec")} }
+                div { class: "segmented",
+                    for (codec, label) in [(None, "Auto"), (Some(VideoCodec::Av1), "AV1"), (Some(VideoCodec::H264), "H.264")] {
+                        div {
+                            key: "{label}",
+                            class: if video.screen_codec == codec { "seg active" } else { "seg" },
+                            onclick: move |_| edit(&|v| v.screen_codec = codec),
+                            "{label}"
+                        }
+                    }
                 }
             }
         }
-        span{class:"hint","{effective.max_width} × {effective.max_height} · {effective.max_fps} FPS · {mbps:.2} Mbit/s " {t("share.maximum")}}
+        div { class: "share-option",
+            span { class: "field-label",
+                {t("stats.bitrate")}
+                " · {mbps:.2} Mbit/s"
+            }
+            div { class: "quality-rate",
+                super::widgets::Slider {
+                    value: mbps,
+                    min: 0.,
+                    max: ceiling,
+                    steps: (ceiling * 4.).ceil().clamp(2., 120.) as u32,
+                    onchange: move |rate: f32| edit(&|v| v.screen_kbps = (rate.max(0.1) * 1000.).round() as u32),
+                }
+                div {
+                    class: if video.screen_kbps == 0 { "seg active" } else { "seg" },
+                    onclick: move |_| edit(&|v| v.screen_kbps = 0),
+                    {t("share.server")}
+                }
+            }
+        }
+        span { class: "quality-summary",
+            "{effective.max_width} × {effective.max_height} · {effective.max_fps} FPS · {mbps:.2} Mbit/s "
+            {t("share.maximum")}
+        }
     }
 }
 
@@ -1398,6 +1457,128 @@ pub(super) fn StreamQuality() -> Element {
                         }
                         state.modal.set(None);
                     },{t("share.apply")}}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ShareSwitch(label: String, value: bool, #[props(default)] hint: String, onchange: EventHandler<bool>) -> Element {
+    rsx! {
+        div {
+            class: "share-switch",
+            "data-tooltip": (!hint.is_empty()).then_some(hint.as_str()),
+            span { "{label}" }
+            Toggle { on: value, onchange }
+        }
+    }
+}
+
+/// Keep source selection and audio visible. The details are still available
+/// before sharing and do not require a separate trip to settings.
+#[component]
+pub(super) fn SharePreferences() -> Element {
+    let state = use_context::<AppState>();
+    let video = state.settings.read().video.clone();
+    let mut details = use_signal(|| false);
+    let cropped = video.crop != [0; 4];
+    let mut crop = use_signal(|| cropped);
+    rsx! {
+        div { class: "share-preferences",
+            div { class: "share-switches",
+                ShareSwitch {
+                    label: t("share.audio").to_owned(),
+                    value: video.screen_audio,
+                    onchange: move |v| state.update_settings(|s| s.video.screen_audio = v),
+                }
+                ShareSwitch {
+                    label: t("share.privacy").to_owned(),
+                    value: video.privacy,
+                    onchange: move |v| state.update_settings(|s| s.video.privacy = v),
+                }
+            }
+            button {
+                class: "disclosure share-details",
+                aria_expanded: *details.read(),
+                onclick: move |_| details.toggle(),
+                Svg { icon: Icon::Sliders, size: 17 }
+                span { {t("share.preferences")} }
+                span { class: "topbar-spacer" }
+                span { class: "share-summary",
+                    "{video.screen_label()}"
+                    if cropped {
+                        " · "
+                        {t("share.cropped")}
+                    }
+                }
+                Svg {
+                    icon: if *details.read() { Icon::ChevronDown } else { Icon::ChevronRight },
+                    size: 17,
+                }
+            }
+            if *details.read() {
+                div { class: "share-options",
+                    QualityControls {}
+                    div { class: "share-switches",
+                        ShareSwitch {
+                            label: t("share.pointer").to_owned(),
+                            value: video.cursor,
+                            onchange: move |v| state.update_settings(|s| s.video.cursor = v),
+                        }
+                        ShareSwitch {
+                            label: t("share.profiles").to_owned(),
+                            value: video.remember_profile,
+                            onchange: move |v| state.update_settings(|s| s.video.remember_profile = v),
+                        }
+                        ShareSwitch {
+                            label: "Simulcast".to_owned(),
+                            hint: t("share.simulcast").to_owned(),
+                            value: video.adaptive,
+                            onchange: move |v| state.update_settings(|s| s.video.adaptive = v),
+                        }
+                        button {
+                            class: "disclosure crop-toggle",
+                            aria_expanded: *crop.read(),
+                            onclick: move |_| crop.toggle(),
+                            {t("share.crop")}
+                            Svg {
+                                icon: if *crop.read() { Icon::ChevronDown } else { Icon::ChevronRight },
+                                size: 16,
+                            }
+                        }
+                    }
+                    if *crop.read() {
+                        div { class: "crop-tools",
+                            for (i, key) in ["share.left", "share.top", "share.right", "share.bottom"].into_iter().enumerate() {
+                                div { class: "crop-control",
+                                    span { class: "muted small", {t(key)} }
+                                    div { class: "crop-stepper",
+                                        button {
+                                            aria_label: format!("{} −", t(key)),
+                                            onclick: move |_| {
+                                                state.update_settings(|s| s.video.crop[i] = s.video.crop[i].saturating_sub(5))
+                                            },
+                                            "−"
+                                        }
+                                        span { "{video.crop[i]}%" }
+                                        button {
+                                            aria_label: format!("{} +", t(key)),
+                                            onclick: move |_| state.update_settings(|s| s.video.crop[i] = (s.video.crop[i] + 5).min(45)),
+                                            "+"
+                                        }
+                                    }
+                                }
+                            }
+                            if cropped {
+                                button {
+                                    class: "text-action",
+                                    onclick: move |_| state.update_settings(|s| s.video.crop = [0; 4]),
+                                    {t("common.reset")}
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1590,16 +1771,16 @@ pub fn ScreenPicker() -> Element {
         div { class: "overlay", onclick: move |_| state.modal.set(None),
             div { class: "dialog share-dialog", onclick: move |e| e.stop_propagation(),
                 div { class: "dialog-header",
-                    h2 { {t("share.title")} }
+                    div{class:"panel-title",Svg{icon:Icon::MonitorUp,size:21}h2 { {t("share.title")} }}
                     IconButton { icon: Icon::X, size: 18, onclick: move |_| state.modal.set(None) }
                 }
-                div { class: "share-tabs",
-                    div { class: if !windows_tab { "tab active" } else { "tab" },
+                div { class: "panel-tabs share-tabs",
+                    button { class: if !windows_tab { "panel-tab selected" } else { "panel-tab" },
                         onclick: move |_| state.update_settings(|s| s.video.share_windows_tab = false),
                         Svg { icon: Icon::Monitor, size: 16 }
                         {t("share.screens")}
                     }
-                    div { class: if windows_tab { "tab active" } else { "tab" },
+                    button { class: if windows_tab { "panel-tab selected" } else { "panel-tab" },
                         onclick: move |_| state.update_settings(|s| s.video.share_windows_tab = true),
                         Svg { icon: Icon::Maximize, size: 16 }
                         {t("share.windows")}
@@ -1608,8 +1789,8 @@ pub fn ScreenPicker() -> Element {
                 // The empty case outside the grid: Blitz counted the empty
                 // placeholder as a grid item, which shifted the first row.
                 if shown.is_empty() {
-                    div { class: "share-grid muted", {t("share.none")} }
-                }
+                    div { class: "panel-empty",p{{t("share.none")}} }
+                } else {
                 div { class: "share-grid",
                     for source in shown {
                         {
@@ -1638,28 +1819,9 @@ pub fn ScreenPicker() -> Element {
                         }
                     }
                 }
-                div { class: "share-options",
-                    QualityControls{}
-                    div{class:"inbox-tabs",
-                        Toggle{on:video.cursor,onchange:move|v|state.update_settings(|s|s.video.cursor=v)} span{{t("share.pointer")}}
-                        Toggle{on:video.adaptive,onchange:move|v|state.update_settings(|s|s.video.adaptive=v)} span{"data-tooltip":t("share.simulcast"),"Simulcast"}
-                        Toggle{on:video.privacy,onchange:move|v|state.update_settings(|s|s.video.privacy=v)} span{{t("share.privacy")}}
-                        Toggle{on:video.remember_profile,onchange:move|v|state.update_settings(|s|s.video.remember_profile=v)} span{{t("share.profiles")}}
-                    }
-                    div{class:"inbox-tabs",
-                        span{{t("share.crop")}}
-                        for (i,arrow) in ["←","↑","→","↓"].into_iter().enumerate(){
-                            button{class:"button ghost",onclick:move |_|state.update_settings(|s|s.video.crop[i]=s.video.crop[i].saturating_sub(5)),"−"}
-                            span{"{arrow} {video.crop[i]}%"}
-                            button{class:"button ghost",onclick:move |_|state.update_settings(|s|s.video.crop[i]=(s.video.crop[i]+5).min(45)),"+"}
-                        }
-                    }
-                    if windows_tab{span{class:"hint",{t("share.hotkey")}}}
-                    div { class: "share-option inline",
-                        Toggle { on: video.screen_audio, onchange: move |v| state.update_settings(|s| s.video.screen_audio = v) }
-                        span { {t("share.audio")} }
-                    }
                 }
+                if windows_tab{span{class:"hint",{t("share.hotkey")}}}
+                SharePreferences{}
                 if *starting.read() {
                     div { class: "share-status", div { class: "spinner small" } span { "{t(\"share.starting\")} ({quality_label})" } }
                 }

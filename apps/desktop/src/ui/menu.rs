@@ -17,6 +17,9 @@ use crate::messages::ChatMessage;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
+    Attach(ChannelId),
+    Note(ChannelId),
+    Poll(ChannelId),
     Save(ChannelId, MessageId),
     Unread(ChannelId, MessageId),
     Thread(ChannelId, MessageId),
@@ -482,6 +485,9 @@ pub fn run(mut state: AppState, action: MenuAction) {
     let Some(s) = state.session.cloned() else { return };
     let done = move |result: Result<(), String>| state.report(result);
     match action {
+        MenuAction::Attach(ch) => super::chat_view::pick_files(state, ch),
+        MenuAction::Note(ch) => state.modal.set(Some(Modal::Note(ch))),
+        MenuAction::Poll(ch) => state.modal.set(Some(Modal::Poll(ch))),
         MenuAction::Save(ch, id) => super::comfort::bookmark(state, ch, id),
         MenuAction::Unread(ch, id) => super::comfort::mark_unread(state, ch, id),
         MenuAction::Thread(ch, id) => state.modal.set(Some(Modal::Thread(ch, id))),

@@ -9,6 +9,20 @@ use dioxus_native::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Inbox,
+    InboxRead,
+    Grid,
+    Filter,
+    ArrowRight,
+    Star,
+    Clock,
+    Sliders,
+    Bold,
+    Italic,
+    Strikethrough,
+    Code,
+    Quote,
+    Stop,
     Check,
     ChevronDown,
     Eye,
@@ -88,6 +102,27 @@ use Shape::*;
 
 fn shapes(icon: Icon) -> &'static [Shape] {
     match icon {
+        Icon::Inbox => &[Path("M3 13h5l2 3h4l2-3h5 M3 13l3-9h12l3 9v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z")],
+        Icon::InboxRead => &[Path(
+            "M2.5 13h5l2 3h5l2-3h5 M2.5 13l3-9h2 M16.5 4h2l3 9v5a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2v-5 M9 7l2 2 4-5",
+        )],
+        Icon::Grid => &[
+            Rect(3., 3., 7., 7., 1.5),
+            Rect(14., 3., 7., 7., 1.5),
+            Rect(3., 14., 7., 7., 1.5),
+            Rect(14., 14., 7., 7., 1.5),
+        ],
+        Icon::Filter => &[Path("M3 5h18M6 12h12M9 19h6")],
+        Icon::ArrowRight => &[Path("M4 12h16m-7-7 7 7-7 7")],
+        Icon::Star => &[Path("m12 2.8 2.9 6 6.6.9-4.8 4.7 1.2 6.5-5.9-3.1-5.9 3.1 1.2-6.5-4.8-4.7 6.6-.9z")],
+        Icon::Clock => &[Circle(12., 12., 9.), Path("M12 7v5l3 2")],
+        Icon::Bold => &[Path("M6 4h8a4 4 0 0 1 0 8H6z M6 12h9a4 4 0 0 1 0 8H6z")],
+        Icon::Italic => &[Path("M10 4h10 M4 20h10 M15 4 9 20")],
+        Icon::Strikethrough => &[Path("M17 7c0-5-11-5-11 0 0 2 2 3 6 5 M18 16c0 6-12 6-12 1 M3 12h18")],
+        Icon::Code => &[Path("m8 6-6 6 6 6m8-12 6 6-6 6")],
+        Icon::Quote => &[Path("M4 4v16 M9 7h12 M9 12h9 M9 17h12")],
+        Icon::Stop => &[Rect(5., 5., 14., 14., 2.)],
+        Icon::Sliders => &[Path("M3 7h3m6 0h9M3 17h9m6 0h3"), Circle(9., 7., 3.), Circle(15., 17., 3.)],
         Icon::Check => &[Path("M20 6 9 17l-5-5")],
         Icon::ChevronDown => &[Path("m6 9 6 6 6-6")],
         Icon::Eye => &[Path("M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"), Circle(12.0, 12.0, 3.0)],

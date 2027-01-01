@@ -1,8 +1,17 @@
 //! Local, permission-scoped inbox and sliding chat viewport.
-use super::{AppState, icons::Icon, widgets::IconButton};
-use crate::{chat::HISTORY_PAGE, i18n::t, messages::fold};
+use super::{
+    AppState,
+    icons::{Icon, Svg},
+    widgets::{Avatar, IconButton},
+};
+use crate::{
+    chat::HISTORY_PAGE,
+    i18n::t,
+    messages::{ChatMessage, Record, fold},
+};
 use dioxus_native::prelude::*;
-use sivryn_client_core::protocol::{ChannelId, MessageId, permissions::Permissions};
+use sivryn_client_core::protocol::{ChannelId, MessageId, UserId, model::MessageKind, permissions::Permissions};
+use std::collections::HashSet;
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Default)]
@@ -27,8 +36,12 @@ pub fn remember_unread(mut state: AppState, ch: ChannelId) {
     }
 }
 
+fn visible(state: AppState, ch: ChannelId) -> bool {
+    state.find_channel(ch).is_some() && state.channel_permissions(ch).allows(Permissions::VIEW_CHANNEL)
+}
+
 pub fn go(mut state: AppState, ch: ChannelId, id: MessageId) {
-    if !state.channel_permissions(ch).allows(Permissions::VIEW_CHANNEL) {
+    if !visible(state, ch) {
         return;
     }
     state.jump.set(Some((ch, id)));
@@ -175,46 +188,250 @@ pub fn latest(mut state: AppState, ch: ChannelId, mut target: Signal<String>) {
     });
 }
 
-type Entry = (i64, ChannelId, MessageId, String);
-async fn entries(state: AppState, channels: Vec<ChannelId>, tab: usize) -> Vec<Entry> {
-    let Some(s) = state.session.peek().clone() else { return vec![] };
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Section {
+    Unread,
+    Mentions,
+    Replies,
+    Reactions,
+    Saved,
+}
+impl Section {
+    const ALL: [Self; 5] = [Self::Unread, Self::Mentions, Self::Replies, Self::Reactions, Self::Saved];
+
+    fn label(self) -> &'static str {
+        t(match self {
+            Self::Unread => "inbox.unread",
+            Self::Mentions => "inbox.mentions",
+            Self::Replies => "inbox.replies",
+            Self::Reactions => "inbox.reactions",
+            Self::Saved => "inbox.saved",
+        })
+    }
+
+    fn empty(self) -> (Icon, &'static str, &'static str) {
+        match self {
+            Self::Unread => (Icon::InboxRead, "inbox.all_read", "inbox.unread_hint"),
+            Self::Mentions => (Icon::AtSign, "inbox.no_mentions", "inbox.mentions_hint"),
+            Self::Replies => (Icon::Reply, "inbox.no_replies", "inbox.replies_hint"),
+            Self::Reactions => (Icon::Smile, "inbox.no_reactions", "inbox.reactions_hint"),
+            Self::Saved => (Icon::Bookmark, "inbox.no_saved", "inbox.saved_hint"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Scope {
+    Everywhere,
+    Server,
+    Direct,
+    Chat,
+}
+
+impl Scope {
+    fn label(self) -> &'static str {
+        t(match self {
+            Self::Everywhere => "inbox.everywhere",
+            Self::Server => "inbox.here",
+            Self::Direct => "home.direct_messages",
+            Self::Chat => "inbox.channel",
+        })
+    }
+}
+
+/// A DM can be open while the last guild is still selected. Filter by
+/// the actual workspace, and never include inaccessible channels.
+fn channels(state: AppState, scope: Scope) -> Vec<ChannelId> {
+    let guild = *state.guild.read();
+    let current = *state.channel.read();
+    let mut list = Vec::new();
+    if scope != Scope::Direct {
+        for g in state.guilds.read().iter() {
+            if scope == Scope::Server && Some(g.guild.id) != guild {
+                continue;
+            }
+            list.extend(
+                g.channels
+                    .iter()
+                    .filter(|ch| {
+                        g.channel_permissions
+                            .get(&ch.id)
+                            .copied()
+                            .unwrap_or(g.permissions)
+                            .allows(Permissions::VIEW_CHANNEL)
+                    })
+                    .map(|ch| ch.id),
+            );
+        }
+    }
+    if scope != Scope::Server {
+        list.extend(state.dms.read().iter().map(|d| d.channel.id));
+    }
+    if scope == Scope::Chat {
+        list.retain(|ch| Some(*ch) == current);
+    }
+    list
+}
+
+fn unread(state: AppState, scope: Scope) -> u32 {
+    channels(state, scope).into_iter().map(|ch| state.unread_count(ch)).sum()
+}
+
+#[component]
+pub(super) fn InboxButton() -> Element {
+    let mut state = use_context::<AppState>();
+    let count = unread(state, Scope::Everywhere);
+    let active = *state.modal.read() == Some(super::Modal::Inbox);
+    rsx! {
+        span { class: "inbox-divider" }
+        button {
+            class: if active { "icon-button inbox-button active" } else { "icon-button inbox-button" },
+            "data-tooltip": t("inbox.title"),
+            aria_label: t("inbox.title"),
+            aria_expanded: active,
+            onclick: move |_| {
+                state.picker.set(None);
+                state.modal.set((!active).then_some(super::Modal::Inbox));
+            },
+            Svg { icon: Icon::Inbox, size: 21 }
+            if count > 0 {
+                span { class: "inbox-badge", {super::shell::count_label(count)} }
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Clone)]
+struct Entry {
+    time: i64,
+    channel: ChannelId,
+    // A channel can have unread messages before this device has synced them.
+    message: Option<MessageId>,
+    author: Option<UserId>,
+    reaction: Option<String>,
+    preview: String,
+}
+
+impl Entry {
+    fn message(state: AppState, channel: ChannelId, msg: &ChatMessage) -> Self {
+        Self {
+            channel,
+            message: Some(msg.id),
+            author: Some(msg.author),
+            time: msg.created_at,
+            preview: super::chat_view::excerpt_in(state, channel, msg),
+            reaction: None,
+        }
+    }
+}
+
+// Attribute the event to the latest other person whose reaction is still
+// active. A later removal is already reflected in the folded message.
+fn latest_reaction(records: &[Record], msg: &ChatMessage, me: UserId) -> Option<(UserId, i64, String)> {
+    if msg.author != me || msg.reactions.is_empty() {
+        return None;
+    }
+    let (record, emoji) = records
+        .iter()
+        .filter_map(|record| {
+            if record.kind != MessageKind::Reaction || record.author == me || record.target != Some(msg.id) {
+                return None;
+            }
+            let r = record.content.as_ref()?.reaction.as_ref()?;
+            (!r.remove
+                && msg.reactions.iter().any(|(emoji, users)| *emoji == r.emoji && users.contains(&record.author)))
+            .then_some((record, &r.emoji))
+        })
+        .max_by_key(|(r, _)| r.id)?;
+    Some((record.author, record.created_at, emoji.clone()))
+}
+
+#[derive(Default)]
+struct Feed {
+    entries: Vec<Entry>,
+    incomplete: bool,
+}
+
+async fn entries(state: AppState, list: Vec<ChannelId>, section: Section) -> Feed {
+    let Some(s) = state.session.peek().clone() else { return Feed::default() };
     let me = s.user.id;
     let mention = crate::mentions::Token::User(me).encode();
-    let mut out = Vec::new();
-    for ch in channels {
-        let mut before = None;
-        if tab == 0 && state.unread_count(ch) == 0 {
+    let mut result = Feed::default();
+    if section == Section::Saved {
+        // Fetch only bookmarked IDs and their edits, even in very long chats.
+        let allowed: HashSet<_> = list.into_iter().collect();
+        let saved = state.markers.peek().saved.clone();
+        for (index, (ch, id)) in saved.into_iter().enumerate() {
+            if index > 0 && index % 48 == 0 {
+                tokio::task::yield_now().await;
+            }
+            if !allowed.contains(&ch) {
+                continue;
+            }
+            match s.store.context(ch, id, 0) {
+                Ok(messages) => {
+                    if let Some(msg) = messages.first() {
+                        result.entries.push(Entry::message(state, ch, msg));
+                    }
+                }
+                Err(_) => result.incomplete = true,
+            }
+        }
+        // Keep bookmark order, as in the detailed saved-messages view.
+        return result;
+    }
+    for ch in list {
+        let unread_count = state.unread_count(ch) as usize;
+        if section == Section::Unread && unread_count == 0 {
             continue;
         }
         let marker = state.markers.peek().unread.get(&ch).copied();
         let ack = state.acked.peek().get(&ch).copied();
-        loop {
-            let Ok(batch) = s.store.records_before(ch, 48, before) else { break };
+        let mut before = None;
+        let start = result.entries.len();
+        // A newly synced device may know the count without having the old
+        // read position. Do not present its entire local archive as unread.
+        let by_count = section == Section::Unread && marker.is_none() && ack.is_none();
+        'pages: loop {
+            let Ok(batch) = s.store.records_before(ch, 48, before) else {
+                result.incomplete = true;
+                break;
+            };
             let rows = fold(&batch);
-            before = rows.first().map(|m| m.id);
-            let stop = rows.len() < 48 || (tab == 0 && before.is_some_and(|i| marker.or(ack).is_some_and(|a| i <= a)));
+            before = rows.iter().map(|m| m.id).min();
+            let stop = rows.len() < 48
+                || (section == Section::Unread && before.is_some_and(|i| marker.or(ack).is_some_and(|a| i <= a)));
             for msg in rows.into_iter().rev() {
-                let hit = match tab {
-                    0 => marker.map_or_else(|| ack.is_none_or(|a| msg.id > a), |m| msg.id >= m) && me != msg.author,
-                    1 => msg.body().is_some_and(|b| b.contains(&mention)) && me != msg.author,
-                    2 => {
+                let mut reaction = None;
+                let hit = match section {
+                    Section::Unread => {
+                        marker.map_or_else(|| ack.is_none_or(|a| msg.id > a), |m| msg.id >= m)
+                            && (me != msg.author || marker == Some(msg.id))
+                    }
+                    Section::Mentions => msg.body().is_some_and(|b| b.contains(&mention)) && me != msg.author,
+                    Section::Replies => {
                         me != msg.author
                             && msg.content.as_ref().and_then(|c| c.reply_to).is_some_and(|id| {
                                 s.store.context(ch, id, 0).ok().is_some_and(|v| v.iter().any(|m| m.author == me))
                             })
                     }
-                    3 => msg.author == me && msg.reactions.iter().any(|(_, ids)| ids.iter().any(|i| *i != me)),
-                    _ => state.markers.peek().saved.contains(&(ch, msg.id)),
+                    Section::Reactions => {
+                        reaction = latest_reaction(&batch, &msg, me);
+                        reaction.is_some()
+                    }
+                    Section::Saved => unreachable!("bookmarks are queried by ID"),
                 };
                 if hit {
-                    let body = msg.body().unwrap_or_default();
-                    let preview = if body.contains("||") {
-                        t("format.spoiler").to_owned()
-                    } else {
-                        body.chars().take(100).collect()
-                    };
-                    let label = format!("{} · {}  {}", state.channel_name(ch), state.username(msg.author), preview);
-                    out.push((msg.created_at, ch, msg.id, label));
+                    let mut entry = Entry::message(state, ch, &msg);
+                    if let Some((actor, time, emoji)) = reaction {
+                        entry.author = Some(actor);
+                        entry.time = time;
+                        entry.reaction = Some(emoji);
+                    }
+                    result.entries.push(entry);
+                    if by_count && result.entries.len() - start >= unread_count {
+                        break 'pages;
+                    }
                 }
             }
             if stop {
@@ -222,65 +439,264 @@ async fn entries(state: AppState, channels: Vec<ChannelId>, tab: usize) -> Vec<E
             }
             tokio::task::yield_now().await;
         }
+        if section == Section::Unread && result.entries.len() == start {
+            result.entries.push(Entry {
+                channel: ch,
+                message: None,
+                author: None,
+                time: 0,
+                reaction: None,
+                preview: t("inbox.sync").into(),
+            });
+        }
     }
-    out.sort_by_key(|e| std::cmp::Reverse(e.0));
-    out
+    result.entries.sort_by_key(|e| std::cmp::Reverse((e.time, e.message)));
+    result
 }
 
 #[component]
-pub fn Inbox() -> Element {
+fn Item(entry: Entry, saved: bool) -> Element {
     let mut state = use_context::<AppState>();
-    let mut tab = use_signal(|| 0usize);
-    let mut scope = use_signal(|| 0usize);
-    let mut limit = use_signal(|| 80usize);
-    let channels = move || {
-        let mut list = state.guilds.read().iter().flat_map(|g| g.channels.iter().map(|c| c.id)).collect::<Vec<_>>();
-        list.extend(state.dms.read().iter().map(|dm| dm.channel.id));
-        list.retain(|ch| {
-            state.channel_permissions(*ch).allows(Permissions::VIEW_CHANNEL)
-                && match *scope.read() {
-                    1 => state.guild_of(*ch) == *state.guild.read(),
-                    2 => Some(*ch) == *state.channel.read(),
-                    _ => true,
-                }
-        });
-        list
+    let ch = entry.channel;
+    // A previous query can remain visible during a permission refresh.
+    if !visible(state, ch) {
+        return rsx! {};
+    }
+    let guild = state.guild_of(ch);
+    let name = state.channel_name(ch);
+    let path = match guild.and_then(|id| state.guild(id)) {
+        Some(g) => format!("{}  ·  #{}", g.name, name),
+        None => format!("{}  ·  {}", t("home.direct_messages"), name),
     };
-    let results = use_resource(move || {
-        let _ = state.unread.read();
-        let _ = state.markers.read();
-        let _ = state.messages.read();
-        entries(state, channels(), *tab.read())
-    });
+    let author = entry.author.map(|id| state.display_name_in(guild, id)).unwrap_or_else(|| name.clone());
+    let time = if entry.time > 0 {
+        let day = super::chat_view::day_label(entry.time);
+        let hour = super::chat_view::time_label(entry.time);
+        if day == t("chat.today") { hour } else { format!("{day}  {hour}") }
+    } else {
+        String::new()
+    };
+    let open = move |_| {
+        if let Some(id) = entry.message {
+            go(state, ch, id)
+        } else if visible(state, ch) {
+            state.modal.set(None);
+            state.open_channel(ch);
+        }
+    };
     rsx! {
-        div{class:"overlay",onclick:move |_|state.modal.set(None),
-            div{class:"dialog wide history-dialog",onclick:move|e|e.stop_propagation(),
-                div{class:"dialog-header",h2{{t("inbox.title")}}IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}}
-                div{class:"inbox-tabs",
-                    for (i,key) in ["inbox.unread","inbox.mentions","inbox.replies","inbox.reactions","saved.title"].into_iter().enumerate(){
-                        button{class:if *tab.read()==i{"button primary"}else{"button ghost"},onclick:move |_|tab.set(i),{t(key)}}
-                    }
-                }
-                div{class:"inbox-tabs",
-                    for (i,key) in ["inbox.all","inbox.guild","inbox.channel"].into_iter().enumerate(){
-                        button{class:if *scope.read()==i{"button"}else{"button ghost"},onclick:move |_|scope.set(i),{t(key)}}
-                    }
-                    button{class:"button",onclick:move |_|{for ch in channels(){if state.unread_count(ch)>0{state.mark_read(ch);}}},{t("inbox.read")}}
-                }
-                div{class:"history-list",
-                    if let Some(list)=results.read().as_ref(){
-                        if list.is_empty(){span{class:"muted",{t("inbox.empty")}}}
-                        for (_,ch,id,label) in list.iter().take(*limit.read()).cloned(){
-                            div{class:"history-hit",onclick:move |_|go(state,ch,id),"{label}"}
+        div { class: "inbox-item",
+            button { class: "inbox-link", onclick: open,
+                Avatar { name: author.clone(), id: entry.author, size: 36 }
+                div { class: "inbox-content",
+                    div { class: "inbox-line",
+                        span { class: "inbox-author", "{author}" }
+                        if let Some(glyph) = entry.reaction {
+                            span {
+                                class: "inbox-reaction",
+                                "data-tooltip": crate::emoji::label(&glyph),
+                                "{t(\"inbox.reacted\")} {glyph}"
+                            }
                         }
-                        if list.len()>*limit.read(){button{class:"button",onclick:move |_|limit+=80,"…"}}
-                    }else{span{"…"}}
+                        span { class: "topbar-spacer" }
+                        span { class: "inbox-time", "{time}" }
+                    }
+                    div { class: "inbox-preview", "{entry.preview}" }
+                    div { class: "inbox-path", "{path}" }
+                }
+            }
+            if saved && let Some(id) = entry.message {
+                IconButton {
+                    icon: Icon::Bookmark,
+                    size: 17,
+                    class: "active",
+                    title: t("saved.remove"),
+                    onclick: move |_| super::comfort::bookmark(state, ch, id),
                 }
             }
         }
     }
 }
 
+#[component]
+fn InboxList(section: Section, scope: Scope, onreset: EventHandler<()>) -> Element {
+    let mut state = use_context::<AppState>();
+    let mut limit = use_signal(|| 60usize);
+    let results = use_resource(move || {
+        let _ = state.unread.read();
+        let _ = state.mutes.read();
+        let _ = state.markers.read();
+        let _ = state.messages.read();
+        let _ = state.acked.read();
+        entries(state, channels(state, scope), section)
+    });
+    let count = unread(state, scope);
+    let (icon, title, hint) = section.empty();
+    let channel = *state.channel.read();
+    rsx! {
+        if let Some(feed) = results.read().as_ref() {
+            if feed.incomplete {
+                div { class: "form-error", {t("inbox.read_error")} }
+            }
+            if feed.entries.is_empty() && !feed.incomplete {
+                div { class: "panel-empty",
+                    div { class: "panel-empty-icon",
+                        Svg { icon, size: 32 }
+                    }
+                    h3 { {t(title)} }
+                    if scope == Scope::Everywhere {
+                        p { {t(hint)} }
+                    } else {
+                        button {
+                            class: "text-action",
+                            onclick: move |_| onreset.call(()),
+                            {t("inbox.show_all")}
+                            Svg { icon: Icon::ArrowRight, size: 14 }
+                        }
+                    }
+                }
+            } else {
+                div { class: "inbox-list",
+                    for entry in feed.entries.iter().take(*limit.read()) {
+                        Item {
+                            key: "{entry.channel}-{entry.message:?}",
+                            entry: entry.clone(),
+                            saved: section == Section::Saved,
+                        }
+                    }
+                    if feed.entries.len() > *limit.read() {
+                        button {
+                            class: "button ghost",
+                            onclick: move |_| limit += 60,
+                            {t("find.more")}
+                        }
+                    }
+                }
+                if section == Section::Unread && count > 0 {
+                    div { class: "inbox-footer",
+                        span { class: "inbox-total", "{count} {t(\"inbox.count_unread\")}" }
+                        button {
+                            class: "text-action",
+                            onclick: move |_| {
+                                for ch in channels(state, scope) {
+                                    if state.unread_count(ch) > 0 {
+                                        state.mark_read(ch);
+                                    }
+                                }
+                            },
+                            Svg { icon: Icon::Check, size: 16 }
+                            {t(if scope == Scope::Everywhere { "inbox.read" } else { "inbox.scope_read" })}
+                        }
+                    }
+                } else if section == Section::Saved && scope == Scope::Everywhere && let Some(ch) = channel {
+                    div { class: "inbox-footer",
+                        button {
+                            class: "text-action",
+                            onclick: move |_| state.modal.set(Some(super::Modal::Saved(ch))),
+                            {t("inbox.open_saved")}
+                            Svg { icon: Icon::ArrowRight, size: 16 }
+                        }
+                    }
+                }
+            }
+        } else {
+            div { class: "panel-empty",
+                div { class: "spinner" }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn Inbox() -> Element {
+    let mut state = use_context::<AppState>();
+    let mut section = use_signal(|| Section::Unread);
+    let mut scope = use_signal(|| Scope::Everywhere);
+    let mut filter = use_signal(|| false);
+    let current = *section.read();
+    let selected = *scope.read();
+    let mut options = vec![Scope::Everywhere];
+    if !*state.home.read() && state.guild.read().is_some() {
+        options.push(Scope::Server);
+    }
+    options.push(Scope::Direct);
+    if state.channel.read().is_some() {
+        options.push(Scope::Chat);
+    }
+    rsx! {
+        div { class: "popover-dismiss", onclick: move |_| state.modal.set(None) }
+        div {
+            class: "inbox-panel popover",
+            role: "dialog",
+            aria_label: t("inbox.title"),
+            div { class: "inbox-head",
+                span { class: "inbox-symbol",
+                    Svg { icon: Icon::Inbox, size: 22 }
+                }
+                h2 { {t("inbox.title")} }
+                span { class: "topbar-spacer" }
+                button {
+                    class: if selected == Scope::Everywhere { "scope-button" } else { "scope-button selected" },
+                    aria_label: t("inbox.scope"),
+                    aria_expanded: *filter.read(),
+                    onclick: move |_| filter.toggle(),
+                    Svg { icon: Icon::Filter, size: 16 }
+                    {selected.label()}
+                    Svg { icon: Icon::ChevronDown, size: 14 }
+                }
+                IconButton {
+                    icon: Icon::X,
+                    size: 18,
+                    title: t("common.close"),
+                    onclick: move |_| state.modal.set(None),
+                }
+            }
+            div { class: "panel-tabs inbox-sections",
+                for tab in Section::ALL {
+                    button {
+                        key: "{tab:?}",
+                        class: if current == tab { "panel-tab selected" } else { "panel-tab" },
+                        aria_pressed: current == tab,
+                        onclick: move |_| section.set(tab),
+                        {tab.label()}
+                    }
+                }
+            }
+            // The keyed list owns the asynchronous query, page limit and scroll offset.
+            // Switching a filter cancels the previous query and starts at the top.
+            for (section, view) in [(current, selected)] {
+                InboxList {
+                    key: "{section:?}-{view:?}",
+                    section,
+                    scope: view,
+                    onreset: move |_| scope.set(Scope::Everywhere),
+                }
+            }
+            if *filter.read() {
+                div {
+                    class: "popover-dismiss",
+                    onclick: move |_| filter.set(false),
+                }
+                div { class: "scope-options popover",
+                    for option in options {
+                        button {
+                            class: if selected == option { "scope-option selected" } else { "scope-option" },
+                            aria_pressed: selected == option,
+                            onclick: move |_| {
+                                scope.set(option);
+                                filter.set(false);
+                            },
+                            span { {option.label()} }
+                            if selected == option {
+                                Svg { icon: Icon::Check, size: 16 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

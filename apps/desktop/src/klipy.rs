@@ -15,7 +15,7 @@ fn identifier(value: &str) -> bool {
 // Search appends a per-query token after "--". The items endpoint accepts
 // the full slug but returns the bare one. Compare locally only, keeping
 // the original slug for links and requests and every CDN URL intact.
-fn base_slug(slug: &str) -> &str {
+pub(crate) fn base_slug(slug: &str) -> &str {
     match slug.rsplit_once("--") {
         Some((base, token))
             if !base.is_empty() && !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric()) =>

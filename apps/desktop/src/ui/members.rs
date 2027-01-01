@@ -151,7 +151,7 @@ fn MemberRow(row: Row, owner: bool, channel: ChannelId, offline: bool) -> Elemen
                 StatusDot { status: row.status.filter(|_| !offline) }
             }
             div{class:"user-text",span { class: "member-name", style: "{style}", "{row.name}" }
-                if !offline && let Some(a)=state.activity.read().get(&id){div{class:"user-status",title:"{a.text}","{a.text}"}}
+                if !offline && let Some(a)=state.activity.read().get(&id){div{class:"user-status","data-tooltip":"{a.text}","{a.text}"}}
             }
             if owner {
                 span {

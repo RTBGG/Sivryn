@@ -38,7 +38,7 @@ pub fn HomeSidebar() -> Element {
             }
             div { class: "category with-action",
                 span { {t("home.direct_messages")} }
-                div { class: "category-action", title: t("home.new_dm"), onclick: move |_| state.modal.set(Some(Modal::NewDm)),
+                div { class: "category-action", "data-tooltip": t("home.new_dm"), onclick: move |_| state.modal.set(Some(Modal::NewDm)),
                     Svg { icon: Icon::Plus, size: 16 }
                 }
             }
@@ -89,7 +89,7 @@ pub fn HomeSidebar() -> Element {
                             }
                             div {
                                 class: "dm-close",
-                                title: t("home.close_dm"),
+                                "data-tooltip": t("home.close_dm"),
                                 onclick: move |e| {
                                     e.stop_propagation();
                                     state.dms.write().retain(|d| d.channel.id != id);
@@ -130,45 +130,101 @@ pub fn FriendsPage() -> Element {
         .collect();
     let pending = friends.incoming.len() + friends.outgoing.len();
     let current = *tab.read();
-    let tab_class = move |t: Tab| if current == t { "tab active" } else { "tab" };
 
     rsx! {
         div { class: "friends",
             header { class: "topbar",
-                span { class: "topbar-icon", Svg { icon: Icon::Users, size: 20 } }
+                span { class: "topbar-icon",
+                    Svg { icon: Icon::Users, size: 20 }
+                }
                 span { class: "topbar-title", {t("friends.title")} }
-                div { class: "topbar-sep" }
-                div { class: tab_class(Tab::Online), onclick: move |_| tab.set(Tab::Online), {t("friends.online")} }
-                div { class: tab_class(Tab::All), onclick: move |_| tab.set(Tab::All), {t("friends.all")} }
-                div { class: tab_class(Tab::Pending), onclick: move |_| tab.set(Tab::Pending),
-                    {t("friends.pending")}
-                    if !friends.incoming.is_empty() {
-                        span { class: "count-badge", "{friends.incoming.len()}" }
+                span { class: "topbar-spacer" }
+                button {
+                    class: if current == Tab::Add { "friend-add active" } else { "friend-add" },
+                    aria_pressed: current == Tab::Add,
+                    onclick: move |_| tab.set(Tab::Add),
+                    Svg { icon: Icon::UserPlus, size: 16 }
+                    {t("friends.add")}
+                }
+                super::inbox::InboxButton {}
+            }
+            div { class: "panel-tabs friends-filter",
+                for (item, label) in [
+                    (Tab::Online, "friends.online"),
+                    (Tab::All, "friends.all"),
+                    (Tab::Pending, "friends.pending"),
+                    (Tab::Blocked, "friends.blocked"),
+                ]
+                {
+                    button {
+                        class: if current == item { "panel-tab selected" } else { "panel-tab" },
+                        aria_pressed: current == item,
+                        onclick: move |_| tab.set(item),
+                        {t(label)}
+                        if item == Tab::Pending && !friends.incoming.is_empty() {
+                            span { class: "count-badge", "{friends.incoming.len()}" }
+                        }
                     }
                 }
-                div { class: tab_class(Tab::Blocked), onclick: move |_| tab.set(Tab::Blocked), {t("friends.blocked")} }
-                div { class: if current == Tab::Add { "tab add active" } else { "tab add" }, onclick: move |_| tab.set(Tab::Add), {t("friends.add")} }
             }
             div { class: "friends-body",
                 match current {
-                    Tab::Add => rsx! { AddFriend {} },
+                    Tab::Add => rsx! {
+                        AddFriend {}
+                    },
                     Tab::Online => {
-                        let list: Vec<User> = friends.friends.iter().filter(|u| online.contains(&u.id)).cloned().collect();
-                        rsx! { FriendList { title: t("friends.online").to_string(), users: list, kind: RowKind::Friend, empty: t("friends.none_online").to_string() } }
+                        let list: Vec<User> = friends
+                            .friends
+                            .iter()
+                            .filter(|u| online.contains(&u.id))
+                            .cloned()
+                            .collect();
+                        rsx! {
+                            FriendList {
+                                title: t("friends.online").to_string(),
+                                users: list,
+                                kind: RowKind::Friend,
+                                empty: t("friends.none_online").to_string(),
+                            }
+                        }
                     }
-                    Tab::All => rsx! { FriendList { title: t("friends.all").to_string(), users: friends.friends.clone(), kind: RowKind::Friend, empty: t("friends.none").to_string() } },
-                    Tab::Pending => rsx! {
-                        if pending == 0 {
-                            div { class: "friends-empty muted", {t("friends.none_pending")} }
-                        }
-                        if !friends.incoming.is_empty() {
-                            FriendList { title: t("friends.incoming").to_string(), users: friends.incoming.clone(), kind: RowKind::Incoming, empty: String::new() }
-                        }
-                        if !friends.outgoing.is_empty() {
-                            FriendList { title: t("friends.outgoing").to_string(), users: friends.outgoing.clone(), kind: RowKind::Outgoing, empty: String::new() }
+                    Tab::All => rsx! {
+                        FriendList {
+                            title: t("friends.all").to_string(),
+                            users: friends.friends.clone(),
+                            kind: RowKind::Friend,
+                            empty: t("friends.none").to_string(),
                         }
                     },
-                    Tab::Blocked => rsx! { FriendList { title: t("friends.blocked").to_string(), users: friends.blocked.clone(), kind: RowKind::Blocked, empty: t("privacy.blocked_none").to_string() } },
+                    Tab::Pending => rsx! {
+                        if pending == 0 {
+                            FriendsEmpty { icon: Icon::InboxRead, label: t("friends.none_pending") }
+                        }
+                        if !friends.incoming.is_empty() {
+                            FriendList {
+                                title: t("friends.incoming").to_string(),
+                                users: friends.incoming.clone(),
+                                kind: RowKind::Incoming,
+                                empty: String::new(),
+                            }
+                        }
+                        if !friends.outgoing.is_empty() {
+                            FriendList {
+                                title: t("friends.outgoing").to_string(),
+                                users: friends.outgoing.clone(),
+                                kind: RowKind::Outgoing,
+                                empty: String::new(),
+                            }
+                        }
+                    },
+                    Tab::Blocked => rsx! {
+                        FriendList {
+                            title: t("friends.blocked").to_string(),
+                            users: friends.blocked.clone(),
+                            kind: RowKind::Blocked,
+                            empty: t("privacy.blocked_none").to_string(),
+                        }
+                    },
                 }
             }
         }
@@ -184,11 +240,23 @@ enum RowKind {
 }
 
 #[component]
+fn FriendsEmpty(icon: Icon, label: String) -> Element {
+    rsx! {
+        div { class: "panel-empty friends-empty",
+            div { class: "panel-empty-icon",
+                Svg { icon, size: 28 }
+            }
+            p { "{label}" }
+        }
+    }
+}
+
+#[component]
 fn FriendList(title: String, users: Vec<User>, kind: RowKind, empty: String) -> Element {
     let mut users = users;
     users.sort_by_key(|u| display_name(u).to_lowercase());
     if users.is_empty() {
-        return rsx! { div { class: "friends-empty muted", "{empty}" } };
+        return rsx! { FriendsEmpty { icon: if kind==RowKind::Blocked {Icon::Shield} else {Icon::Users}, label:empty } };
     }
     rsx! {
         div { class: "friends-heading", "{title} — {users.len()}" }

@@ -80,6 +80,7 @@ fn Welcome() -> Element {
     let has_guilds = !state.guilds.read().is_empty();
     rsx! {
         div { class: "empty-state",
+            div {class:"standalone-inbox", super::inbox::InboxButton{} }
             Logo { size: 64 }
             if has_guilds {
                 h2 { {t("shell.pick_channel")} }
@@ -119,7 +120,7 @@ pub(super) fn select_guild(mut state: AppState, id: GuildId) {
 }
 
 /// "99+" style counter text.
-fn count_label(n: u32) -> String {
+pub(super) fn count_label(n: u32) -> String {
     if n > 99 { "99+".into() } else { n.to_string() }
 }
 
@@ -150,7 +151,7 @@ fn GuildRail() -> Element {
         nav { class: "rail",
             div { class: "rail-entry",
                 div { class: if home { "rail-pill active" } else { "rail-pill" } }
-                div { class: if home { "rail-logo active" } else { "rail-logo" }, title: t("home.title"), onclick: move |_| state.open_last_dm(),
+                div { class: if home { "rail-logo active" } else { "rail-logo" }, "data-tooltip": t("home.title"), onclick: move |_| state.open_last_dm(),
                     Logo { size: 48 }
                     if home_count > 0 {
                         span { class: "rail-badge", "{count_label(home_count)}" }
@@ -160,7 +161,7 @@ fn GuildRail() -> Element {
             for (id, title, partner, n) in unread_dms {
                 div { key: "{id}", class: "rail-entry",
                     div { class: "rail-pill unread" }
-                    div { class: "rail-dm", title: "{title}", onclick: move |_| state.open_channel(id),
+                    div { class: "rail-dm", "data-tooltip": "{title}", onclick: move |_| state.open_channel(id),
                         Avatar { name: title.clone(), id: partner, size: 48 }
                         span { class: "rail-badge", "{count_label(n)}" }
                     }
@@ -181,7 +182,7 @@ fn GuildRail() -> Element {
                             div { class: "rail-icon-wrap",
                                 div {
                                     class: if active { "rail-item active" } else { "rail-item" },
-                                    title: "{g.guild.name}",
+                                    "data-tooltip": "{g.guild.name}",
                                     onclick: move |_| {
                                         // The release of a drag isn't a click.
                                         if !super::dnd::just_dragged() {
@@ -218,14 +219,13 @@ fn GuildRail() -> Element {
             }
             div { class: "rail-entry",
                 div { class: "rail-pill" }
-                div {class:"rail-item add",title:t("inbox.title"),onclick:move |_|state.modal.set(Some(Modal::Inbox)), Svg{icon:Icon::Message,size:21}}
-                div { class: "rail-item add", title: t("shell.create_server"), onclick: move |_| state.modal.set(Some(Modal::CreateGuild)),
+                div { class: "rail-item add", "data-tooltip": t("shell.create_server"), onclick: move |_| state.modal.set(Some(Modal::CreateGuild)),
                     Svg { icon: Icon::Plus, size: 22 }
                 }
             }
             div { class: "rail-entry",
                 div { class: "rail-pill" }
-                div { class: "rail-item add", title: t("shell.join_server"), onclick: move |_| state.modal.set(Some(Modal::JoinGuild)),
+                div { class: "rail-item add", "data-tooltip": t("shell.join_server"), onclick: move |_| state.modal.set(Some(Modal::JoinGuild)),
                     Svg { icon: Icon::LogIn, size: 20 }
                 }
             }
@@ -303,7 +303,7 @@ fn VoicePanel() -> Element {
             div { class: "voice-status",
                 div {
                     class: "voice-connected",
-                    title: t("stats.title"),
+                    "data-tooltip": t("stats.title"),
                     onclick: move |_| state.modal.set(Some(Modal::CallStats)),
                     span { class: if reconnecting { "status-dot connecting" } else { "status-dot online" } }
                     div {
@@ -312,7 +312,7 @@ fn VoicePanel() -> Element {
                         } else {
                             div { class: "voice-title", {t(if paused{"share.paused"}else{"call.connected"})} }
                         }
-                        div { class: "voice-sub", title:"{name}", onclick: move |e| {
+                        div { class: "voice-sub", "data-tooltip":"{name}", onclick: move |e| {
                             e.stop_propagation();
                             state.channel.set(Some(channel));
                         }, "{name}" }
@@ -320,7 +320,7 @@ fn VoicePanel() -> Element {
                 }
                 IconButton { icon: Icon::PhoneOff, class: "danger-ghost", title: t("call.leave"), onclick: move |_| call::hang_up(state) }
             }
-            div { class: "voice-actions",IconButton{icon:Icon::Volume,size:18,title:t("mix.title"),onclick:move |_|state.modal.set(Some(Modal::Mixer))}
+            div { class: "voice-actions",IconButton{icon:Icon::Sliders,size:18,title:t("mix.title"),onclick:move |_|state.modal.set(Some(Modal::Mixer))}
                 if camera_on {
                     IconButton { icon: Icon::Video, class: "active", size: 18, title: t("call.camera_off"), onclick: move |_| call::toggle_camera(state) }
                 } else {
@@ -375,7 +375,7 @@ fn UserPanel() -> Element {
         div { class: "user-panel",
             div {
                 class: "user-info",
-                title: t("profile.status_menu"),
+                "data-tooltip": t("profile.status_menu"),
                 onclick: move |e| {
                     let p = e.client_coordinates();
                     menu::open(state, p.x.max(8.0), (p.y - 250.0).max(8.0), menu::status_items(state));
@@ -386,7 +386,7 @@ fn UserPanel() -> Element {
                 }
                 div { class: "user-text",
                     div { class: "user-name", "{name}" }
-                    div { class:"user-status",if let Some(a)=state.activity.read().get(&id){"{a.text}"}else{"{status}"}}
+                    div { class:"user-status",if let Some(a)=state.activity.read().get(&id){span{"data-tooltip":"{a.text}","{a.text}"}}else{"{status}"}}
                 }
             }
             div { class: "user-actions",
@@ -434,7 +434,6 @@ fn ModalView() -> Element {
         Some(Modal::Saved(channel)) => rsx! {super::history_view::HistoryDialog{channel,pins:false,saved:true}},
         Some(Modal::Thread(channel, id)) => rsx! {super::discussion::Thread{channel,id}},
         Some(Modal::Poll(channel)) => rsx! {super::discussion::NewPoll{channel}},
-        Some(Modal::Gifs(channel)) => rsx! {super::gifs::GifSearch{channel}},
         Some(Modal::Gallery(channel)) => rsx! {super::history_view::HistoryDialog{channel,pins:false,gallery:true}},
         Some(Modal::Inbox) => rsx! {super::inbox::Inbox{}},
         Some(Modal::History(channel, pins)) => rsx! { super::history_view::HistoryDialog { channel, pins } },

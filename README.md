@@ -53,22 +53,28 @@ server under your own domain with a single `docker compose up`.
   Encrypted AV1 requires Alpha 28 or later on all endpoints.
   Servers can let new members read earlier messages through history keys that only travel
   inside MLS.
-- **Account and devices.** Account settings show active sessions and allow remote
-  sign-out. Compare the public device code over an independent channel. For offline
+- **Account and devices.** Open Settings → Devices & sessions to review active
+  sessions or sign out another device. Compare the public device code over an independent channel. For offline
   history transfer, first synchronize both devices on the same account, open the same
   chat and enter the other device's public code on each. Export on the source device.
   Keep the file and secret separate. Anyone with both can read the exported content.
   Import fills matching locked records only, up to 10,000 recent messages and 32 MiB.
   It does not import identity keys, MLS state or attachment files. No transfer service
   is involved. Delete both copies of the export after use.
-- **Presence.** A temporary status and optional foreground game name are visible to
+- **Presence.** Set a temporary status or choose a game under Settings →
+  Status & activity. The status and optional foreground game name are visible to
   your contacts, fellow guild members and the server. Game detection only reports
   the executable name you choose. Leave the field empty to disable it.
 - **Voice notes.** Outside a call, record up to 90 seconds, preview or discard the
   recording and attach it to the draft. The Ogg Opus file follows the ordinary
   encrypted attachment path. Recipients can play it at 0.5× to 2× speed.
+- **Inbox.** Open the tray icon at the right of the chat header for unread
+  messages, mentions, replies, reactions and saved messages. Narrow the list to
+  the current server, direct messages or the open chat. Marking messages read
+  applies to the selected scope. Open an entry to jump to the original message.
 - **Chat history.** Search locally decrypted messages and file names from one or
-  all chats. Combine filters, e.g. `von:alex in:chat hat:bild nach:2026-01-01`.
+  all chats. Use the image, video, file and link filters or combine text filters
+  such as `von:alex in:chat hat:bild nach:2026-01-01`.
   `hat:` accepts `bild`, `video`, `datei` and `link`. English equivalents are
   `from:`, `has:image`, `has:video`, `has:file`, `has:link`, `before:` and `after:`.
   Dates exclude the specified day in local time. Open the media drawer in the chat
@@ -87,7 +93,9 @@ server under your own domain with a single `docker compose up`.
   unread on this device, view reply threads, create polls and see who is typing.
   Server administrators can add custom emoji images, visible to guild members.
   Typing events carry a user, channel and active flag. Server emojis and typing
-  require server Alpha 28 or later. The [KLIPY picker](#klipy-gif-search) supports
+  require server Alpha 28 or later. The GIF and emoji buttons open a shared
+  picker above the message box. Switch tabs there, or press Escape to return
+  to your draft. The [KLIPY picker](#klipy-gif-search) supports
   trending GIFs, categories, animated previews, favorites and recent shares.
   Selected GIF links are end-to-end encrypted in chat. Visible GIFs load
   automatically by default, revealing your IP and the requested GIF to KLIPY.
@@ -175,7 +183,7 @@ and current call measurements. The client never uploads these reports automatica
 
 ### KLIPY GIF search
 
-Without an app key, the GIF button opens a search dialog with a browser option.
+Without an app key, the GIF tab offers an option to search in a browser.
 Copy a `https://klipy.com/gifs/…` page link into chat to share it. Recipients
 can open the link in a browser. Local GIF files still use encrypted attachments.
 

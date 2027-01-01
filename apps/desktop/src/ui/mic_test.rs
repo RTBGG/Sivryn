@@ -137,6 +137,7 @@ pub fn MicTest(mut level: Signal<f32>) -> Element {
             if in_call {span {class:"small muted",{t("mic.in_call")}}}
             else if *busy.read(){span {class:"small muted",{t("mic.processing")}}}
             else {
+                div{class:"mic-comparison",{t("mic.compare")}}
                 span {class:"small muted",{t("mic.instructions")}}
                 div {class:"mic-actions",
                     if recording {

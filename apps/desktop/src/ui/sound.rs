@@ -1,6 +1,6 @@
 use super::{
     AppState, Services,
-    icons::Icon,
+    icons::{Icon, Svg},
     settings_view::ToggleRow,
     widgets::{IconButton, Slider},
 };
@@ -26,10 +26,10 @@ pub(super) fn Mixer() -> Element {
     });
     let config = state.settings.read().audio.clone();
     let groups = [
-        ("mix.voice", config.voice_gain),
-        ("mix.stream", config.stream_gain),
-        ("mix.sounds", config.effects_gain),
-        ("mix.media", config.media_gain),
+        ("mix.voice", config.voice_gain, Icon::Users),
+        ("mix.stream", config.stream_gain, Icon::Monitor),
+        ("mix.sounds", config.effects_gain, Icon::Bell),
+        ("mix.media", config.media_gain, Icon::Play),
     ];
     let users = state
         .call
@@ -38,31 +38,97 @@ pub(super) fn Mixer() -> Element {
         .map(|c| c.participants.iter().filter(|p| p.identity != c.identity).cloned().collect::<Vec<_>>())
         .unwrap_or_default();
     rsx! {
-        div{class:"overlay",onclick:move |_|state.modal.set(None),
-            div{class:"dialog wide",onclick:move|e|e.stop_propagation(),
-                div{class:"dialog-header",h2{{t("mix.title")}} IconButton{icon:Icon::X,onclick:move |_|state.modal.set(None)}}
-                for (i,(label,gain)) in groups.into_iter().enumerate(){
-                    div{class:"stat-row",span{{t(label)}}" "{format!("{:.0}%",gain*100.)}}
-                    {meter(levels.read().0[i])}
-                    Slider{value:gain,min:0.,max:2.,steps:40,onchange:move |v:f32|state.update_settings(|s|match i{0=>s.audio.voice_gain=v,1=>s.audio.stream_gain=v,2=>s.audio.effects_gain=v,_=>s.audio.media_gain=v})}
+        div { class: "overlay", onclick: move |_| state.modal.set(None),
+            div {
+                class: "dialog mixer-dialog",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "dialog-header",
+                    div { class: "panel-title",
+                        Svg { icon: Icon::Sliders, size: 21 }
+                        h2 { {t("mix.title")} }
+                    }
+                    IconButton {
+                        icon: Icon::X,
+                        size: 18,
+                        title: t("common.close"),
+                        onclick: move |_| state.modal.set(None),
+                    }
                 }
-                ToggleRow{label:t("mix.duck").to_owned(),on:config.duck,onchange:move |v|state.update_settings(|s|s.audio.duck=v)}
-                ToggleRow{label:t("mix.balance").to_owned(),on:config.balance,onchange:move |v|state.update_settings(|s|s.audio.balance=v)}
-                for user in users{
-                    {let key=user.identity;let gain=state.settings.read().volumes.get(&key).copied().unwrap_or(1.);
-                    let level=levels.read().1.get(&key).copied().unwrap_or_default();
-                    rsx!{div{class:"stat-row","{user.name}" span{{format!("{:.0}%",gain*100.)}}}
-                        {meter(level*4.)}
-                        Slider{value:gain,min:0.,max:2.,steps:40,onchange:move |v:f32|{state.update_settings(|s|{s.muted_users.remove(&key);s.volumes.insert(key.clone(),v);});}}
-                    }}
+                div { class: "mix-channels",
+                    for (i, (label, gain, icon)) in groups.into_iter().enumerate() {
+                        MixChannel {
+                            label: t(label).to_owned(),
+                            icon,
+                            gain,
+                            peak: levels.read().0[i],
+                            onchange: move |v: f32| {
+                                state
+                                    .update_settings(|s| match i {
+                                        0 => s.audio.voice_gain = v,
+                                        1 => s.audio.stream_gain = v,
+                                        2 => s.audio.effects_gain = v,
+                                        _ => s.audio.media_gain = v,
+                                    })
+                            },
+                        }
+                    }
+                }
+                ToggleRow {
+                    label: t("mix.duck").to_owned(),
+                    on: config.duck,
+                    onchange: move |v| state.update_settings(|s| s.audio.duck = v),
+                }
+                ToggleRow {
+                    label: t("mix.balance").to_owned(),
+                    on: config.balance,
+                    onchange: move |v| state.update_settings(|s| s.audio.balance = v),
+                }
+                if !users.is_empty() {
+                    h3 { class: "subsection", {t("mix.participants")} }
+                    div { class: "mix-channels",
+                        for user in users {
+                            {
+                                let key = user.identity;
+                                let gain = state.settings.read().volumes.get(&key).copied().unwrap_or(1.);
+                                let level = levels.read().1.get(&key).copied().unwrap_or_default();
+                                rsx! {
+                                    MixChannel {
+                                        label: user.name,
+                                        icon: Icon::User,
+                                        gain,
+                                        peak: level * 4.,
+                                        onchange: move |v: f32| {
+                                            state
+                                                .update_settings(|s| {
+                                                    s.muted_users.remove(&key);
+                                                    s.volumes.insert(key.clone(), v);
+                                                })
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
-fn meter(peak: f32) -> Element {
-    let w = 100. * peak.clamp(0., 1.);
-    rsx! {div{class:"meter",div{class:"meter-fill live",style:"width:{w}%;"}}}
+
+#[component]
+fn MixChannel(label: String, icon: Icon, gain: f32, peak: f32, onchange: EventHandler<f32>) -> Element {
+    let width = 100. * peak.clamp(0., 1.);
+    rsx! {
+        div{class:"mix-channel",
+            div{class:"mix-caption",
+                Svg{icon,size:16}
+                span{class:"mix-label","{label}"}
+                div{class:"meter","data-tooltip":t("mix.level"),div{class:"meter-fill live",style:"width:{width}%;" }}
+                button{class:"mix-gain","data-tooltip":t("mix.reset"),onclick:move |_|onchange.call(1.),{format!("{:.0} %",gain*100.)}}
+            }
+            Slider{value:gain,min:0.,max:2.,steps:40,onchange}
+        }
+    }
 }
 
 fn wave(levels: &[f32], progress: f32) -> Element {
@@ -121,36 +187,133 @@ pub(super) fn Recorder(channel: ChannelId) -> Element {
     let rec = engine.clone();
     let preview = engine.clone();
     let ready = samples.read().as_ref().is_some_and(|s| s.len() >= 960);
+    let in_call = state.call.read().is_some();
+    let running = *recording.read();
+    let elapsed = samples.read().as_ref().map_or_else(|| *seconds.read(), |clip| clip.len() / 48000);
+    let status = if running {
+        t("note.recording")
+    } else if ready {
+        t("note.ready")
+    } else {
+        t("note.idle")
+    };
     rsx! {
-        div{class:"overlay",div{class:"dialog",
-            div{class:"dialog-header",h2{{t("note.title")}} IconButton{icon:Icon::X,onclick:move |_|state.modal.set(None)}}
-            if state.call.read().is_some(){p{class:"hint",{t("note.call")}}}
-            {wave(&bars.read(),1.)}
-            span{"{seconds} / 90 s"}
-            div{class:"dialog-actions",
-                button{class:"button primary",disabled:state.call.read().is_some()||*busy.read(),onclick:move |_|{
-                    if *recording.peek(){
-                        samples.set(rec.finish_note().map(Into::into));recording.set(false);
-                    }else if rec.record_note(){
-                        rec.cancel_comparison();bars.clear();samples.set(None);seconds.set(0);recording.set(true);
+        div { class: "overlay",
+            div { class: "dialog recorder-dialog",
+                div { class: "dialog-header",
+                    div { class: "panel-title",
+                        Svg { icon: Icon::Mic, size: 20 }
+                        h2 { {t("note.title")} }
                     }
-                },{t(if *recording.read(){"note.stop"}else{"note.start"})}}
-                button{class:"button ghost",disabled:!ready||*busy.read(),onclick:move |_|if let Some(s)=samples.peek().clone(){preview.play_sample(s)}, {t("note.preview")}}
-                button{class:"button ghost",disabled:!ready||*busy.read(),onclick:move |_|{
-                    let Some(clip)=samples.peek().clone()else{return};
-                    busy.set(true);
-                    spawn(async move{
-                        let ms=clip.len()as u64/48;
-                        if let Ok(Some(bytes))=tokio::task::spawn_blocking(move||notes::encode(&clip)).await{
-                            let mut file=crate::files::prepare("Sivryn.opus".into(),bytes);
-                            file.duration_ms=Some(ms);
-                            super::chat_view::add_files(state,channel,vec![file]);
-                            state.modal.set(None);
-                        }else{busy.set(false);state.toast(t("media.unavailable"),true)}
-                    });
-                },{t("note.attach")}}
+                    IconButton {
+                        icon: Icon::X,
+                        size: 18,
+                        title: t("common.close"),
+                        onclick: move |_| state.modal.set(None),
+                    }
+                }
+                div { class: if running { "recorder recording" } else { "recorder" },
+                    span { class: "record-status",
+                        if running {
+                            span { class: "record-light" }
+                        }
+                        " {status}"
+                    }
+                    if running || ready {
+                        {wave(&bars.read(), 1.)}
+                    }
+                    span { class: "record-time",
+                        {format!("{}:{:02}", elapsed / 60, elapsed % 60)}
+                        span { " / 1:30" }
+                    }
+                }
+                if in_call && !running {
+                    div { class: "form-note",
+                        Svg { icon: Icon::Info, size: 16 }
+                        span { {t("note.call")} }
+                    }
+                }
+                div { class: "dialog-actions",
+                    if !in_call || running {
+                        button {
+                            class: if running { "button danger" } else if ready { "button ghost" } else { "button primary" },
+                            onclick: move |_| {
+                                if *busy.peek() {
+                                    return;
+                                }
+                                if *recording.peek() {
+                                    samples.set(rec.finish_note().map(Into::into));
+                                    recording.set(false);
+                                } else if rec.record_note() {
+                                    rec.cancel_comparison();
+                                    bars.clear();
+                                    samples.set(None);
+                                    seconds.set(0);
+                                    recording.set(true);
+                                } else {
+                                    state.toast(t("mix.missing"), true)
+                                }
+                            },
+                            Svg {
+                                icon: if running { Icon::Stop } else { Icon::Mic },
+                                size: 15,
+                            }
+                            {
+                                t(
+                                    if running {
+                                        "note.stop"
+                                    } else if ready {
+                                        "note.again"
+                                    } else {
+                                        "note.start"
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    if ready {
+                        button {
+                            class: "button",
+                            onclick: move |_| {
+                                if let Some(s) = samples.peek().clone() {
+                                    preview.play_sample(s)
+                                }
+                            },
+                            Svg { icon: Icon::Play, size: 15 }
+                            {t("note.preview")}
+                        }
+                        button {
+                            class: if *busy.read() { "button primary busy" } else { "button primary" },
+                            onclick: move |_| {
+                                if *busy.peek() {
+                                    return;
+                                }
+                                let Some(clip) = samples.peek().clone() else { return };
+                                busy.set(true);
+                                spawn(async move {
+                                    let ms = clip.len() as u64 / 48;
+                                    if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || notes::encode(
+                                            &clip,
+                                        ))
+                                        .await
+                                    {
+                                        let mut file = crate::files::prepare("Sivryn.opus".into(), bytes);
+                                        file.duration_ms = Some(ms);
+                                        super::chat_view::add_files(state, channel, vec![file]);
+                                        state.modal.set(None);
+                                    } else {
+                                        busy.set(false);
+                                        state.toast(t("media.unavailable"), true)
+                                    }
+                                });
+                            },
+                            Svg { icon: Icon::Plus, size: 15 }
+                            {t("note.attach")}
+                        }
+                    }
+                }
             }
-        }}
+        }
     }
 }
 

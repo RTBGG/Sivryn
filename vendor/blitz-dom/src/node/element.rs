@@ -438,6 +438,9 @@ impl BackgroundImageData {
 pub struct TextInputData {
     /// A parley TextEditor instance
     pub editor: Box<parley::PlainEditor<TextBrush>>,
+    /// Sivryn: shape a hint separately so it never enters the editable buffer,
+    /// the selection, clipboard, accessibility value or a submitted form.
+    pub placeholder: Option<Box<parley::PlainEditor<TextBrush>>>,
     /// Whether the input is a singleline or multiline input
     pub is_multiline: bool,
     /// Sivryn patch: the width the text wraps at (textareas), so it is only
@@ -457,9 +460,32 @@ impl TextInputData {
         let editor = Box::new(parley::PlainEditor::new(16.0));
         Self {
             editor,
+            placeholder: None,
             is_multiline,
             wrap_width: None,
         }
+    }
+
+    pub(crate) fn set_placeholder(
+        &mut self,
+        font_ctx: &mut FontContext,
+        layout_ctx: &mut LayoutContext<TextBrush>,
+        text: &str,
+        scale: f32,
+    ) {
+        if text.is_empty() {
+            self.placeholder = None;
+            return;
+        }
+        let mut hint = Box::new(parley::PlainEditor::new(16.0));
+        *hint.edit_styles() = self.editor.edit_styles().clone();
+        hint.set_scale(scale);
+        hint.set_width(None);
+        hint.set_text(text);
+        hint.refresh_layout(font_ctx, layout_ctx);
+        // edit_styles invalidates the real editor layout, even on a read.
+        self.editor.refresh_layout(font_ctx, layout_ctx);
+        self.placeholder = Some(hint);
     }
 
     /// Sivryn patch: wraps the text at `width` (device pixels). Parley lays

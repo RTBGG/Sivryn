@@ -1,9 +1,13 @@
 //! Personal chat markers, transient typing presence and quick navigation.
-use super::{AppState, icons::Icon, widgets::IconButton};
+use super::{
+    AppState,
+    icons::{Icon, Svg},
+    widgets::IconButton,
+};
 use crate::i18n::t;
 use dioxus_native::prelude::dioxus_core::spawn_forever;
 use dioxus_native::prelude::*;
-use sivryn_client_core::protocol::{ChannelId, MessageId, UserId, permissions::Permissions};
+use sivryn_client_core::protocol::{ChannelId, MessageId, UserId, model::ChannelKind, permissions::Permissions};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -135,6 +139,30 @@ fn jump(mut state: AppState, channel: ChannelId) {
 }
 
 #[component]
+fn Destination(id: ChannelId, name: String, guild: String, selected: bool) -> Element {
+    let state = use_context::<AppState>();
+    let icon = match state.channel_kind(id) {
+        Some(ChannelKind::Voice) => Icon::Volume,
+        Some(ChannelKind::Dm) => Icon::Message,
+        Some(ChannelKind::Group) => Icon::Users,
+        _ => Icon::Hash,
+    };
+    let unread = state.unread_count(id);
+    rsx! {
+        button {
+            class: if selected { "jump-item selected" } else { "jump-item" },
+            onclick: move |_| jump(state, id),
+            Svg { icon, size: 18 }
+            span { class: "jump-name", "{name}" }
+            if unread > 0 {
+                span { class: "count-badge", {super::shell::count_label(unread)} }
+            }
+            span { class: "jump-guild", "{guild}" }
+        }
+    }
+}
+
+#[component]
 pub(super) fn Switcher() -> Element {
     let mut state = use_context::<AppState>();
     let mut query = use_signal(String::new);
@@ -144,27 +172,75 @@ pub(super) fn Switcher() -> Element {
     let selected = (*index.read()).min(last);
     let current = items.get(selected).map(|i| i.0);
     rsx! {
-        div{class:"overlay",onclick:move |_|state.modal.set(None),
-            div{class:"dialog switcher",onclick:move |e|e.stop_propagation(),
-                div{class:"dialog-header",
-                    h2{{t("jump.title")}}
-                    IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
-                }
-                input{class:"input",autofocus:"true",placeholder:t("jump.hint"),value:"{query}",
-                    oninput:move |e|{query.set(e.value());index.set(0);},
-                    onkeydown:move |e|match e.key(){
-                        Key::ArrowUp=>{e.prevent_default();index.set(selected.saturating_sub(1));}
-                        Key::ArrowDown=>{e.prevent_default();index.set((selected+1).min(last));}
-                        Key::Enter=>if let Some(ch)=current{jump(state,ch)},
-                        _=>{}
+        div { class: "overlay", onclick: move |_| state.modal.set(None),
+            div {
+                class: "dialog switcher",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "dialog-header",
+                    h2 { {t("jump.title")} }
+                    IconButton {
+                        icon: Icon::X,
+                        size: 18,
+                        title: t("common.close"),
+                        onclick: move |_| state.modal.set(None),
                     }
                 }
-                if items.is_empty(){p{class:"muted",{t("find.none")}}}
-                for (i,(id,name,guild)) in items.into_iter().enumerate().skip(selected.saturating_sub(6)).take(8){
-                    div{key:"{id}",class:if i==selected{"jump-item selected"}else{"jump-item"},
-                        onclick:move |_|jump(state,id),
-                        span{"{name}"}
-                        span{class:"muted small","{guild}"}
+                input {
+                    class: "input",
+                    autofocus: "true",
+                    aria_label: t("jump.hint"),
+                    placeholder: t("jump.hint"),
+                    value: "{query}",
+                    oninput: move |e| {
+                        query.set(e.value());
+                        index.set(0);
+                    },
+                    onkeydown: move |e| match e.key() {
+                        Key::ArrowUp => {
+                            e.prevent_default();
+                            index.set(selected.saturating_sub(1));
+                        }
+                        Key::ArrowDown => {
+                            e.prevent_default();
+                            index.set((selected + 1).min(last));
+                        }
+                        Key::Enter => {
+                            if let Some(ch) = current {
+                                jump(state, ch)
+                            }
+                        }
+                        _ => {}
+                    },
+                }
+                if items.is_empty() {
+                    div { class: "panel-empty",
+                        div { class: "panel-empty-icon",
+                            Svg { icon: Icon::Search, size: 25 }
+                        }
+                        h3 { {t("jump.empty")} }
+                        p { {t("jump.empty_hint")} }
+                    }
+                } else {
+                    div { class: "jump-list",
+                        for (i, (id, name, guild)) in items.into_iter().enumerate().skip(selected.saturating_sub(6)).take(8) {
+                            Destination {
+                                key: "{id}",
+                                id,
+                                name,
+                                guild,
+                                selected: i == selected,
+                            }
+                        }
+                    }
+                    div { class: "jump-help",
+                        Svg { icon: Icon::ArrowUp, size: 14 }
+                        Svg { icon: Icon::ArrowDown, size: 14 }
+                        span { {t("jump.choose")} }
+                        span { class: "topbar-spacer" }
+                        kbd { "Enter" }
+                        span { {t("jump.open")} }
+                        kbd { "Esc" }
+                        span { {t("common.close")} }
                     }
                 }
             }

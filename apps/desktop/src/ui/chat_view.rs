@@ -92,48 +92,76 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
         div { class: if side { "chat side" } else { "chat" },
             if side {
                 header { class: "topbar",
-                    span { class: "topbar-icon", Svg { icon: Icon::Message, size: 18 } }
+                    span { class: "topbar-icon",
+                        Svg { icon: Icon::Message, size: 18 }
+                    }
                     span { class: "topbar-title", "{name}" }
                     span { class: "topbar-spacer" }
-                super::history_view::HistoryButtons{channel}
-                    IconButton { icon: Icon::X, size: 18, title: t("channels.close_chat"), onclick: move |_| state.voice_chat.set(false) }
+                    super::history_view::HistoryButtons { channel }
+                    IconButton {
+                        icon: Icon::X,
+                        size: 18,
+                        title: t("channels.close_chat"),
+                        onclick: move |_| state.voice_chat.set(false),
+                    }
+                    super::inbox::InboxButton {}
                 }
             } else {
-            header { class: "topbar",
-                span { class: "topbar-icon", Svg { icon, size: 20 } }
-                span {
-                    class: "topbar-title",
-                    onmousedown: move |e| {
-                        if let Some((x, y)) = menu::right_click(&e) {
-                            menu::open(state, x, y, menu::channel_items(state, channel));
-                        }
-                    },
-                    "{name}"
-                }
-                if let Some(partner) = dm_partner {
-                    super::widgets::StatusDot { status: state.status_of(partner), class: "inline" }
-                }
-                span { class: "e2ee-badge", title: t("chat.e2ee_hint"),
-                    Svg { icon: Icon::ShieldCheck, size: 14 }
-                    {t("chat.e2ee")}
-                }
-                span { class: "topbar-spacer" }
-                super::history_view::HistoryButtons{channel}
-                if kind.is_private() {
-                    IconButton { icon: Icon::Phone, size: 18, title: t("call.start"), onclick: move |_| call::start(state, channel, false) }
-                    IconButton { icon: Icon::Video, size: 18, title: t("call.start_video"), onclick: move |_| call::start(state, channel, true) }
-                    IconButton { icon: Icon::UserPlus, size: 18, title: t("dm.add_people"), onclick: move |_| state.modal.set(Some(Modal::AddToDm(channel))) }
-                }
-                if kind != ChannelKind::Dm {
-                    IconButton {
-                        icon: Icon::Users,
-                        size: 18,
-                        class: if show_members { "members-toggle active" } else { "members-toggle" },
-                        title: if show_members { t("members.hide") } else { t("members.show") },
-                        onclick: move |_| state.update_settings(|s| s.member_list = !s.member_list),
+                header { class: "topbar",
+                    span { class: "topbar-icon",
+                        Svg { icon, size: 20 }
                     }
+                    span {
+                        class: "topbar-title",
+                        onmousedown: move |e| {
+                            if let Some((x, y)) = menu::right_click(&e) {
+                                menu::open(state, x, y, menu::channel_items(state, channel));
+                            }
+                        },
+                        "{name}"
+                    }
+                    if let Some(partner) = dm_partner {
+                        super::widgets::StatusDot { status: state.status_of(partner), class: "inline" }
+                    }
+                    span {
+                        class: "e2ee-badge",
+                        "data-tooltip": t("chat.e2ee_hint"),
+                        Svg { icon: Icon::ShieldCheck, size: 14 }
+                        {t("chat.e2ee")}
+                    }
+                    span { class: "topbar-spacer" }
+                    super::history_view::HistoryButtons { channel }
+                    if kind.is_private() {
+                        IconButton {
+                            icon: Icon::Phone,
+                            size: 18,
+                            title: t("call.start"),
+                            onclick: move |_| call::start(state, channel, false),
+                        }
+                        IconButton {
+                            icon: Icon::Video,
+                            size: 18,
+                            title: t("call.start_video"),
+                            onclick: move |_| call::start(state, channel, true),
+                        }
+                        IconButton {
+                            icon: Icon::UserPlus,
+                            size: 18,
+                            title: t("dm.add_people"),
+                            onclick: move |_| state.modal.set(Some(Modal::AddToDm(channel))),
+                        }
+                    }
+                    if kind != ChannelKind::Dm {
+                        IconButton {
+                            icon: Icon::Users,
+                            size: 18,
+                            class: if show_members { "members-toggle active" } else { "members-toggle" },
+                            title: if show_members { t("members.hide") } else { t("members.show") },
+                            onclick: move |_| state.update_settings(|s| s.member_list = !s.member_list),
+                        }
+                    }
+                    super::inbox::InboxButton {}
                 }
-            }
             }
             if kind.is_private() {
                 call::DmCall { channel }
@@ -141,23 +169,40 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
             div { class: "chat-body",
                 div { class: "chat-column",
                     div { class: "message-viewport",
-                        div { class: "messages", "data-stick-bottom": "{channel}", "data-motion":"{state.settings.read().appearance.motion}","data-scroll-watch":"{watch}","data-scroll-to":"{point}","data-restore":restore,"data-follow":"{follow}",
+                        div {
+                            class: "messages",
+                            "data-stick-bottom": "{channel}",
+                            "data-motion": "{state.settings.read().appearance.motion}",
+                            "data-scroll-watch": "{watch}",
+                            "data-scroll-to": "{point}",
+                            "data-restore": restore,
+                            "data-follow": "{follow}",
                             // Pushes a short history to the bottom, next to the message box.
                             div { class: "messages-spacer" }
                             if rows.is_empty() {
-                                ChannelIntro { kind, name: name.clone(), partner: dm_partner }
+                                ChannelIntro {
+                                    kind,
+                                    name: name.clone(),
+                                    partner: dm_partner,
+                                }
                             }
                             for (i, msg) in rows.iter().copied().enumerate() {
                                 Fragment { key: "{msg.local_id.unwrap_or(msg.id)}",
                                     if starts_day(&rows, i) {
-                                        div { class: "day-divider", "data-row-key": "day-{day_label(msg.created_at)}",
+                                        div {
+                                            class: "day-divider",
+                                            "data-row-key": "day-{day_label(msg.created_at)}",
                                             div { class: "day-line" }
                                             span { "{day_label(msg.created_at)}" }
                                             div { class: "day-line" }
                                         }
                                     }
-                                    if state.markers.read().unread.get(&channel)==Some(&msg.id){
-                                        div{class:"manual-unread",onclick:move |_|state.mark_read(channel),{t("mark.from_here")}}
+                                    if state.markers.read().unread.get(&channel) == Some(&msg.id) {
+                                        div {
+                                            class: "manual-unread",
+                                            onclick: move |_| state.mark_read(channel),
+                                            {t("mark.from_here")}
+                                        }
                                     }
                                     MessageView {
                                         channel,
@@ -165,17 +210,29 @@ pub fn ChatView(channel: ChannelId, #[props(default)] side: bool) -> Element {
                                         reply: reply_preview(state, list, msg),
                                         grouped: !compact && continues_group(&rows, i),
                                         arriving: msg.arrived.is_some_and(|at| at >= opened),
-                                        compact,focused:point==msg.id.to_string(),
+                                        compact,
+                                        focused: point == msg.id.to_string(),
                                     }
                                 }
                             }
                             div { class: "messages-end" }
                         }
                         if view.below {
-                            button{class:"button primary jump-latest",onclick:move |_|super::inbox::latest(state,channel,target),{t("inbox.latest")}}
+                            button {
+                                class: "button primary jump-latest",
+                                onclick: move |_| super::inbox::latest(state, channel, target),
+                                {t("inbox.latest")}
+                            }
                         }
-                        if let Some(id)=state.first_unread.read().get(&channel).copied(){
-                            button{class:"button jump-unread",onclick:move |_|{state.first_unread.write().remove(&channel);state.jump.set(Some((channel,id)));},{t("inbox.first")}}
+                        if let Some(id) = state.first_unread.read().get(&channel).copied() {
+                            button {
+                                class: "button jump-unread",
+                                onclick: move |_| {
+                                    state.first_unread.write().remove(&channel);
+                                    state.jump.set(Some((channel, id)));
+                                },
+                                {t("inbox.first")}
+                            }
                         }
                     }
                     if ready {
@@ -248,12 +305,16 @@ fn reply_preview(state: AppState, list: &[ChatMessage], msg: &ChatMessage) -> Op
 }
 
 fn excerpt(state: AppState, m: &ChatMessage) -> String {
+    excerpt_for_guild(state, state.channel.peek().and_then(|c| state.guild_of(c)), m)
+}
+pub(super) fn excerpt_in(state: AppState, channel: ChannelId, m: &ChatMessage) -> String {
+    excerpt_for_guild(state, state.guild_of(channel), m)
+}
+fn excerpt_for_guild(state: AppState, guild: Option<sivryn_client_core::protocol::GuildId>, m: &ChatMessage) -> String {
     let Some(content) = &m.content else { return t("chat.locked").into() };
     if content.body.contains("||") {
         return t("format.spoiler").to_owned();
     }
-    // Excerpts are shown in the open channel.
-    let guild = state.channel.peek().and_then(|c| state.guild_of(c));
     let body: String =
         crate::mentions::plain(&content.body, |token| state.mention_label(guild, token)).chars().take(90).collect();
     if !body.trim().is_empty() {
@@ -343,16 +404,16 @@ fn MessageView(
             for glyph in emoji::QUICK.into_iter().take(3){
                 div{class:"msg-action emoji","data-tooltip":emoji::label(glyph),onclick:move |_|toggle_reaction(state,channel,id,glyph.to_owned()),"{glyph}"}
             }
-            div { class: "msg-action", title: t("menu.add_reaction"), onclick: move |_| emoji_picker::open_for_reaction(state, channel, id),
+            div { class: "msg-action", "data-tooltip": t("menu.add_reaction"), onclick: move |_| emoji_picker::open_for_reaction(state, channel, id),
                 Svg { icon: Icon::Smile, size: 18 }
             }
             if !mine {
-                div { class: "msg-action", title: t("menu.reply"), onclick: move |_| reply_to(state, channel, id),
+                div { class: "msg-action", "data-tooltip": t("menu.reply"), onclick: move |_| reply_to(state, channel, id),
                     Svg { icon: Icon::Reply, size: 18 }
                 }
             }
             if mine && msg.content.as_ref().is_some_and(|c|c.poll.is_empty()) {
-                div { class: "msg-action", title: t("menu.edit"), onclick: move |_| start_edit(state, channel, id),
+                div { class: "msg-action", "data-tooltip": t("menu.edit"), onclick: move |_| start_edit(state, channel, id),
                     Svg { icon: Icon::Pencil, size: 18 }
                 }
             }
@@ -629,7 +690,7 @@ fn PendingPreview(file: PendingFile, channel: ChannelId) -> Element {
         div{class:"draft-preview",
             super::media::FrameCanvas{frames}
             if can_crop{
-                button{class:"draft-edit",title:t("crop.title"),onclick:move |_|state.crop.set(Some(super::crop::CropRequest{
+                button{class:"draft-edit","data-tooltip":t("crop.title"),aria_label:t("crop.title"),onclick:move |_|state.crop.set(Some(super::crop::CropRequest{
                     purpose:super::crop::CropPurpose::Draft(channel),bytes:file.bytes.clone()
                 })),Svg{icon:Icon::Pencil,size:16}}
             }
@@ -720,7 +781,7 @@ pub(super) fn MessageBody(channel: ChannelId, msg: ChatMessage) -> Element {
                 div {
                     class: "reaction add",
                     "data-badge-key": "add",
-                    title: t("menu.add_reaction"),
+                    "data-tooltip": t("menu.add_reaction"),
                     onclick: move |_| emoji_picker::open_for_reaction(state, channel, msg.id),
                     Svg { icon: Icon::Smile, size: 15 }
                 }
@@ -864,7 +925,7 @@ pub fn handle_file_drop(mut state: AppState, event: blitz_shell::file_drop::File
     }
 }
 
-fn pick_files(state: AppState, channel: ChannelId) {
+pub(super) fn pick_files(state: AppState, channel: ChannelId) {
     spawn_forever(async move {
         let Some(handles) = rfd::AsyncFileDialog::new().set_title(t("chat.attach")).pick_files().await else { return };
         let paths = handles.iter().map(|h| h.path().to_path_buf()).collect();
@@ -873,6 +934,7 @@ fn pick_files(state: AppState, channel: ChannelId) {
 }
 
 fn send(mut state: AppState, channel: ChannelId) {
+    emoji_picker::dismiss(state);
     if state.session.peek().is_none() {
         return;
     }
@@ -1069,7 +1131,8 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
     let mut selected = use_signal(|| 0usize);
     let last_typing = use_signal(|| None::<std::time::Instant>);
     let mut dismissed = use_signal(|| None::<String>);
-    let found = if dismissed.read().as_deref() == Some(composer.draft.as_str()) {
+    let picker_open = matches!(*state.picker.read(),Some(emoji_picker::PickerTarget::Composer(ch,_)) if ch==channel);
+    let found = if picker_open || dismissed.read().as_deref() == Some(composer.draft.as_str()) {
         Vec::new()
     } else {
         suggestions(state, channel, &composer.draft)
@@ -1115,35 +1178,50 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
 
     rsx! {
         div { class: "composer-wrap",
-            super::comfort::TypingLine{channel}
+            super::comfort::TypingLine { channel }
             if let Some(name) = reply_name {
                 div { class: "composer-bar",
-                    span { "{t(\"chat.replying_to\")} " strong { "{name}" } }
-                    div { class: "bar-close", onclick: move |_| cancel(), Svg { icon: Icon::X, size: 14 } }
+                    span {
+                        "{t(\"chat.replying_to\")} "
+                        strong { "{name}" }
+                    }
+                    div { class: "bar-close", onclick: move |_| cancel(),
+                        Svg { icon: Icon::X, size: 14 }
+                    }
                 }
             }
             if composer.editing.is_some() {
                 div { class: "composer-bar",
                     span { {t("chat.editing")} }
                     span { class: "muted small", {t("chat.editing_hint")} }
-                    div { class: "bar-close", onclick: move |_| cancel(), Svg { icon: Icon::X, size: 14 } }
+                    div { class: "bar-close", onclick: move |_| cancel(),
+                        Svg { icon: Icon::X, size: 14 }
+                    }
                 }
             }
-            if composer.pasting.is_some(){ div{class:"muted small",{t("chat.pasting")}} }
+            if composer.pasting.is_some() {
+                div { class: "muted small", {t("chat.pasting")} }
+            }
             if !composer.files.is_empty() {
                 div { class: "pending-files",
                     for (i, f) in composer.files.iter().enumerate() {
-                        div { key: "{std::sync::Arc::as_ptr(&f.bytes) as usize}", class: "pending-file",
+                        div {
+                            key: "{std::sync::Arc::as_ptr(&f.bytes) as usize}",
+                            class: "pending-file",
                             div { class: "pending-icon",
                                 if f.is_image() && f.thumbnail.is_some() {
-                                    PendingPreview {file:f.clone(),channel}
-                                } else if f.is_image() { Svg { icon: Icon::Image, size: 26 } } else { Svg { icon: Icon::File, size: 26 } }
+                                    PendingPreview { file: f.clone(), channel }
+                                } else if f.is_image() {
+                                    Svg { icon: Icon::Image, size: 26 }
+                                } else {
+                                    Svg { icon: Icon::File, size: 26 }
+                                }
                             }
                             div { class: "pending-name", "{f.name}" }
                             div { class: "muted small", "{files::human_size(f.bytes.len() as u64)}" }
                             div {
                                 class: "pending-remove",
-                                title: t("common.remove"),
+                                "data-tooltip": t("common.remove"),
                                 onclick: move |_| {
                                     if let Some(c) = state.composer.write().get_mut(&channel)
                                         && i < c.files.len()
@@ -1176,14 +1254,24 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                                 }
                             },
                             match sug.kind {
-                                SuggestionKind::Custom(file)=>rsx!{span{"data-tooltip":"{sug.label}",custom_emoji::Glyph{file,size:24}}},
-                                SuggestionKind::Emoji(glyph) => rsx! { span { class: "mention-icon emoji", "{glyph}" } },
+                                SuggestionKind::Custom(file) => rsx! {
+                                    span { "data-tooltip": "{sug.label}",
+                                        custom_emoji::Glyph { file, size: 24 }
+                                    }
+                                },
+                                SuggestionKind::Emoji(glyph) => rsx! {
+                                    span { class: "mention-icon emoji", "{glyph}" }
+                                },
                                 SuggestionKind::Mention(crate::mentions::Token::User(id), _) => rsx! {
                                     Avatar { name: sug.label[1..].to_string(), id: Some(id), size: 24 }
                                 },
                                 SuggestionKind::Mention(_, voice) => rsx! {
                                     span { class: "mention-icon",
-                                        if voice { Svg { icon: Icon::Volume, size: 16 } } else { Svg { icon: Icon::Hash, size: 16 } }
+                                        if voice {
+                                            Svg { icon: Icon::Volume, size: 16 }
+                                        } else {
+                                            Svg { icon: Icon::Hash, size: 16 }
+                                        }
                                     }
                                 },
                             }
@@ -1193,105 +1281,203 @@ fn ComposerView(channel: ChannelId, name: String, kind: ChannelKind) -> Element 
                     }
                 }
             }
-            if let Some(range)=*selection.read(){
-                div{class:"inbox-tabs",
-                    for (tag,label) in [("**","B"),("*","I"),("~~","S"),("`","Code"),(">","❯"),("||","Spoiler")]{
-                        button{class:"button ghost",onmousedown:move |e|{
-                            e.prevent_default();
-                            let draft=state.composer.peek().get(&channel).and_then(|c|crate::markdown::wrap(&c.draft,range,tag));
-                            if let Some(draft)=draft {
-                                state.composer.write().entry(channel).or_default().draft=draft;state.save_draft(channel);
-                            }
-                            selection.set(None);focus_composer(channel);
-                        },"{label}"}
+            if let Some(range) = *selection.read() {
+                div { class: "format-tools",
+                    for (tag, icon, label) in [
+                        ("**", Icon::Bold, "format.bold"),
+                        ("*", Icon::Italic, "format.italic"),
+                        ("~~", Icon::Strikethrough, "format.strike"),
+                        ("`", Icon::Code, "format.code"),
+                        (">", Icon::Quote, "format.quote"),
+                        ("||", Icon::EyeOff, "format.spoiler"),
+                    ]
+                    {
+                        button {
+                            class: "icon-button",
+                            "data-tooltip": t(label),
+                            aria_label: t(label),
+                            onmousedown: move |e| {
+                                e.prevent_default();
+                                let draft = state
+                                    .composer
+                                    .peek()
+                                    .get(&channel)
+                                    .and_then(|c| crate::markdown::wrap(&c.draft, range, tag));
+                                if let Some(draft) = draft {
+                                    state.composer.write().entry(channel).or_default().draft = draft;
+                                    state.save_draft(channel);
+                                }
+                                selection.set(None);
+                                focus_composer(channel);
+                            },
+                            Svg { icon, size: 16 }
+                        }
                     }
                 }
             }
-            div { class: if drag { "composer drop" } else { "composer" },
-                div { class: "composer-button", title: t("chat.attach"), onclick: move |_| pick_files(state, channel),
-                    Svg { icon: Icon::CirclePlus, size: 20 }
-                }
-                if drag {
-                    span { class: "drop-hint", Svg { icon: Icon::Upload, size: 16 } {t("chat.drop_here")} }
-                } else {
-                    // Grows with its text; Enter sends, Shift+Enter starts a new line.
-                    textarea {
-                        "data-autogrow": "true",
-                        rows: "1",
-                        // Opening a chat puts the cursor here (the view is
-                        // rebuilt per channel, so this applies to each one).
-                        autofocus: "true",
-                        id: "{composer_id(channel)}",
-                        onmousedown: move |e| {
-                            if let Some((x, y)) = super::menu::right_click(&e) {
-                                e.stop_propagation();
-                                super::menu::open(state, x, y, super::menu::text_input_items());
-                            }
-                        },
-                        onmouseup:move |_|read_selection(),
-                        onkeyup:move |_|read_selection(),
-                        value: "{composer.draft}",
-                        placeholder: "{placeholder}",
-                        oninput: move |e| {
-                            selection.set(None);
-                            let text = crate::markdown::continue_list(e.value(),&state.composer.peek().get(&channel).map(|c|c.draft.clone()).unwrap_or_default());
-                            // Replacing a textarea value moves the caret to the end in Blitz.
-                            // Leave mid-text edits alone until sending.
-                            let draft = if text.ends_with(':') { emoji::expand(&text) } else { text };
-                            super::comfort::typing(state,channel,last_typing,!draft.trim().is_empty());
-                            state.composer.write().entry(channel).or_default().draft = draft;
-                            state.save_draft(channel);
-                            selected.set(0);
-                        },
-                        onkeydown: move |e| match e.key() {
-                            Key::Character(key) if key.eq_ignore_ascii_case("v") && e.modifiers().contains(Modifiers::CONTROL) && !e.modifiers().intersects(Modifiers::ALT | Modifiers::SHIFT) => {
-                                super::clipboard::paste(state,channel,e);
-                            }
-                            // With suggestions open, the keys move through and pick them.
-                            Key::ArrowDown if !found_for_keys.is_empty() => {
-                                e.prevent_default();
-                                selected.set((current + 1) % found_for_keys.len());
-                            }
-                            Key::ArrowUp if !found_for_keys.is_empty() => {
-                                e.prevent_default();
-                                selected.set((current + found_for_keys.len() - 1) % found_for_keys.len());
-                            }
-                            Key::Enter | Key::Tab if !found_for_keys.is_empty() && !e.modifiers().shift() => {
-                                e.prevent_default();
-                                if let Some(sug) = found_for_keys.get(current) {
-                                    pick_suggestion(state, channel, sug);
+            div { class: "composer-anchor",
+                div { class: if drag { "composer drop" } else { "composer" },
+                    if kind == ChannelKind::Voice && composer.editing.is_none() {
+                        button {
+                            class: "composer-button",
+                            "data-tooltip": t("chat.more"),
+                            aria_label: t("chat.more"),
+                            onclick: move |e| {
+                                let at = e.client_coordinates();
+                                menu::open(
+                                    state,
+                                    at.x,
+                                    at.y,
+                                    vec![
+                                        menu::MenuItem::action(
+                                            t("chat.attach"),
+                                            Icon::File,
+                                            menu::MenuAction::Attach(channel),
+                                        ),
+                                        menu::MenuItem::action(
+                                            t("poll.new"),
+                                            Icon::Poll,
+                                            menu::MenuAction::Poll(channel),
+                                        ),
+                                        menu::MenuItem::action(
+                                            t("note.title"),
+                                            Icon::Mic,
+                                            menu::MenuAction::Note(channel),
+                                        ),
+                                    ],
+                                );
+                            },
+                            Svg { icon: Icon::CirclePlus, size: 20 }
+                        }
+                    } else {
+                        button {
+                            class: "composer-button",
+                            "data-tooltip": t("chat.attach"),
+                            aria_label: t("chat.attach"),
+                            onclick: move |_| pick_files(state, channel),
+                            Svg { icon: Icon::CirclePlus, size: 20 }
+                        }
+                    }
+                    if drag {
+                        span { class: "drop-hint",
+                            Svg { icon: Icon::Upload, size: 16 }
+                            {t("chat.drop_here")}
+                        }
+                    } else {
+                        // Grows with its text; Enter sends, Shift+Enter starts a new line.
+                        textarea {
+                            "data-autogrow": "true",
+                            rows: "1",
+                            // Opening a chat puts the cursor here (the view is
+                            // rebuilt per channel, so this applies to each one).
+                            autofocus: "true",
+                            id: "{composer_id(channel)}",
+                            onmousedown: move |e| {
+                                if let Some((x, y)) = super::menu::right_click(&e) {
+                                    e.stop_propagation();
+                                    super::menu::open(state, x, y, super::menu::text_input_items());
                                 }
+                            },
+                            onmouseup: move |_| read_selection(),
+                            onkeyup: move |_| read_selection(),
+                            value: "{composer.draft}",
+                            placeholder: "{placeholder}",
+                            oninput: move |e| {
+                                selection.set(None);
+                                let text = crate::markdown::continue_list(
+                                    e.value(),
+                                    &state
+                                        .composer
+                                        .peek()
+                                        .get(&channel)
+                                        .map(|c| c.draft.clone())
+                                        .unwrap_or_default(),
+                                );
+                                let draft = if text.ends_with(':') { emoji::expand(&text) } else { text };
+                                super::comfort::typing(state, channel, last_typing, !draft.trim().is_empty());
+                                state.composer.write().entry(channel).or_default().draft = draft;
+                                state.save_draft(channel);
                                 selected.set(0);
-                            }
-                            Key::Escape if !found_for_keys.is_empty() => {
-                                let draft = state.composer.peek().get(&channel).map(|c| c.draft.clone());
-                                dismissed.set(draft);
-                            }
-                            Key::Enter if !e.modifiers().shift() => {
-                                // Sent, not a new line in the box.
-                                e.prevent_default();
-                                super::comfort::typing(state,channel,last_typing,false);
-                                send(state, channel);
-                            }
-                            Key::Escape => cancel(),
-                            Key::ArrowUp => {
-                                let empty = state.composer.peek().get(&channel).is_none_or(|c| c.draft.is_empty());
-                                if empty && let Some(id) = last_own_message(state, channel) {
-                                    start_edit(state, channel, id);
+                            },
+                            onkeydown: move |e| match e.key() {
+                                Key::Character(
+                                    key,
+                                ) if key.eq_ignore_ascii_case("v") && e.modifiers().contains(Modifiers::CONTROL)
+                                    && !e.modifiers().intersects(Modifiers::ALT | Modifiers::SHIFT) => {
+                                    super::clipboard::paste(state, channel, e);
                                 }
+                                Key::ArrowDown if !found_for_keys.is_empty() => {
+                                    e.prevent_default();
+                                    selected.set((current + 1) % found_for_keys.len());
+                                }
+                                Key::ArrowUp if !found_for_keys.is_empty() => {
+                                    e.prevent_default();
+                                    selected.set((current + found_for_keys.len() - 1) % found_for_keys.len()); // Sent, not a new line in the box.
+                                }
+                                Key::Enter
+                                | Key::Tab if !found_for_keys.is_empty() && !e.modifiers().shift() => {
+                                    e.prevent_default();
+                                    if let Some(sug) = found_for_keys.get(current) {
+                                        pick_suggestion(state, channel, sug);
+                                    }
+                                    selected.set(0);
+                                }
+                                Key::Escape if !found_for_keys.is_empty() => {
+                                    let draft = state.composer.peek().get(&channel).map(|c| c.draft.clone());
+                                    dismissed.set(draft);
+                                }
+                                Key::Enter if !e.modifiers().shift() => {
+                                    e.prevent_default();
+                                    super::comfort::typing(state, channel, last_typing, false);
+                                    send(state, channel);
+                                }
+                                Key::Escape => cancel(),
+                                Key::ArrowUp => {
+                                    let empty = state
+                                        .composer
+                                        .peek()
+                                        .get(&channel)
+                                        .is_none_or(|c| c.draft.is_empty());
+                                    if empty && let Some(id) = last_own_message(state, channel) {
+                                        start_edit(state, channel, id);
+                                    }
+                                }
+                                _ => {}
+                            },
+                        }
+                    }
+                    if composer.editing.is_none() {
+                        if kind != ChannelKind::Voice {
+                            button {
+                                class: "composer-button",
+                                "data-tooltip": t("note.title"),
+                                aria_label: t("note.title"),
+                                onclick: move |_| state.modal.set(Some(Modal::Note(channel))),
+                                Svg { icon: Icon::Mic, size: 18 }
                             }
-                            _ => {}
+                            button {
+                                class: "composer-button",
+                                "data-tooltip": t("poll.new"),
+                                aria_label: t("poll.new"),
+                                onclick: move |_| state.modal.set(Some(Modal::Poll(channel))),
+                                Svg { icon: Icon::Poll, size: 18 }
+                            }
+                        }
+                        emoji_picker::PickerButton { channel, page: emoji_picker::Page::Gifs }
+                    }
+                    emoji_picker::PickerButton { channel, page: emoji_picker::Page::Emoji }
+                    div {
+                        class: "send-button",
+                        onclick: move |_| {
+                            super::comfort::typing(state, channel, last_typing, false);
+                            send(state, channel);
                         },
+                        Svg { icon: Icon::Send, size: 18 }
                     }
                 }
-                if composer.editing.is_none(){
-                    div{class:"composer-button",title:t("note.title"),onclick:move |_|state.modal.set(Some(Modal::Note(channel))),Svg{icon:Icon::Mic,size:18}}div{class:"composer-button",title:t("poll.new"),onclick:move |_|state.modal.set(Some(Modal::Poll(channel))),Svg{icon:Icon::Poll,size:18}}
-                    div{class:"composer-button gif-open",title:t("gif.title"),onclick:move |_|state.modal.set(Some(Modal::Gifs(channel))),"GIF"}
+                if picker_open && kind != ChannelKind::Voice {
+                    emoji_picker::EmojiPicker {}
                 }
-                div { class: "composer-button", title: t("emoji.title"), onclick: move |_| emoji_picker::open_for_composer(state, channel),
-                    Svg { icon: Icon::Smile, size: 20 }
-                }
-                div { class: "send-button", onclick: move |_| {super::comfort::typing(state,channel,last_typing,false);send(state, channel);}, Svg { icon: Icon::Send, size: 18 } }
             }
         }
     }
@@ -1359,6 +1545,7 @@ pub(super) fn day_label(ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_ui::{click, wait_for};
     #[test]
     fn loaded_media_preserves_caption_code_and_other_links() {
         let body = "Foto https://img.test/x.png! `https://img.test/x.png` https://a.test";
@@ -1404,7 +1591,14 @@ mod tests {
             });
             rsx! {
                 style { {super::super::STYLE} }
-                div { class: "root theme-dark", ChatView { channel } }
+                div {
+                    class: "root theme-dark",
+                    onmousedown: move |_| emoji_picker::dismiss(state),
+                    ChatView { channel }
+                    if *state.modal.read() == Some(Modal::Inbox) {
+                        super::super::inbox::Inbox {}
+                    }
+                }
             }
         }
 
@@ -1414,6 +1608,72 @@ mod tests {
         let state = doc.vdom.in_scope(ScopeId::APP, consume_context::<AppState>);
         let channel = state.channel.peek().unwrap();
         (doc, state, channel)
+    }
+
+    fn bounds(doc: &dioxus_native::DioxusDocument, selector: &str) -> (f32, f32, f32, f32) {
+        let node = doc.get_node(doc.query_selector(selector).unwrap().expect(selector)).unwrap();
+        let pos = node.absolute_position(0., 0.);
+        let size = node.final_layout.size;
+        (pos.x, pos.y, pos.x + size.width, pos.y + size.height)
+    }
+
+    #[tokio::test]
+    async fn composer_pickers_align_with_the_editor_when_members_are_visible() {
+        let (mut doc, mut state, channel) = test_chat();
+        doc.viewport_mut().window_size = (1152, 780);
+        state.dms.write()[0].channel.kind = ChannelKind::Group;
+        state.settings.write().member_list = true;
+        state.groups_ready.write().insert(channel);
+        wait_for(&mut doc, ".gif-open").await;
+        let editor = bounds(&doc, ".composer");
+        assert!(editor.2 < 1000., "members must be visible: {editor:?}");
+        for button in [".gif-open", ".emoji-open"] {
+            click(&mut doc, button);
+            let panel = bounds(&doc, ".emoji-picker");
+            assert!((panel.2 - editor.2).abs() < 1. && panel.3 <= editor.1, "{panel:?} {editor:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pickers_fit_above_multiline_drafts_and_inbox_tabs_fit_the_minimum_window() {
+        let (mut doc, mut state, channel) = test_chat();
+        doc.viewport_mut().window_size = (900, 560);
+        state.groups_ready.write().insert(channel);
+        let draft = "One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen";
+        state.composer.write().entry(channel).or_default().draft = draft.to_owned();
+        wait_for(&mut doc, ".gif-open").await;
+        click(&mut doc, ".gif-open");
+        wait_for(&mut doc, ".gif-offline").await;
+        click(&mut doc, ".gif-offline .text-action");
+        assert!(doc.query_selector(".gif-setup").unwrap().is_some());
+        let editor = bounds(&doc, ".composer");
+        for picker in [None, Some(".emoji-open")] {
+            if let Some(selector) = picker {
+                click(&mut doc, selector);
+            }
+            let panel = bounds(&doc, ".emoji-picker");
+            assert!(panel.0 >= 0. && panel.1 >= 0. && panel.2 <= 900. && panel.3 <= editor.1, "{panel:?} {editor:?}");
+            assert!(panel.3 - panel.1 > 200.);
+            // DMs have no guild sticker library.
+            assert!(doc.query_selector(".picker-tabs .panel-tab:nth-child(3)").unwrap().is_none());
+        }
+        click(&mut doc, ".emoji-open");
+        assert!(state.picker.peek().is_none());
+        assert_eq!(state.composer.peek()[&channel].draft, draft);
+        click(&mut doc, ".inbox-button");
+        wait_for(&mut doc, ".inbox-panel .panel-empty h3").await;
+        let panel = bounds(&doc, ".inbox-panel");
+        let first = bounds(&doc, ".inbox-sections button:first-child");
+        let last = bounds(&doc, ".inbox-sections button:last-child");
+        assert!(panel.0 >= 0. && panel.2 <= 900. && panel.3 <= 560.);
+        assert!((first.1 - last.1).abs() < 1. && last.2 <= panel.2);
+        click(&mut doc, ".scope-button");
+        // No server option in a direct message.
+        assert!(doc.query_selector(".scope-option:nth-child(4)").unwrap().is_none());
+        click(&mut doc, ".scope-option:nth-child(3)");
+        wait_for(&mut doc, ".inbox-panel .panel-empty button").await;
+        super::super::close_topmost(state);
+        assert!(state.modal.peek().is_none());
     }
 
     #[tokio::test]
@@ -1695,18 +1955,31 @@ mod tests {
             let channel = *state.channel.read();
             rsx! {
                 style { {super::super::STYLE} }
-                div{class:"root theme-dark",
-                if let Some(channel) = channel { ChatView { channel } }
-                if state.viewer.read().is_some(){super::super::media::ImageViewer{}}
-                if let Some(Modal::Switcher)=*state.modal.read(){super::super::comfort::Switcher{}}
-                super::super::crop::CropDialog{}
-                if let Some(Modal::Gifs(ch))=*state.modal.read(){super::super::gifs::GifSearch{channel:ch}}
-                if let Some(Modal::Gallery(ch))=*state.modal.read(){
-                    super::super::history_view::HistoryDialog{channel:ch,pins:false,gallery:true}
-                }
-                if let Some(Modal::History(ch,pins))=*state.modal.read(){
-                    super::super::history_view::HistoryDialog{channel:ch,pins}
-                }
+                div {
+                    class: "root theme-dark",
+                    onmousedown: move |_| emoji_picker::dismiss(state),
+                    if let Some(channel) = channel {
+                        ChatView { channel }
+                    }
+                    if state.viewer.read().is_some() {
+                        super::super::media::ImageViewer {}
+                    }
+                    if let Some(Modal::Switcher) = *state.modal.read() {
+                        super::super::comfort::Switcher {}
+                    }
+                    super::super::crop::CropDialog {}
+                    if emoji_picker::floating(state) {
+                        emoji_picker::EmojiPicker {}
+                    }
+                    if *state.modal.read() == Some(Modal::Inbox) {
+                        super::super::inbox::Inbox {}
+                    }
+                    if let Some(Modal::Gallery(ch)) = *state.modal.read() {
+                        super::super::history_view::HistoryDialog { channel: ch, pins: false, gallery: true }
+                    }
+                    if let Some(Modal::History(ch, pins)) = *state.modal.read() {
+                        super::super::history_view::HistoryDialog { channel: ch, pins }
+                    }
                 }
             }
         }
@@ -1741,27 +2014,6 @@ mod tests {
         })
         .await
         .expect("chat did not reach expected state");
-    }
-
-    fn click(doc: &mut dioxus_native::DioxusDocument, selector: &str) {
-        use blitz_dom::Document;
-        use blitz_traits::events::{BlitzMouseButtonEvent, MouseEventButton, MouseEventButtons, UiEvent};
-        let id = doc.query_selector(selector).unwrap().expect(selector);
-        let n = doc.get_node(id).unwrap();
-        let size = n.final_layout.size;
-        let pos = n.absolute_position(size.width * 0.5, size.height * 0.5);
-        let mouse = |buttons| BlitzMouseButtonEvent {
-            x: pos.x,
-            y: pos.y,
-            button: MouseEventButton::Main,
-            buttons,
-            mods: Default::default(),
-        };
-        doc.handle_ui_event(UiEvent::MouseMove(mouse(MouseEventButtons::None)));
-        doc.handle_ui_event(UiEvent::MouseDown(mouse(MouseEventButton::Main.into())));
-        doc.handle_ui_event(UiEvent::MouseUp(mouse(MouseEventButtons::None)));
-        while doc.poll(None) {}
-        doc.resolve(0.5);
     }
 
     #[tokio::test]
@@ -1873,25 +2125,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_inbox_filters_reactions_and_bookmarks_follow_the_selection() {
+        use super::super::comfort;
+        use crate::messages::Record;
+        use sivryn_client_core::protocol::{api::DmChannel, model::Reaction, permissions::Permissions};
+        let Some((mut doc, mut state, channel, s)) = live_chat().await else { return };
+        let guild = state.guilds.peek()[0].clone();
+        state.guild.set(Some(guild.guild.id));
+        state.home.set(false);
+        let other = guild.channels.iter().find(|c| c.id != channel).unwrap().id;
+        let mut dm = guild.channels[0].clone();
+        dm.id = ChannelId::new();
+        dm.kind = ChannelKind::Dm;
+        dm.guild_id = None;
+        let dm_id = dm.id;
+        state.dms.write().push(DmChannel { channel: dm, members: vec![s.user.clone()] });
+        let peer = UserId::new();
+        state.users.write().insert(peer, "Mira".into());
+        let record = |author, body: &str| Record {
+            id: MessageId::new(),
+            author,
+            created_at: chrono::Utc::now().timestamp_millis(),
+            kind: MessageKind::Message,
+            target: None,
+            content: Some(MessageContent { body: body.to_owned(), ..Default::default() }),
+        };
+        let mine = record(s.user.id, "Original");
+        let id = mine.id;
+        let mut reply = record(peer, "Response");
+        reply.content.as_mut().unwrap().reply_to = Some(id);
+        let mut reaction = record(peer, "");
+        reaction.kind = MessageKind::Reaction;
+        reaction.target = Some(id);
+        reaction.content.as_mut().unwrap().reaction = Some(Reaction { emoji: "👍".into(), remove: false });
+        let mention = record(peer, &format!("Mention {}", crate::mentions::Token::User(s.user.id).encode()));
+        let mut removed = record(peer, "");
+        removed.kind = MessageKind::Reaction;
+        removed.target = Some(id);
+        removed.content.as_mut().unwrap().reaction = Some(Reaction { emoji: "👍".into(), remove: true });
+        s.store.insert(channel, &[mine, reply, reaction, mention]).unwrap();
+        s.store.insert(other, &[record(peer, "Already read"), record(peer, "Server item")]).unwrap();
+        s.store.insert(dm_id, &[record(peer, "Direct item")]).unwrap();
+        state.unread.set([(other, 1), (dm_id, 1)].into());
+        comfort::bookmark(state, channel, id);
+        wait_for(&mut doc, ".inbox-badge").await;
+        click(&mut doc, ".inbox-button");
+        wait_for(&mut doc, ".inbox-link").await;
+        let panel = |doc: &dioxus_native::DioxusDocument| {
+            doc.get_node(doc.query_selector(".inbox-panel").unwrap().unwrap()).unwrap().text_content()
+        };
+        assert!(panel(&doc).contains("Direct item") && panel(&doc).contains("Server item"));
+        assert!(!panel(&doc).contains("Already read"));
+        assert!(doc.query_selector(".overlay").unwrap().is_none());
+        click(&mut doc, ".scope-button");
+        click(&mut doc, ".scope-option:nth-child(4)");
+        wait_for(&mut doc, ".inbox-panel .panel-empty h3").await;
+        assert!(!panel(&doc).contains("Server item"));
+        assert!(doc.query_selector(".inbox-footer").unwrap().is_none());
+        click(&mut doc, ".inbox-sections button:nth-child(2)");
+        wait_for(&mut doc, ".inbox-preview").await;
+        assert!(panel(&doc).contains("Mention"));
+        // Even a single result must leave the entire scope menu clickable.
+        click(&mut doc, ".scope-button");
+        let bottom = |selector: &str| {
+            let item = doc.get_node(doc.query_selector(selector).unwrap().expect(selector)).unwrap();
+            item.absolute_position(0., item.final_layout.size.height).y
+        };
+        assert!(bottom(".scope-option:nth-child(4)") <= bottom(".inbox-panel"));
+        click(&mut doc, ".scope-option:nth-child(4)");
+        click(&mut doc, ".inbox-sections button:nth-child(3)");
+        wait_for(&mut doc, ".inbox-preview").await;
+        assert!(panel(&doc).contains("Response") && !panel(&doc).contains("Mention"));
+        click(&mut doc, ".inbox-sections button:nth-child(4)");
+        wait_for(&mut doc, ".inbox-reaction").await;
+        let text = panel(&doc);
+        assert!(text.contains("Mira") && text.contains("👍") && text.contains("Original"), "{text}");
+        s.store.insert(channel, &[removed]).unwrap();
+        state.messages.write().insert(channel, fold(&crate::chat::history(&s, channel)));
+        wait_for(&mut doc, ".inbox-panel .panel-empty h3").await;
+        click(&mut doc, ".inbox-sections button:nth-child(5)");
+        wait_for(&mut doc, ".inbox-item .icon-button").await;
+        click(&mut doc, ".inbox-item .icon-button");
+        wait_for(&mut doc, ".inbox-panel .panel-empty h3").await;
+        assert!(s.store.markers().unwrap().saved.is_empty());
+        click(&mut doc, ".inbox-panel .panel-empty button");
+        click(&mut doc, ".inbox-sections button:first-child");
+        wait_for(&mut doc, ".inbox-preview").await;
+        click(&mut doc, ".scope-button");
+        click(&mut doc, ".scope-option:nth-child(3)");
+        wait_for(&mut doc, ".inbox-preview").await;
+        assert!(panel(&doc).contains("Direct item") && !panel(&doc).contains("Server item"));
+        click(&mut doc, ".inbox-footer button");
+        wait_for(&mut doc, ".inbox-panel .panel-empty h3").await;
+        assert_eq!(state.unread_count(dm_id), 0);
+        assert_eq!(state.unread_count(other), 1);
+        state.guilds.write()[0].channel_permissions.insert(other, Permissions::empty());
+        click(&mut doc, ".inbox-panel .panel-empty button");
+        wait_for(&mut doc, ".inbox-panel .panel-empty h3").await;
+        assert!(!panel(&doc).contains("Server item"));
+        assert!(doc.query_selector(".inbox-badge").unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn klipy_native_picker_and_encrypted_delivery() {
         use crate::klipy::TEST_HTTP;
         use blitz_dom::Document;
-        use dioxus_native::DioxusDocument;
         use sivryn_client_core::protocol::api::MessageQuery;
-        async fn wait_for(doc: &mut DioxusDocument, selector: &str) {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    while doc.poll(None) {}
-                    doc.resolve(0.4);
-                    if doc.query_selector(selector).unwrap().is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect(selector);
-        }
         let _renderer = crate::gpu_test::RENDERER.lock().await;
         TEST_HTTP
             .scope(Default::default(), async {
@@ -1900,11 +2239,13 @@ mod tests {
                     provide_context(dioxus_native::DioxusNativeWindowRenderer::new());
                 });
                 state.composer.write().entry(channel).or_default().draft = "hello".into();
-                state.modal.set(Some(Modal::Gifs(channel)));
+                while doc.poll(None) {}
+                doc.resolve(0.1);
+                click(&mut doc, ".gif-open");
                 wait_for(&mut doc, ".gif-card").await;
                 let grid = doc.query_selector(".gif-grid").unwrap().unwrap();
                 doc.scroll_node_by(grid, 0., -220.);
-                wait_for(&mut doc, ".gif-row:nth-child(4)").await;
+                wait_for(&mut doc, ".gif-row:nth-child(5)").await;
                 assert!(
                     TEST_HTTP
                         .with(|r| r.borrow().iter().any(|u| u.query_pairs().any(|(k, v)| k == "page" && v == "2")))
@@ -1914,13 +2255,22 @@ mod tests {
                 doc.resolve(0.5);
                 click(&mut doc, ".gif-card .gif-star");
                 assert_eq!(s.store.gif_library().unwrap().favorites, ["wave-0--abc123XYZ"]);
-                assert!(state.modal.peek().is_some());
+                assert!(state.picker.peek().is_some());
                 click(&mut doc, ".gif-tabs button:nth-child(3)");
                 wait_for(&mut doc, ".gif-card .saved").await;
                 assert!(
                     TEST_HTTP.with(|r| r.borrow().iter().any(|u| u.path().ends_with("/items"))),
                     "favorites requested"
                 );
+                // Removing the final favorite updates the visible grid in place.
+                click(&mut doc, ".gif-card .saved");
+                wait_for(&mut doc, ".gif-grid .panel-empty h3").await;
+                assert!(s.store.gif_library().unwrap().favorites.is_empty());
+                assert!(doc.query_selector(".gif-card").unwrap().is_none());
+                click(&mut doc, ".gif-tabs button:nth-child(4)");
+                wait_for(&mut doc, ".gif-grid .panel-empty h3").await;
+                let empty = doc.query_selector(".gif-grid .panel-empty h3").unwrap().unwrap();
+                assert_eq!(doc.get_node(empty).unwrap().text_content(), t("gif.no_recent"));
                 click(&mut doc, ".gif-tabs button:nth-child(2)");
                 wait_for(&mut doc, ".gif-categories button").await;
                 click(&mut doc, ".gif-categories button");
@@ -1930,8 +2280,9 @@ mod tests {
                         u.path().ends_with("/search") && u.query_pairs().any(|(k, v)| k == "q" && v == "good morning")
                     })
                 }));
+                click(&mut doc, ".gif-card .gif-star");
                 click(&mut doc, ".gif-card");
-                assert!(state.modal.peek().is_none());
+                assert!(state.picker.peek().is_none());
                 assert!(s.store.gif_library().unwrap().recent.is_empty());
                 let expected = "hello\nhttps://klipy.com/gifs/wave-0--abc123XYZ";
                 assert_eq!(state.composer.peek()[&channel].draft, expected);
@@ -2049,10 +2400,29 @@ mod tests {
         while doc.poll(None) {}
         doc.resolve(0.2);
         assert!(doc.query_selector(".switcher input").unwrap().is_some());
-        state.modal.set(Some(Modal::Gifs(channel)));
+        assert!(doc.query_selector(".jump-item.selected .jump-name").unwrap().is_some());
+        state.modal.set(None);
         while doc.poll(None) {}
         doc.resolve(0.3);
-        assert!(doc.query_selector(".history-dialog input").unwrap().is_some());
+        click(&mut doc, ".gif-open");
+        assert!(doc.query_selector(".emoji-picker input").unwrap().is_some());
+        assert!(doc.query_selector(".overlay").unwrap().is_none());
+        click(&mut doc, ".emoji-open");
+        assert!(doc.query_selector(".emoji-grid").unwrap().is_some());
+        click(&mut doc, ".picker-tabs button:nth-child(3)");
+        assert!(doc.query_selector(".emoji-picker .panel-empty").unwrap().is_some());
+        click(&mut doc, ".picker-tabs button:first-child");
+        assert!(doc.query_selector(".emoji-grid").unwrap().is_some());
+        click(&mut doc, ".emoji-open");
+        assert!(state.picker.peek().is_none());
+        click(&mut doc, ".gif-open");
+        super::super::close_topmost(state);
+        assert!(state.picker.peek().is_none());
+        while doc.poll(None) {}
+        doc.resolve(0.6);
+        click(&mut doc, ".emoji-open");
+        click(&mut doc, ".topbar-title");
+        assert!(state.picker.peek().is_none());
     }
 
     #[tokio::test]
@@ -2114,6 +2484,14 @@ mod tests {
         })
         .await
         .expect("native search did not render the case-insensitive match");
+        doc.resolve(0.5);
+        click(&mut doc, ".search-filters .small-tab");
+        wait_for(&mut doc, ".history-dialog .panel-empty p").await;
+        assert!(doc.query_selector(".history-hit").unwrap().is_none());
+        click(&mut doc, ".search-filters .small-tab");
+        wait_for(&mut doc, ".history-hit .md-block").await;
+        click(&mut doc, ".search-filters .icon-button");
+        assert!(doc.query_selector(".search-syntax").unwrap().is_some());
         doc.vdom.in_scope(ScopeId::APP, || history_view::set_pin(state, channel, target, false));
         pump_until(&mut doc, || state.pins.peek().get(&channel) == Some(&Some(vec![]))).await;
     }

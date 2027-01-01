@@ -5,7 +5,11 @@ use dioxus_native::prelude::*;
 use sivryn_client_core::protocol::{ChannelId, MessageId, permissions::Permissions};
 use std::time::Duration;
 
-use super::{AppState, Modal, chat_view, icons::Icon, widgets::IconButton};
+use super::{
+    AppState, Modal, chat_view,
+    icons::{Icon, Svg},
+    widgets::IconButton,
+};
 use crate::{
     i18n::t,
     messages::{ChatMessage, fold},
@@ -47,10 +51,24 @@ pub(super) fn set_pin(mut state: AppState, channel: ChannelId, id: MessageId, pi
 pub(super) fn HistoryButtons(channel: ChannelId) -> Element {
     let mut state = use_context::<AppState>();
     rsx! {
-        IconButton{icon:Icon::Image,size:18,title:t("library.title"),onclick:move |_|state.modal.set(Some(Modal::Gallery(channel)))}
-        IconButton{icon:Icon::Bookmark,size:18,title:t("saved.title"),onclick:move |_|state.modal.set(Some(Modal::Saved(channel)))}
-        IconButton{icon:Icon::Pin,size:18,title:t("pins.title"),onclick:move |_|state.modal.set(Some(Modal::History(channel,true)))}
-        IconButton{icon:Icon::Search,size:18,title:t("find.title"),onclick:move |_|state.modal.set(Some(Modal::History(channel,false)))}
+        IconButton {
+            icon: Icon::Image,
+            size: 18,
+            title: t("library.title"),
+            onclick: move |_| state.modal.set(Some(Modal::Gallery(channel))),
+        }
+        IconButton {
+            icon: Icon::Pin,
+            size: 18,
+            title: t("pins.title"),
+            onclick: move |_| state.modal.set(Some(Modal::History(channel, true))),
+        }
+        IconButton {
+            icon: Icon::Search,
+            size: 18,
+            title: t("find.title"),
+            onclick: move |_| state.modal.set(Some(Modal::History(channel, false))),
+        }
     }
 }
 
@@ -160,6 +178,7 @@ async fn search(
     query: String,
     limit: usize,
     category: Option<Kind>,
+    gallery: bool,
 ) -> Result<Vec<Hit>, String> {
     let Some(s) = state.session.peek().clone() else { return Ok(vec![]) };
     let query = crate::emoji::expand(&query).to_lowercase();
@@ -171,7 +190,7 @@ async fn search(
         return Ok(vec![]);
     }
     tokio::time::sleep(Duration::from_millis(180)).await;
-    let channels = if all || (category.is_none() && terms.room.is_some()) {
+    let channels = if all || (!gallery && terms.room.is_some()) {
         state
             .guilds
             .peek()
@@ -233,6 +252,8 @@ pub(super) fn HistoryDialog(
     let mut state = use_context::<AppState>();
     let mut query = use_signal(String::new);
     let mut category = use_signal(|| Kind::Media);
+    let mut quick_filter = use_signal(|| None::<Kind>);
+    let mut help = use_signal(|| false);
     let tab = *category.read();
     let pins = pins || gallery && tab == Kind::Pins;
     let album = use_hook(super::media::Album::default);
@@ -246,8 +267,8 @@ pub(super) fn HistoryDialog(
         let limit = *limit.read();
         let _ = state.messages.read();
         let tab = *category.read();
-        let kind = (gallery && tab != Kind::Pins).then_some(tab);
-        search(state, channel, all, text, limit, kind)
+        let kind = if gallery { (tab != Kind::Pins).then_some(tab) } else { *quick_filter.read() };
+        search(state, channel, all, text, limit, kind, gallery)
     });
     let Some(s) = state.session.cloned() else { return rsx! {} };
     let completed = result.read();
@@ -267,7 +288,7 @@ pub(super) fn HistoryDialog(
             Some(Some(ids)) if ids.is_empty() => hint = Some(t("pins.none")),
             Some(Some(ids)) => hits.extend(ids.iter().map(|id| (channel, *id))),
         }
-    } else if !gallery && query.read().trim().is_empty() {
+    } else if !gallery && quick_filter.read().is_none() && query.read().trim().is_empty() {
         hint = Some(t("find.hint"));
     } else if result.pending() {
         hint = Some("…");
@@ -315,90 +336,277 @@ pub(super) fn HistoryDialog(
         }
     }
     *album.0.borrow_mut() = images;
+    let icon = if gallery {
+        Icon::Image
+    } else if pins {
+        Icon::Pin
+    } else if saved {
+        Icon::Bookmark
+    } else {
+        Icon::Search
+    };
+    let heading = if gallery {
+        t("library.title")
+    } else if pins {
+        t("pins.title")
+    } else if saved {
+        t("saved.title")
+    } else {
+        t("find.title")
+    };
     rsx! {
-        div{class:"overlay",onclick:move |_|state.modal.set(None),
-            div{class:if gallery{"dialog history-dialog gallery-drawer"}else{"dialog wide history-dialog"},onclick:move |e|e.stop_propagation(),
-                div{class:"dialog-header",
-                    h2{ {if gallery{t("library.title")}else if pins{t("pins.title")}else if saved{t("saved.title")}else{t("find.title")}} }
-                    IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
+        div {
+            class: "overlay drawer-overlay",
+            onclick: move |_| state.modal.set(None),
+            div {
+                class: if gallery { "dialog history-dialog gallery-drawer" } else { "dialog history-dialog" },
+                onclick: move |e| e.stop_propagation(),
+                div { class: "dialog-header",
+                    div { class: "panel-title",
+                        Svg { icon, size: 21 }
+                        h2 { {heading} }
+                    }
+                    IconButton {
+                        icon: Icon::X,
+                        size: 18,
+                        title: t("common.close"),
+                        onclick: move |_| state.modal.set(None),
+                    }
                 }
-                if gallery && focus.read().is_none(){
-                    div{class:"gallery-tabs",
-                        for (k,name) in [(Kind::Media,"library.media"),(Kind::File,"library.files"),(Kind::Link,"library.links"),(Kind::Pins,"pins.title")]{
-                            button{class:if tab==k{"button primary"}else{"button ghost"},onclick:move |_|{category.set(k);limit.set(40);query.set(String::new());},{t(name)}}
+                if gallery && focus.read().is_none() {
+                    div { class: "panel-tabs gallery-tabs",
+                        for (k, name) in [
+                            (Kind::Media, "library.media"),
+                            (Kind::File, "library.files"),
+                            (Kind::Link, "library.links"),
+                            (Kind::Pins, "pins.pinned"),
+                        ]
+                        {
+                            button {
+                                class: if tab == k { "panel-tab selected" } else { "panel-tab" },
+                                aria_pressed: tab == k,
+                                onclick: move |_| {
+                                    category.set(k);
+                                    limit.set(40);
+                                    query.set(String::new());
+                                },
+                                {t(name)}
+                            }
                         }
                     }
                 }
-                if focus.read().is_some(){
-                    button{class:"button ghost",onclick:move |_|focus.set(None),{t("find.back")}}
-                }else if !pins&&!saved{
-                    div{class:"row",
-                        input{class:"input",autofocus:!gallery,placeholder:if gallery{t("library.filter")}else{t("find.title")},value:"{query}",
-                            oninput:move |e|{query.set(e.value());limit.set(40);}
+                if focus.read().is_some() {
+                    button {
+                        class: "text-action",
+                        onclick: move |_| focus.set(None),
+                        {t("find.back")}
+                    }
+                } else if !pins && !saved {
+                    div { class: "picker-search history-search",
+                        Svg { icon: Icon::Search, size: 16 }
+                        input {
+                            autofocus: !gallery,
+                            aria_label: if gallery { t("library.filter") } else { t("find.title") },
+                            placeholder: if gallery { t("library.filter") } else { t("find.title") },
+                            value: "{query}",
+                            oninput: move |e| {
+                                query.set(e.value());
+                                limit.set(40);
+                            },
                         }
-                        if !gallery{button{class:"button ghost",onclick:move |_|{all.toggle();limit.set(40);},
-                            {if *all.read(){t("find.all").to_owned()}else{state.channel_name(channel)}}
-                        }}
+                        if !gallery {
+                            button {
+                                class: if *all.read() { "scope-button selected" } else { "scope-button" },
+                                "data-tooltip": t("find.scope"),
+                                aria_pressed: *all.read(),
+                                onclick: move |_| {
+                                    all.toggle();
+                                    limit.set(40);
+                                },
+                                Svg { icon: Icon::Filter, size: 14 }
+                                if *all.read() {
+                                    {t("find.all")}
+                                } else {
+                                    {t("inbox.channel")}
+                                }
+                            }
+                        }
                     }
                 }
-                if !gallery && !pins && !saved && focus.read().is_none(){span{class:"hint",{t("find.syntax")}}}
-                if let Some(hint)=hint{p{class:"muted","{hint}"}}
-                div{class:"history-list",
-                    for (ch,id,msg) in rows{
-                        div{key:"{ch}-{id}",class:if *focus.read()==Some((ch,id)){"history-hit selected"}else{"history-hit"},
-                            if let Some(month)=months.get(&id){div{class:"gallery-month","{month}"}}
-                            if pins && pinned(state,ch,id) && msg.as_ref().is_none_or(|m|m.content.is_none()){
-                                OlderPin{channel:ch,id}
-                            }else if let Some(msg)=msg{
-                                div{class:"history-author",
-                                    {state.display_name_in(state.guild_of(ch),msg.author)}
-                                    span{class:"muted","  ·  {state.channel_name(ch)}  ·  {chat_view::day_label(msg.created_at)} {chat_view::time_label(msg.created_at)}"}
+                if !gallery && !pins && !saved && focus.read().is_none() {
+                    div { class: "search-filters",
+                        for (kind, label, symbol) in [
+                            (Kind::Image, "find.images", Icon::Image),
+                            (Kind::Video, "find.videos", Icon::Video),
+                            (Kind::File, "library.files", Icon::File),
+                            (Kind::Link, "library.links", Icon::Link),
+                        ]
+                        {
+                            button {
+                                class: if *quick_filter.read() == Some(kind) { "small-tab selected" } else { "small-tab" },
+                                aria_pressed: *quick_filter.read() == Some(kind),
+                                onclick: move |_| {
+                                    let selected = *quick_filter.peek();
+                                    quick_filter.set((selected != Some(kind)).then_some(kind));
+                                    limit.set(40);
+                                },
+                                Svg { icon: symbol, size: 15 }
+                                {t(label)}
+                            }
+                        }
+                        span { class: "topbar-spacer" }
+                        IconButton {
+                            icon: Icon::Info,
+                            size: 17,
+                            title: t("find.filters"),
+                            class: if help() { "active" } else { "" },
+                            onclick: move |_| help.toggle(),
+                        }
+                    }
+                    if help() {
+                        span { class: "hint search-syntax", {t("find.syntax")} }
+                    }
+                }
+                if let Some(hint) = hint {
+                    div { class: "panel-empty",
+                        if hint == "…" {
+                            div { class: "spinner" }
+                        } else {
+                            div { class: "panel-empty-icon",
+                                Svg { icon, size: 28 }
+                            }
+                            p { "{hint}" }
+                        }
+                    }
+                }
+                div { class: "history-list",
+                    for (ch, id, msg) in rows {
+                        div {
+                            key: "{ch}-{id}",
+                            class: if *focus.read() == Some((ch, id)) { "history-hit selected" } else { "history-hit" },
+                            if let Some(month) = months.get(&id) {
+                                div { class: "gallery-month", "{month}" }
+                            }
+                            if pins && pinned(state, ch, id) && msg.as_ref().is_none_or(|m| m.content.is_none()) {
+                                OlderPin { channel: ch, id }
+                            } else if let Some(msg) = msg {
+                                div { class: "history-author",
+                                    {state.display_name_in(state.guild_of(ch), msg.author)}
+                                    span { class: "muted",
+                                        "  ·  {state.channel_name(ch)}  ·  {chat_view::day_label(msg.created_at)} {chat_view::time_label(msg.created_at)}"
+                                    }
                                 }
                                 if gallery && focus.read().is_none() && !pins {
-                                    if let Some(c)=msg.content.as_ref(){
-                                        if tab==Kind::File{
-                                            for a in &c.attachments{super::media::FileAttachment{key:"{a.file_id}",attachment:a.clone()}}
-                                        }else if tab==Kind::Link{
-                                            for link in links(&c.body){
-                                                {let url=link.to_string();rsx!{div{class:"link",onclick:move |_|crate::files::open_link(&url),"{link}"}}}
-                                            }
-                                        }else{
-                                            div{class:"gallery-grid",
-                                                for a in super::media::album_images(c){
-                                                    super::media::ImageAttachment{key:"{a.file_id}",attachment:a}
+                                    if let Some(c) = msg.content.as_ref() {
+                                        if tab == Kind::File {
+                                            for a in &c.attachments {
+                                                super::media::FileAttachment {
+                                                    key: "{a.file_id}",
+                                                    attachment: a.clone(),
                                                 }
                                             }
-                                            for a in c.attachments.iter().filter(|a|a.mime.starts_with("video/")){
-                                                super::media::VideoAttachment{key:"{a.file_id}",attachment:a.clone()}
+                                        } else if tab == Kind::Link {
+                                            for link in links(&c.body) {
+                                                {
+                                                    let url = link.to_string();
+                                                    rsx! {
+                                                        div { class: "link", onclick: move |_| crate::files::open_link(&url), "{link}" }
+                                                    }
+                                                }
                                             }
-                                            if let Some(slug)=crate::klipy::shared(&c.body){
-                                                super::gifs::SharedGif{key:"{id}-{slug}-{state.settings.read().auto_load_klipy}",slug:slug.to_string(),automatic:state.settings.read().auto_load_klipy,onready:move |_|{}}
+                                        } else {
+                                            div { class: "gallery-grid",
+                                                for a in super::media::album_images(c) {
+                                                    super::media::ImageAttachment {
+                                                        key: "{a.file_id}",
+                                                        attachment: a,
+                                                    }
+                                                }
+                                            }
+                                            for a in c.attachments.iter().filter(|a| a.mime.starts_with("video/")) {
+                                                super::media::VideoAttachment {
+                                                    key: "{a.file_id}",
+                                                    attachment: a.clone(),
+                                                }
+                                            }
+                                            if let Some(slug) = crate::klipy::shared(&c.body) {
+                                                super::gifs::SharedGif {
+                                                    key: "{id}-{slug}-{state.settings.read().auto_load_klipy}",
+                                                    slug: slug.to_string(),
+                                                    automatic: state.settings.read().auto_load_klipy,
+                                                    onready: move |_| {},
+                                                }
                                             }
                                         }
                                     }
-                                }else{chat_view::MessageBody{channel:ch,msg}}
-                            }else{p{class:"muted",{t("find.missing")}}}
-                            div{class:"row",
-                                if focus.read().is_none(){
-                                    button{class:"button",onclick:move |_|super::inbox::go(state,ch,id),{t("library.goto")}}
-                                    button{class:"button ghost",onclick:move |_|focus.set(Some((ch,id))),{t("find.context")}}
+                                } else {
+                                    chat_view::MessageBody { channel: ch, msg }
                                 }
-                                if state.markers.read().saved.contains(&(ch,id)){
-                                    button{class:"button ghost",onclick:move |_|super::comfort::bookmark(state,ch,id),{t("saved.remove")}}
-                                }else if !saved {
-                                    button{class:"button ghost",onclick:move |_|super::comfort::bookmark(state,ch,id),{t("saved.add")}}
+                            } else {
+                                p { class: "muted", {t("find.missing")} }
+                            }
+                            div { class: "history-actions",
+                                if focus.read().is_none() {
+                                    button {
+                                        class: "text-action",
+                                        onclick: move |_| super::inbox::go(state, ch, id),
+                                        {t("library.goto")}
+                                        Svg { icon: Icon::ArrowRight, size: 14 }
+                                    }
+                                    button {
+                                        class: "button ghost",
+                                        onclick: move |_| focus.set(Some((ch, id))),
+                                        {t("find.context")}
+                                    }
                                 }
-                                if ch==channel && (state.channel_kind(ch).is_some_and(|k|k.is_private())||state.channel_permissions(ch).allows(Permissions::MANAGE_MESSAGES)){
-                                    if pinned(state,ch,id){
-                                        button{class:"button ghost",onclick:move |_|set_pin(state,ch,id,false),{t("pins.unpin")}}
-                                    }else if !pins {
-                                        button{class:"button ghost",onclick:move |_|set_pin(state,ch,id,true),{t("pins.pin")}}
+                                span { class: "topbar-spacer" }
+                                if state.markers.read().saved.contains(&(ch, id)) {
+                                    IconButton {
+                                        icon: Icon::Bookmark,
+                                        class: "active",
+                                        size: 16,
+                                        title: t("saved.remove"),
+                                        onclick: move |_| super::comfort::bookmark(state, ch, id),
+                                    }
+                                } else if !saved {
+                                    IconButton {
+                                        icon: Icon::Bookmark,
+                                        size: 16,
+                                        title: t("saved.add"),
+                                        onclick: move |_| super::comfort::bookmark(state, ch, id),
+                                    }
+                                }
+                                if ch == channel
+                                    && (state.channel_kind(ch).is_some_and(|k| k.is_private())
+                                        || state.channel_permissions(ch).allows(Permissions::MANAGE_MESSAGES))
+                                {
+                                    if pinned(state, ch, id) {
+                                        IconButton {
+                                            icon: Icon::Pin,
+                                            class: "active",
+                                            size: 16,
+                                            title: t("pins.unpin"),
+                                            onclick: move |_| set_pin(state, ch, id, false),
+                                        }
+                                    } else if !pins {
+                                        IconButton {
+                                            icon: Icon::Pin,
+                                            size: 16,
+                                            title: t("pins.pin"),
+                                            onclick: move |_| set_pin(state, ch, id, true),
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    if more{button{class:"button ghost",onclick:move |_|limit+=40,{t("find.more")}}}
+                    if more {
+                        button {
+                            class: "button ghost",
+                            onclick: move |_| limit += 40,
+                            {t("find.more")}
+                        }
+                    }
                 }
             }
         }

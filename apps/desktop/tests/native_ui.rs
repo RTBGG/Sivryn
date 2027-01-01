@@ -36,6 +36,45 @@ fn append(doc: &mut BaseDocument, parent: usize, class: &str) -> usize {
     node
 }
 
+#[test]
+fn placeholder_updates_never_enter_a_draft_or_replace_an_input_value() {
+    for tag in ["input", "textarea"] {
+        let (mut doc, body) = document();
+        let node = {
+            let mut dom = doc.mutate();
+            let node = dom.create_element(element(tag), vec![]);
+            dom.set_attribute(node, attr("class"), "input");
+            dom.set_attribute(node, attr("placeholder"), "Nachricht an #general");
+            dom.append_children(body, &[node]);
+            node
+        };
+        let check = |doc: &BaseDocument, value: &str, hint: Option<&str>| {
+            let input = doc.get_node(node).unwrap().element_data().unwrap().text_input_data().unwrap();
+            assert_eq!(input.editor.raw_text(), value);
+            assert!(input.editor.try_layout().is_some());
+            assert_eq!(input.placeholder.as_ref().map(|p| p.raw_text()), hint);
+            if let Some(hint) = &input.placeholder {
+                assert!(hint.try_layout().unwrap().width() > 0.);
+            }
+        };
+        doc.resolve(0.);
+        check(&doc, "", Some("Nachricht an #general"));
+        doc.mutate().set_attribute(node, attr("value"), "Entwurf 🥳");
+        doc.mutate().set_attribute(node, attr("placeholder"), "Message #general");
+        doc.resolve(0.1);
+        check(&doc, "Entwurf 🥳", Some("Message #general"));
+        doc.mutate().set_attribute(node, attr("value"), "");
+        doc.resolve(0.2);
+        check(&doc, "", Some("Message #general"));
+        doc.mutate().clear_attribute(node, attr("placeholder"));
+        doc.resolve(0.3);
+        check(&doc, "", None);
+        doc.mutate().set_attribute(node, attr("placeholder"), "");
+        doc.resolve(0.4);
+        check(&doc, "", None);
+    }
+}
+
 fn opacity(doc: &BaseDocument, node: usize) -> f32 {
     doc.get_node(node).unwrap().primary_styles().unwrap().get_effects().opacity
 }

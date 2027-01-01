@@ -2,9 +2,9 @@
 //! text message, so older clients can show the same clickable page link.
 use super::{
     AppState, chat_view,
-    icons::Icon,
+    icons::{Icon, Svg},
     media::{FrameCanvas, Frames},
-    widgets::{IconButton, use_hover},
+    widgets::use_hover,
 };
 use crate::{
     files,
@@ -43,7 +43,7 @@ fn choose(mut state: AppState, channel: ChannelId, slug: &str) {
         }
     }
     state.save_draft(channel);
-    state.modal.set(None);
+    state.picker.set(None);
     chat_view::focus_composer(channel);
 }
 
@@ -52,10 +52,22 @@ fn Favorite(slug: String) -> Element {
     let state = use_context::<AppState>();
     let saved = state.gif_library.read().is_favorite(&slug);
     let class = if saved { "gif-star saved" } else { "gif-star" };
+    let label = if saved { t("gif.remove") } else { t("gif.add") };
     rsx! {
-        button{class,title:if saved{t("gif.remove")}else{t("gif.add")},
-            onclick:move |e|{e.stop_propagation();change_library(state,|l|l.toggle(&slug));},
-            if saved{"★"}else{"☆"}
+        button {
+            class,
+            aria_label: label,
+            "data-tooltip": label,
+            aria_pressed: saved,
+            onclick: move |e| {
+                e.stop_propagation();
+                change_library(state, |l| l.toggle(&slug));
+            },
+            if saved {
+                "★"
+            } else {
+                "☆"
+            }
         }
     }
 }
@@ -227,11 +239,19 @@ fn load_page(mut results: Signal<Results>, api_key: AppKey, feed: Feed) {
 }
 
 const ROW: f32 = 106.;
-const COLUMNS: usize = 4;
+const COLUMNS: usize = 3;
 
 #[component]
-fn Grid(api_key: AppKey, feed: Feed, channel: ChannelId) -> Element {
+fn Grid(api_key: AppKey, tab: Tab, channel: ChannelId) -> Element {
     let state = use_context::<AppState>();
+    // Freeze the page boundaries when a favorite is removed. Re-fetching the
+    // shortened list mid-scroll could skip the first item on the next page.
+    let feed = use_hook(|| match &tab {
+        Tab::Trending | Tab::Categories => Feed::Trending,
+        Tab::Search(term) => Feed::Search(term.clone()),
+        Tab::Favorites => Feed::Saved(state.gif_library.peek().favorites.clone()),
+        Tab::Recent => Feed::Saved(state.gif_library.peek().recent.clone()),
+    });
     let results = use_signal(Results::default);
     let mut top = use_signal(|| 0usize);
     let load = move || load_page(results, api_key.clone(), feed.clone());
@@ -270,22 +290,47 @@ fn Grid(api_key: AppKey, feed: Feed, channel: ChannelId) -> Element {
     });
     let r = results.read();
     let row = *top.read();
+    let library = (tab == Tab::Favorites).then(|| state.gif_library.read());
+    let visible = r
+        .items
+        .iter()
+        .filter(|item| library.as_ref().is_none_or(|lib| lib.is_favorite(&item.slug)))
+        .collect::<Vec<_>>();
+    let (icon, empty, hint) = match tab {
+        Tab::Favorites if library.as_ref().is_some_and(|lib| lib.favorites.is_empty()) => {
+            (Icon::Star, "gif.no_favorites", "gif.favorite_hint")
+        }
+        Tab::Recent if state.gif_library.peek().recent.is_empty() => (Icon::Clock, "gif.no_recent", "gif.recent_hint"),
+        Tab::Favorites | Tab::Recent => (Icon::Image, "gif.missing_items", "gif.unavailable_hint"),
+        _ => (Icon::Search, "gif.no_matches", "gif.search_hint"),
+    };
     rsx! {
-        div{class:"gif-grid","data-scroll-watch":"{id}",
-            for (i,hits) in r.items.chunks(COLUMNS).enumerate(){
-                div{class:"gif-row",key:"{i}",
-                    if i>=row.saturating_sub(1)&&i<=row+3{
-                        for (j,hit) in hits.iter().enumerate(){
+        div { class: "gif-grid", "data-scroll-watch": "{id}",
+            for (i, hits) in visible.chunks(COLUMNS).enumerate() {
+                div { class: "gif-row", key: "{i}",
+                    if i >= row.saturating_sub(1) && i <= row + 3 {
+                        for (j, hit) in hits.iter().enumerate() {
                             {
-                                let slug=hit.slug.clone();
-                                let usable=hit.usable();
-                                rsx!{
-                                    div{key:"{j}-{hit.slug}",class:"gif-card","data-tooltip":"{hit.title}",
-                                        onclick:move |_|if usable{choose(state,channel,&slug)},
-                                        if let Some(url)=hit.url(true){
-                                            Preview{url:url.to_owned()}
-                                        }else{span{class:"muted small","{hit.title}"}}
-                                        if usable{Favorite{slug:hit.slug.clone()}}
+                                let slug = hit.slug.clone();
+                                let usable = hit.usable();
+                                rsx! {
+                                    div {
+                                        key: "{j}-{hit.slug}",
+                                        class: "gif-card",
+                                        "data-tooltip": "{hit.title}",
+                                        onclick: move |_| {
+                                            if usable {
+                                                choose(state, channel, &slug)
+                                            }
+                                        },
+                                        if let Some(url) = hit.url(true) {
+                                            Preview { url: url.to_owned() }
+                                        } else {
+                                            span { class: "muted small", "{hit.title}" }
+                                        }
+                                        if usable {
+                                            Favorite { slug: hit.slug.clone() }
+                                        }
                                     }
                                 }
                             }
@@ -293,11 +338,24 @@ fn Grid(api_key: AppKey, feed: Feed, channel: ChannelId) -> Element {
                     }
                 }
             }
-            if r.busy {p{class:"muted",{t("common.wait")}}}
-            else if !r.end{
-                if let Some(err)=r.error{p{class:"muted",{err.label()}}}
-                button{class:"button ghost",onclick:move |_|load(),{if r.error.is_some(){t("gif.retry")}else{t("find.more")}}}
-            }else if r.items.is_empty(){p{class:"muted",{t("find.none")}}}
+            if r.busy {
+                p { class: "muted", {t("common.wait")} }
+            } else if !r.end {
+                if let Some(err) = r.error {
+                    p { class: "muted", {err.label()} }
+                }
+                button { class: "button ghost", onclick: move |_| load(),
+                    {if r.error.is_some() { t("gif.retry") } else { t("find.more") }}
+                }
+            } else if visible.is_empty() {
+                div { class: "panel-empty",
+                    div { class: "panel-empty-icon",
+                        Svg { icon, size: 26 }
+                    }
+                    h3 { {t(empty)} }
+                    p { {t(hint)} }
+                }
+            }
         }
     }
 }
@@ -311,11 +369,13 @@ fn Categories(api_key: AppKey, onpick: EventHandler<String>) -> Element {
     let value = data.read();
     match value.as_ref() {
         Some(Ok(categories)) => rsx! {
-            div{class:"gif-categories",
-                for category in categories{
+            div { class: "gif-categories",
+                for category in categories {
                     {
-                        let query=category.query.clone();
-                        rsx!{button{class:"button ghost",onclick:move |_|onpick.call(query.clone()),"{category.category}"}}
+                        let query = category.query.clone();
+                        rsx! {
+                            button { class: "button ghost", onclick: move |_| onpick.call(query.clone()), "{category.category}" }
+                        }
                     }
                 }
             }
@@ -336,7 +396,7 @@ enum Tab {
 
 #[component]
 pub(super) fn GifSearch(channel: ChannelId) -> Element {
-    let mut state = use_context::<AppState>();
+    let state = use_context::<AppState>();
     let mut query = use_signal(String::new);
     let mut tab = use_signal(|| Tab::Trending);
     let mut generation = use_signal(|| 0u64);
@@ -359,60 +419,138 @@ pub(super) fn GifSearch(channel: ChannelId) -> Element {
         }
     };
     let current = tab.read().clone();
-    let feed = match &current {
-        Tab::Trending => Feed::Trending,
-        Tab::Search(term) => Feed::Search(term.clone()),
-        Tab::Favorites => Feed::Saved(state.gif_library.peek().favorites.clone()),
-        Tab::Recent => Feed::Saved(state.gif_library.peek().recent.clone()),
-        Tab::Categories => Feed::Trending,
-    };
+    let browser = loaded.is_some() && api_key.is_none();
+    let mut setup = use_signal(|| false);
+    let search_label = if browser { t("gif.browser") } else { t("gif.search") };
     rsx! {
-        div{class:"overlay",onclick:move |_|state.modal.set(None),
-            div{class:"dialog wide history-dialog",onclick:move |e|e.stop_propagation(),
-                div{class:"dialog-header",
-                    h2{{t("gif.title")}}
-                    button{class:"button ghost",onclick:move |_|{state.modal.set(None);super::emoji_picker::open_for_composer(state,channel);},"Emoji · Sticker"}
-                    span{class:"gif-credit","Powered by KLIPY"}
-                    IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
+        div { class: "picker-search",
+            Svg { icon: Icon::Search, size: 16 }
+            input {
+                autofocus: "true",
+                aria_label: t("gif.placeholder"),
+                placeholder: t("gif.placeholder"),
+                value: "{query}",
+                maxlength: "100",
+                oninput: move |e| query.set(e.value()),
+                onkeydown: move |e| {
+                    if e.key() == Key::Enter {
+                        e.prevent_default();
+                        submit()
+                    }
+                },
+            }
+            button { class: "text-action", onclick: move |_| submit(),
+                {search_label}
+                if browser {
+                    Svg { icon: Icon::External, size: 14 }
                 }
-                p{class:"muted small",{t("gif.privacy")}}
-                div{class:"row",
-                    input{class:"input",autofocus:"true",placeholder:"Search KLIPY",value:"{query}",maxlength:"100",
-                        oninput:move |e|query.set(e.value()),onkeydown:move |e|if e.key()==Key::Enter{e.prevent_default();submit()} }
-                    button{class:if loaded.is_none(){"button primary busy"}else{"button primary"},onclick:move |_|submit(),
-                        {if loaded.is_some()&&api_key.is_none(){t("gif.browser")}else{t("gif.search")}}
+            }
+        }
+        if let Some(key) = api_key {
+            div { class: "gif-tabs",
+                for (destination, label, icon) in [
+                    (Tab::Trending, "gif.trends", None),
+                    (Tab::Categories, "gif.categories", None),
+                    (Tab::Favorites, "gif.favorites", Some(Icon::Star)),
+                    (Tab::Recent, "gif.recent", Some(Icon::Clock)),
+                ]
+                {
+                    button {
+                        class: if current == destination { "small-tab selected" } else { "small-tab" },
+                        aria_pressed: current == destination,
+                        onclick: move |_| {
+                            query.set(String::new());
+                            select(destination.clone())
+                        },
+                        if let Some(icon) = icon {
+                            Svg { icon, size: 15 }
+                        }
+                        {t(label)}
                     }
                 }
-                if let Some(key)=api_key{
-                    div{class:"gif-tabs",
-                        for (destination,label) in [(Tab::Trending,"gif.trends"),(Tab::Categories,"gif.categories"),(Tab::Favorites,"gif.favorites"),(Tab::Recent,"gif.recent")]{
-                            button{class:if current==destination{"button primary"}else{"button ghost"},
-                                onclick:move |_|{query.set(String::new());select(destination.clone())},{t(label)}
-                            }
+            }
+            if current == Tab::Categories {
+                Categories {
+                    api_key: key,
+                    onpick: move |q: String| {
+                        query.set(q.clone());
+                        select(Tab::Search(q))
+                    },
+                }
+            } else {
+                for revision in [generation()] {
+                    Grid {
+                        key: "{revision}",
+                        api_key: key.clone(),
+                        tab: current.clone(),
+                        channel,
+                    }
+                }
+            }
+        } else if browser {
+            div { class: "gif-offline",
+                div { class: "panel-empty",
+                    div { class: "panel-title",
+                        Svg { icon: Icon::Image, size: 20 }
+                        h3 { {t("gif.browser_title")} }
+                    }
+                    if !setup() {
+                        p { {t("gif.no_key")} }
+                    }
+                    button {
+                        class: "text-action",
+                        aria_expanded: setup(),
+                        onclick: move |_| setup.toggle(),
+                        {t("gif.setup_button")}
+                        Svg {
+                            icon: if setup() { Icon::ChevronDown } else { Icon::ChevronRight },
+                            size: 14,
                         }
                     }
-                    if current==Tab::Categories{
-                        Categories{api_key:key,onpick:move|q:String|{query.set(q.clone());select(Tab::Search(q))}}
-                    }else{
-                        Grid{key:"{generation}",api_key:key,feed,channel}
+                    if setup() {
+                        div { class: "gif-setup",
+                            span { {t("gif.server_key")} }
+                            span { class: "mono", "SIVRYN_KLIPY_APP_KEY" }
+                            span { {t("gif.local_key")} }
+                            span { class: "mono", "%LOCALAPPDATA%\\Sivryn\\klipy.key" }
+                        }
                     }
-                }else if loaded.is_some(){
-                    p{class:"muted",{t("gif.no_key")}}
-                    p{class:"muted small",{t("gif.setup")}}
-                    for (label,list) in [("gif.favorites",state.gif_library.read().favorites.clone()),("gif.recent",state.gif_library.read().recent.clone())]{
-                        if !list.is_empty(){
-                            h3{{t(label)}}
-                            div{class:"gif-categories",
-                                for slug in list{
-                                    div{class:"row",
-                                        button{class:"button ghost",onclick:{let value=slug.clone();move |_|choose(state,channel,&value)},"{slug}"}
-                                        Favorite{slug:slug.clone()}
-                                    }
+                }
+                for (label, list) in [
+                    ("gif.favorites", state.gif_library.read().favorites.clone()),
+                    ("gif.recent", state.gif_library.read().recent.clone()),
+                ]
+                {
+                    if !list.is_empty() {
+                        h3 { {t(label)} }
+                        for slug in list {
+                            div { class: "gif-offline-link",
+                                button {
+                                    class: "button ghost",
+                                    onclick: {
+                                        let value = slug.clone();
+                                        move |_| choose(state, channel, &value)
+                                    },
+                                    {klipy::base_slug(&slug).replace('-', " ")}
                                 }
+                                Favorite { slug: slug.clone() }
                             }
                         }
                     }
-                }else{p{{t("common.wait")}}}
+                }
+            }
+        } else {
+            div { class: "panel-empty",
+                div { class: "spinner" }
+            }
+        }
+        div { class: "gif-footer",
+            span { class: "gif-credit", "Powered by KLIPY" }
+            span {
+                class: "gif-disclosure",
+                "data-tooltip": t(if browser { "gif.privacy_browser" } else { "gif.privacy" }),
+                {t("gif.privacy_short")}
+                Svg { icon: Icon::Info, size: 14 }
             }
         }
     }

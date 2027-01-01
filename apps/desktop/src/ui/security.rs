@@ -1,4 +1,8 @@
-use super::AppState;
+use super::{
+    AppState,
+    icons::{Icon, Svg},
+    widgets::{Segmented, opt},
+};
 use crate::i18n::t;
 use dioxus_native::prelude::*;
 
@@ -202,6 +206,8 @@ pub(super) fn Devices() -> Element {
             }
         });
     };
+    let instance = s.api.base_url().to_owned();
+    let device = s.device_id;
     let import = move |_| {
         let Some(ch) = channel else { return };
         let s = s.clone();
@@ -232,56 +238,155 @@ pub(super) fn Devices() -> Element {
     };
     let rows = sessions.read();
     rsx! {
-        h2{class:"subsection",{t("security.title")}}
-        if let Some(Some(rows))=rows.as_ref(){
-            for row in rows{
-                {let row=row.clone();let name=row.name.clone().unwrap_or_else(||"—".into());
-                let os=row.platform.clone().unwrap_or_default();
-                let date=chrono::DateTime::from_timestamp_millis(row.last_active).map(|d|d.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M").to_string()).unwrap_or_default();
-                rsx!{div{class:"stat-row",
-                    span{"{name} · {os} · {date}"}
-                    if row.current{span{class:"muted",{t("security.this")}}}
-                    else{button{class:"button danger",onclick:move |_|{
-                        let row=row.clone();spawn(async move{
-                            let Some(s)=state.session.peek().clone() else{return};
-                            if let Err(e)=s.api.revoke_session(&row).await{state.toast(e.to_string(),true);}
-                            sessions.restart();
-                        });
-                    },{t("settings.logout")}}}
-                }}}
-            }
-        }else if rows.is_some(){p{class:"hint",{t("security.upgrade")}}}
-        button{class:"button ghost",onclick:move |_|show.toggle(),{t("security.verify")}}
-        if *show.read(){
-            p{class:"hint",{t("security.own")}}
-            div{class:"mono","{own}"}
-            if let Some(ch)=channel{
-                strong{{state.channel_name(ch)}}
-                p{class:"hint",{t("security.check")}}
-                input{class:"input",value:"{check}",oninput:move |e|{check.set(e.value());verified.set(false);code.set(String::new());reveal.set(false);}}
-                if !checked.is_empty(){
-                    if let Some((user,_))=list.iter().find(|(_,key)|key==&checked){
-                        span{class:"gate-open",{t("security.match")}" "{user.parse().map(|id|state.username(id)).unwrap_or_default()}}
-                    }else{span{class:"mic-warning",{t("security.unmatched")}}}
+        h1 { class: "section-title", {t("settings.devices")} }
+        h2 { class: "subsection", {t("security.title")} }
+        if let Some(Some(rows)) = rows.as_ref() {
+            for row in rows {
+                {
+                    let row = row.clone();
+                    let name = row.name.clone().unwrap_or_else(|| "—".into());
+                    let os = row.platform.clone().unwrap_or_default();
+                    let date = chrono::DateTime::from_timestamp_millis(row.last_active)
+                        .map(|d| {
+                            d.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M").to_string()
+                        })
+                        .unwrap_or_default();
+                    rsx! {
+                        div { class: "session-row",
+                            div { class: "session-icon",
+                                Svg { icon: Icon::Monitor, size: 20 }
+                            }
+                            div { class: "session-description",
+                                strong { "{name}" }
+                                span { class: "muted small",
+                                    if !os.is_empty() {
+                                        "{os} · "
+                                    }
+                                    "{date}"
+                                }
+                            }
+                            if row.current {
+                                span { class: "current-device",
+                                    Svg { icon: Icon::Check, size: 15 }
+                                    {t("security.this")}
+                                }
+                            } else {
+                                button {
+                                    class: "button ghost revoke",
+                                    onclick: move |_| {
+                                        let row = row.clone();
+                                        spawn(async move {
+                                            let Some(s) = state.session.peek().clone() else { return };
+                                            if let Err(e) = s.api.revoke_session(&row).await {
+                                                state.toast(e.to_string(), true);
+                                            }
+                                            sessions.restart();
+                                        });
+                                    },
+                                    {t("settings.logout")}
+                                }
+                            }
+                        }
+                    }
                 }
-                p{class:"hint",{t("transfer.info")}}
-                button{class:"button ghost",disabled:!paired,onclick:move |_|verified.toggle(),if *verified.read(){"✓ "}{t("transfer.confirm")}}
-                if paired && *verified.read(){
-                    button{class:"button ghost",onclick:export,{t("transfer.export")}}
-                    input{class:"input",r#type:if *reveal.read(){"text"}else{"password"},placeholder:t("transfer.code"),value:"{code}",oninput:move|e|code.set(e.value())}
-                    button{class:"button ghost",onclick:move |_|reveal.toggle(),{t("transfer.reveal")}}
-                    button{class:"button ghost",disabled:code.read().trim().len()!=44,onclick:import,{t("transfer.import")}}
+            }
+        } else if rows.is_some() {
+            p { class: "hint", {t("security.upgrade")} }
+        } else {
+            div { class: "spinner small" }
+        }
+        div { class: "divider" }
+        div { class: "info-grid",
+            div { class: "info-label", {t("settings.instance")} }
+            div { "{instance}" }
+            div { class: "info-label", {t("settings.device")} }
+            div { class: "mono", "{device}" }
+        }
+        div { class: "callout",
+            Svg { icon: Icon::ShieldCheck, size: 18 }
+            span { {t("settings.device_hint")} }
+        }
+        button {
+            class: "disclosure",
+            aria_expanded: *show.read(),
+            onclick: move |_| show.toggle(),
+            {t("security.verify")}
+            Svg {
+                icon: if *show.read() { Icon::ChevronDown } else { Icon::ChevronRight },
+                size: 18,
+            }
+        }
+        if *show.read() {
+            div { class: "device-check",
+                span { class: "field-label", {t("security.own")} }
+                div { class: "mono device-code", "{own}" }
+                if let Some(ch) = channel {
+                    strong { {state.channel_name(ch)} }
+                    p { class: "hint", {t("security.check")} }
+                    input {
+                        class: "input",
+                        value: "{check}",
+                        oninput: move |e| {
+                            check.set(e.value());
+                            verified.set(false);
+                            code.set(String::new());
+                            reveal.set(false);
+                        },
+                    }
+                    if !checked.is_empty() {
+                        if let Some((user, _)) = list.iter().find(|(_, key)| key == &checked) {
+                            span { class: "gate-open",
+                                {t("security.match")}
+                                " "
+                                {user.parse().map(|id| state.username(id)).unwrap_or_default()}
+                            }
+                        } else {
+                            span { class: "mic-warning", {t("security.unmatched")} }
+                        }
+                    }
+                    p { class: "hint", {t("transfer.info")} }
+                    button {
+                        class: "button ghost",
+                        disabled: !paired,
+                        onclick: move |_| verified.toggle(),
+                        if *verified.read() {
+                            "✓ "
+                        }
+                        {t("transfer.confirm")}
+                    }
+                    if paired && *verified.read() {
+                        button { class: "button ghost", onclick: export, {t("transfer.export")} }
+                        input {
+                            class: "input",
+                            r#type: if *reveal.read() { "text" } else { "password" },
+                            placeholder: t("transfer.code"),
+                            value: "{code}",
+                            oninput: move |e| code.set(e.value()),
+                        }
+                        button {
+                            class: "button ghost",
+                            onclick: move |_| reveal.toggle(),
+                            {t("transfer.reveal")}
+                        }
+                        button {
+                            class: "button ghost",
+                            disabled: code.read().trim().len() != 44,
+                            onclick: import,
+                            {t("transfer.import")}
+                        }
+                    }
                 }
             }
         }
-        div{class:"divider"}
     }
 }
 
 #[component]
 pub(super) fn ActivityEditor() -> Element {
     let state = use_context::<AppState>();
-    let mut text = use_signal(String::new);
+    let mut text = use_signal(|| {
+        state.me().and_then(|id| state.activity.peek().get(&id).map(|a| a.text.clone())).unwrap_or_default()
+    });
     let mut game = use_signal(|| {
         state
             .session
@@ -291,30 +396,107 @@ pub(super) fn ActivityEditor() -> Element {
             .and_then(|b| String::from_utf8(b).ok())
             .unwrap_or_default()
     });
+    let mut duration = use_signal(|| 3600i64);
+    let mut pending = use_signal(|| false);
+    let mut save = move |clear: bool| {
+        let Some(s) = state.session.peek().clone() else { return };
+        if *pending.peek() {
+            return;
+        }
+        let value = if clear { String::new() } else { crate::emoji::expand(text.peek().trim()) };
+        if !clear && value.is_empty() {
+            return;
+        }
+        let expires = chrono::Utc::now().timestamp() + if clear { 0 } else { *duration.peek() };
+        pending.set(true);
+        spawn(async move {
+            let activity = sivryn_client_core::protocol::api::Activity { text: value, expires };
+            if s.api.set_activity(&activity).await.is_err() {
+                state.toast(t("activity.error"), true);
+            } else {
+                state.toast(t("activity.ok"), false);
+                if clear {
+                    text.set(String::new());
+                }
+            }
+            pending.set(false);
+        });
+    };
+    let can_save = !text.read().trim().is_empty() && !*pending.read();
     rsx! {
-        h2{{t("activity.title")}}
-        p{class:"muted",{t("activity.info")}}
-        input{class:"input",placeholder:"☕",maxlength:"80",value:"{text}",oninput:move|e|text.set(e.value())}
-        div{class:"inbox-tabs",for (duration,label) in [(3600,"1 h"),(14400,"4 h"),(86400,"24 h"),(0,"×")]{
-            button{class:"button",onclick:move |_|{
-                if let Some(s)=state.session.peek().clone(){
-                    let value=if duration==0{String::new()}else{crate::emoji::expand(&text.peek())};
-                    spawn(async move{
-                        let activity=sivryn_client_core::protocol::api::Activity{text:value,expires:chrono::Utc::now().timestamp()+duration};
-                        if s.api.set_activity(&activity).await.is_err(){state.toast(t("activity.error"),true);}else{text.set(String::new());}
-                    });
-                }
-            },"{label}"}
-        }}
-        p{class:"muted",{t("activity.game")}}
-        div{class:"row",input{class:"input",placeholder:"game.exe",value:"{game}",oninput:move|e|game.set(e.value())}
-            button{class:"button",onclick:move |_|{
-                let app=game.peek().trim().to_lowercase();
-                if !app.is_empty() && (!app.ends_with(".exe")||app.contains(['/','\\',':'])||app.len()>70){state.toast(t("activity.error"),true);return}
-                if let Some(s)=state.session.peek().clone(){
-                    let ok=s.store.put("approved-game",app.as_bytes()).is_ok();state.toast(t(if ok{"activity.ok"}else{"activity.error"}),!ok);
-                }
-            },{t("common.save")}}
+        h1 { class: "section-title", {t("settings.activity")} }
+        h2 { class: "subsection", {t("activity.title")} }
+        div { class: "field",
+            input {
+                class: "input",
+                aria_label: t("activity.title"),
+                placeholder: t("activity.example"),
+                maxlength: "80",
+                value: "{text}",
+                oninput: move |e| text.set(e.value()),
+            }
+            div { class: "hint", {t("activity.info")} }
+        }
+        div { class: "field",
+            span { class: "field-label", {t("activity.duration")} }
+            Segmented {
+                value: duration.to_string(),
+                options: vec![
+                    opt("3600", t("activity.one_hour")),
+                    opt("14400", t("activity.four_hours")),
+                    opt("86400", t("activity.day")),
+                ],
+                onchange: move |v: String| {
+                    if let Ok(seconds) = v.parse() {
+                        duration.set(seconds);
+                    }
+                },
+            }
+        }
+        div { class: "row",
+            button {
+                class: if can_save { "button primary" } else { "button primary busy" },
+                disabled: !can_save,
+                onclick: move |_| save(false),
+                {t("activity.set")}
+            }
+            button {
+                class: "button ghost",
+                disabled: pending(),
+                onclick: move |_| save(true),
+                {t("activity.clear")}
+            }
+        }
+        div { class: "divider" }
+        h2 { class: "subsection", {t("activity.game_title")} }
+        p { class: "lead-tight small muted", {t("activity.game")} }
+        span { class: "field-label", {t("activity.exe")} }
+        div { class: "row game-input",
+            input {
+                class: "input",
+                aria_label: t("activity.exe"),
+                placeholder: "game.exe",
+                value: "{game}",
+                oninput: move |e| game.set(e.value()),
+            }
+            button {
+                class: "button",
+                onclick: move |_| {
+                    let app = game.peek().trim().to_lowercase();
+                    if !app.is_empty()
+                        && (!app.ends_with(".exe") || app.contains(['/', '\\', ':'])
+                            || app.len() > 70)
+                    {
+                        state.toast(t("activity.error"), true);
+                        return;
+                    }
+                    if let Some(s) = state.session.peek().clone() {
+                        let ok = s.store.put("approved-game", app.as_bytes()).is_ok();
+                        state.toast(t(if ok { "activity.ok" } else { "activity.error" }), !ok);
+                    }
+                },
+                {t("common.save")}
+            }
         }
     }
 }

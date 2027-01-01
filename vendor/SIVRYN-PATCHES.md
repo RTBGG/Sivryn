@@ -16,6 +16,9 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
   the cue.
 - `src/render.rs` (`render_element`): draws the scroll bar thumb of scroll containers (see
   `scrollbar.rs` in blitz-dom).
+- `src/render.rs` draws a placeholder at reduced opacity only while the real editor
+  is empty. Long hints use a single line and an ellipsis, so they cannot increase
+  the height of the message composer.
 - `src/render.rs`: the text input caret uses the element's text colour instead of
   hard-coded black (upstream supports `caret-color` from Blitz 0.3).
 - `src/render.rs`: `<input type="password">` is painted as evenly spaced dots, with caret
@@ -68,6 +71,10 @@ upstream https://github.com/dioxuslabs/blitz, licensed MIT OR Apache-2.0. Search
   handed to the editor when it changes (`TextInputData::set_wrap_width`): parley lays out the
   whole text again for every width it gets, which made long text lag. blitz-paint draws only the
   lines in view (`draw_text_input_text`).
+- `TextInputData` keeps a separate layout for the `placeholder` attribute of inputs
+  and textareas. `src/layout/construct.rs` starts an unset value empty, and
+  `src/mutator.rs` and `src/layout/damage.rs` update the hint when the attribute
+  or display scale changes. The hint never becomes part of the selection or value.
 - `src/layout/construct.rs`: text inputs honour `font-family` and `font-weight`; before,
   they always used the default font.
 - `src/node/element.rs` (`TextInputData::set_text`): a value set by the app moves the caret to

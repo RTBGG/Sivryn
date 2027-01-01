@@ -1,5 +1,10 @@
 //! Threads group existing encrypted replies. Poll votes are encrypted reactions.
-use super::{AppState, chat_view, icons::Icon, outbox, widgets::IconButton};
+use super::{
+    AppState, chat_view,
+    icons::{Icon, Svg},
+    outbox,
+    widgets::IconButton,
+};
 use crate::{i18n::t, messages::ChatMessage};
 use dioxus_native::prelude::*;
 use sivryn_client_core::protocol::{ChannelId, MessageId, model::MessageContent};
@@ -30,17 +35,63 @@ pub(super) fn NewPoll(channel: ChannelId) -> Element {
         outbox::enqueue(state, channel, content, vec![], None);
     };
     rsx! {
-        div{class:"overlay",onclick:move |_|state.modal.set(None),
-            div{class:"dialog",onclick:move |e|e.stop_propagation(),
-                div{class:"dialog-header",
-                    h2{{t("poll.new")}}
-                    IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}
+        div { class: "overlay", onclick: move |_| state.modal.set(None),
+            div {
+                class: "dialog poll-dialog",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "dialog-header",
+                    div { class: "panel-title",
+                        Svg { icon: Icon::Poll, size: 21 }
+                        h2 { {t("poll.new")} }
+                    }
+                    IconButton {
+                        icon: Icon::X,
+                        size: 18,
+                        title: t("common.close"),
+                        onclick: move |_| state.modal.set(None),
+                    }
                 }
-                input{class:"input",autofocus:"true",placeholder:t("poll.question"),value:"{title}",oninput:move |e|title.set(e.value())}
-                p{class:"muted",{t("poll.hint")}}
-                textarea{class:"input poll-input",rows:"6",value:"{choices}",oninput:move |e|choices.set(e.value())}
-                p{class:"muted",{t("poll.public")}}
-                button{class:"button primary",onclick:send,{t("poll.send")}}
+                div { class: "field",
+                    span { class: "field-label", {t("poll.question")} }
+                    input {
+                        class: "input",
+                        autofocus: "true",
+                        maxlength: "240",
+                        placeholder: t("poll.example"),
+                        value: "{title}",
+                        oninput: move |e| title.set(e.value()),
+                    }
+                }
+                div { class: "field",
+                    div { class: "poll-caption",
+                        span { class: "field-label", {t("poll.answers")} }
+                        span { class: "muted small",
+                            "{choices.read().lines().filter(|s|!s.trim().is_empty()).count()} / 10"
+                        }
+                    }
+                    textarea {
+                        class: "input poll-input",
+                        rows: "5",
+                        placeholder: t("poll.hint"),
+                        value: "{choices}",
+                        oninput: move |e| choices.set(e.value()),
+                    }
+                }
+                div { class: "form-note",
+                    Svg { icon: Icon::Info, size: 16 }
+                    span { {t("poll.public")} }
+                }
+                div { class: "dialog-actions",
+                    button {
+                        class: "button ghost",
+                        onclick: move |_| state.modal.set(None),
+                        {t("common.cancel")}
+                    }
+                    button { class: "button primary", onclick: send,
+                        Svg { icon: Icon::Send, size: 16 }
+                        {t("poll.send")}
+                    }
+                }
             }
         }
     }
@@ -136,30 +187,59 @@ pub(super) fn Thread(channel: ChannelId, id: MessageId) -> Element {
         .filter_map(|m| session.store.context(channel, *m, 0).ok()?.pop())
         .collect::<Vec<_>>();
     rsx! {
-        div{class:"overlay",onclick:move |_|state.modal.set(None),
-            div{class:"dialog wide history-dialog",onclick:move |e|e.stop_propagation(),
-                div{class:"dialog-header",h2{{t("thread.title")}} IconButton{icon:Icon::X,size:18,onclick:move |_|state.modal.set(None)}}
-                div{class:"history-list",
-                    if list.is_some_and(|ids|ids.len()>*show.read()){
-                        button{class:"button ghost",onclick:move |_|show+=50,{t("find.more")}}
+        div {
+            class: "overlay drawer-overlay",
+            onclick: move |_| state.modal.set(None),
+            div {
+                class: "dialog history-dialog",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "dialog-header",
+                    div { class: "panel-title",
+                        Svg { icon: Icon::Reply, size: 20 }
+                        h2 { {t("thread.title")} }
                     }
-                    if rows.is_empty(){p{class:"muted",{if ids.is_none(){"…"}else{t("find.missing")}}}}
-                    for msg in &rows{
-                        div{key:"{msg.id}",class:if msg.id==id{"history-hit selected"}else{"history-hit"},
-                            div{class:"history-author",
-                                {state.display_name_in(state.guild_of(channel),msg.author)}
-                                span{class:"muted"," · {chat_view::day_label(msg.created_at)} {chat_view::time_label(msg.created_at)}"}
+                    IconButton {
+                        icon: Icon::X,
+                        size: 18,
+                        title: t("common.close"),
+                        onclick: move |_| state.modal.set(None),
+                    }
+                }
+                div { class: "history-list",
+                    if list.is_some_and(|ids| ids.len() > *show.read()) {
+                        button {
+                            class: "button ghost",
+                            onclick: move |_| show += 50,
+                            {t("find.more")}
+                        }
+                    }
+                    if rows.is_empty() {
+                        p { class: "muted", {if ids.is_none() { "…" } else { t("find.missing") }} }
+                    }
+                    for msg in &rows {
+                        div {
+                            key: "{msg.id}",
+                            class: if msg.id == id { "history-hit selected" } else { "history-hit" },
+                            div { class: "history-author",
+                                {state.display_name_in(state.guild_of(channel), msg.author)}
+                                span { class: "muted",
+                                    " · {chat_view::day_label(msg.created_at)} {chat_view::time_label(msg.created_at)}"
+                                }
                             }
-                            chat_view::MessageBody{channel,msg:msg.clone()}
+                            chat_view::MessageBody { channel, msg: msg.clone() }
                         }
                     }
                 }
-                if !rows.is_empty(){
-                    button{class:"button primary",onclick:move |_|{
-                        state.modal.set(None);
-                        chat_view::reply_to(state,channel,root);
-                        chat_view::focus_composer(channel);
-                    },{t("thread.reply")}}
+                if !rows.is_empty() {
+                    button {
+                        class: "button primary",
+                        onclick: move |_| {
+                            state.modal.set(None);
+                            chat_view::reply_to(state, channel, root);
+                            chat_view::focus_composer(channel);
+                        },
+                        {t("thread.reply")}
+                    }
                 }
             }
         }

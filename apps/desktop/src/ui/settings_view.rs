@@ -17,9 +17,11 @@ use crate::settings::{Keybinds, Language, Theme};
 use sivryn_client_core::protocol::GuildId;
 use sivryn_client_core::protocol::api::UpdateMeRequest;
 
-const PAGES: [(SettingsPage, Icon, &str); 9] = [
+const PAGES: [(SettingsPage, Icon, &str); 11] = [
     (SettingsPage::Account, Icon::User, "settings.account"),
+    (SettingsPage::Activity, Icon::Smile, "settings.activity"),
     (SettingsPage::Privacy, Icon::Lock, "settings.privacy"),
+    (SettingsPage::Devices, Icon::ShieldCheck, "settings.devices"),
     (SettingsPage::Voice, Icon::Mic, "settings.voice"),
     (SettingsPage::Video, Icon::Video, "settings.video"),
     (SettingsPage::Keybinds, Icon::Keyboard, "settings.keybinds"),
@@ -35,7 +37,8 @@ pub fn SettingsView() -> Element {
     let Some(page) = *state.settings_page.read() else { return rsx! {} };
 
     rsx! {
-        div { class: "settings",
+        div {
+            class: "settings",
             onkeydown: move |e| {
                 if e.key() == Key::Escape {
                     state.settings_page.set(None);
@@ -44,9 +47,12 @@ pub fn SettingsView() -> Element {
             nav { class: "settings-nav",
                 div { class: "settings-nav-title", {t("settings.title")} }
                 for (p, icon, key) in PAGES {
-                    div {
-                        key: "{key}",
+                    if p == SettingsPage::Voice || p == SettingsPage::Windows {
+                        div { class: "nav-separator" }
+                    }
+                    button {
                         class: if p == page { "nav-item active" } else { "nav-item" },
+                        aria_pressed: p == page,
                         onclick: move |_| state.settings_page.set(Some(p)),
                         Svg { icon, size: 18 }
                         span { {t(key)} }
@@ -58,19 +64,48 @@ pub fn SettingsView() -> Element {
                 div { key: "{p:?}", class: "settings-body",
                     div { class: "settings-content",
                         match page {
-                            SettingsPage::Account => rsx! { AccountPage {} },
-                            SettingsPage::Privacy => rsx! { PrivacyPage {} },
-                            SettingsPage::Voice => rsx! { VoicePage {} },
-                            SettingsPage::Video => rsx! { VideoPage {} },
-                            SettingsPage::Keybinds => rsx! { KeybindsPage {} },
-                            SettingsPage::Appearance => rsx! { AppearancePage {} },
-                            SettingsPage::Notifications => rsx! { NotificationsPage {} },
-                            SettingsPage::Windows => rsx! { WindowsPage {} },
-                            SettingsPage::About => rsx! { AboutPage {} },
+                            SettingsPage::Account => rsx! {
+                                AccountPage {}
+                            },
+                            SettingsPage::Activity => rsx! {
+                                super::security::ActivityEditor {}
+                            },
+                            SettingsPage::Devices => rsx! {
+                                super::security::Devices {}
+                            },
+                            SettingsPage::Privacy => rsx! {
+                                PrivacyPage {}
+                            },
+                            SettingsPage::Voice => rsx! {
+                                VoicePage {}
+                            },
+                            SettingsPage::Video => rsx! {
+                                VideoPage {}
+                            },
+                            SettingsPage::Keybinds => rsx! {
+                                KeybindsPage {}
+                            },
+                            SettingsPage::Appearance => rsx! {
+                                AppearancePage {}
+                            },
+                            SettingsPage::Notifications => rsx! {
+                                NotificationsPage {}
+                            },
+                            SettingsPage::Windows => rsx! {
+                                WindowsPage {}
+                            },
+                            SettingsPage::About => rsx! {
+                                AboutPage {}
+                            },
                         }
                     }
                     div { class: "settings-close",
-                        IconButton { icon: Icon::X, class: "outlined", onclick: move |_| state.settings_page.set(None) }
+                        IconButton {
+                            icon: Icon::X,
+                            class: "outlined",
+                            title: t("common.close"),
+                            onclick: move |_| state.settings_page.set(None),
+                        }
                         span { "ESC" }
                     }
                 }
@@ -117,13 +152,8 @@ fn AccountPage() -> Element {
     let state = use_context::<AppState>();
     let session = state.session.read();
     let Some(s) = session.as_ref() else { return rsx! {} };
-    let (username, id, instance, device, global_name) = (
-        s.user.username.clone(),
-        s.user.id,
-        s.api.base_url().to_owned(),
-        s.device_id,
-        s.user.display_name.clone().unwrap_or_default(),
-    );
+    let (username, id, global_name) =
+        (s.user.username.clone(), s.user.id, s.user.display_name.clone().unwrap_or_default());
     drop(session);
     let name = state.username(id);
     let mut display = use_signal(move || global_name);
@@ -251,17 +281,6 @@ fn AccountPage() -> Element {
             ServerNames { placeholder: name.clone() }
         }
         div { class: "divider" }
-        div { class: "info-grid",
-            div { class: "info-label", {t("settings.instance")} }
-            div { "{instance}" }
-            div { class: "info-label", {t("settings.device")} }
-            div { class: "mono", "{device}" }
-        }
-        div { class: "callout",
-            Svg { icon: Icon::ShieldCheck, size: 18 }
-            span { {t("settings.device_hint")} }
-        }
-        super::security::ActivityEditor{} super::security::Devices{}
         button {
             class: "button danger",
             onclick: move |_| {
@@ -537,60 +556,97 @@ fn VideoPage() -> Element {
     };
 
     rsx! {
-            h1 { class: "section-title", {t("settings.video")} }
-            if !media_foundation_available() {
-                div { class: "callout warning", Svg { icon: Icon::Info, size: 18 } span { {t("video.no_mf")} } }
-            }
-            if cfg!(windows){
-                ToggleRow{label:t("video.decode").to_string(),hint:t("video.decode_hint").to_string(),on:video.hardware_decode,onchange:move|v|state.update_settings(|s|s.video.hardware_decode=v)}
-            }
-            h2 { class: "subsection", {t("video.camera")} }
-            div { class: "two-col",
-                Field { label: t("video.camera_device").to_string(),
-                    if cameras.is_empty() {
-                        div { class: "muted", {t("video.no_camera")} }
-                    } else {
-                        Select {
-                            value: video.camera.clone().unwrap_or_default(),
-                            options: camera_options,
-                            onchange: move |v: String| state.update_settings(|s| s.video.camera = Some(v).filter(|v| !v.is_empty())),
-                        }
-                    }
-                }
-                Field { label: t("video.camera_quality").to_string(),
-                    Segmented {
-                        value: quality.to_string(),
-                        options: vec![
-                            opt("720", "720p · 30"),
-                            opt("720-60", "720p · 60"),
-                            opt("1080", "1080p · 30"),
-                            opt("1080-60", "1080p · 60"),
-                        ],
-                        onchange: move |v: String| state.update_settings(|s| s.video.camera_quality = match v.as_str() {
-                            "720" => CameraQuality::P720_30,
-                            "720-60" => CameraQuality::P720_60,
-                            "1080-60" => CameraQuality::P1080_60,
-                            _ => CameraQuality::P1080_30,
-                        }),
-                    }
-                }
-            }
-            div { class: "divider" }
-            h2 { class: "subsection", {t("video.screen")} }
-            div{class:"share-options",super::call::QualityControls{}}
-            p{class:"hint",{t("share.profile_hint")}}
-            Field{label:format!("{} · {}%",t("video.sharpness"),video.screen_sharpness),hint:t("video.sharpness_hint").to_owned(),
-                Slider{value:video.screen_sharpness as f32,min:0.,max:100.,steps:20,onchange:move |v:f32|state.update_settings(|s|s.video.screen_sharpness=v as u8)}
-            }
-            if cfg!(windows){ToggleRow{label:t("pip.auto").to_owned(),hint:t("pip.help").to_owned(),on:video.auto_pip,onchange:move |v|state.update_settings(|s|s.video.auto_pip=v)}}
-    ToggleRow{label:t("video.overlay").to_owned(),hint:t("video.overlay_hint").to_owned(),on:video.stream_overlay,onchange:move |v|state.update_settings(|s|s.video.stream_overlay=v)}
-            ToggleRow {
-                label: t("share.audio").to_string(),
-                hint: t("video.screen_audio_hint").to_string(),
-                on: video.screen_audio,
-                onchange: move |v| state.update_settings(|s| s.video.screen_audio = v),
+        h1 { class: "section-title", {t("settings.video")} }
+        if !media_foundation_available() {
+            div { class: "callout warning",
+                Svg { icon: Icon::Info, size: 18 }
+                span { {t("video.no_mf")} }
             }
         }
+        h2 { class: "subsection", {t("video.camera")} }
+        div { class: "camera-choices",
+            Field { label: t("video.camera_device").to_string(),
+                if cameras.is_empty() {
+                    div { class: "muted", {t("video.no_camera")} }
+                } else {
+                    Select {
+                        value: video.camera.clone().unwrap_or_default(),
+                        options: camera_options,
+                        onchange: move |v: String| {
+                            state.update_settings(|s| s.video.camera = Some(v).filter(|v| !v.is_empty()))
+                        },
+                    }
+                }
+            }
+            Field { label: t("video.camera_quality").to_string(),
+                Segmented {
+                    value: quality.to_string(),
+                    options: vec![
+                        opt("720", "720p · 30"),
+                        opt("720-60", "720p · 60"),
+                        opt("1080", "1080p · 30"),
+                        opt("1080-60", "1080p · 60"),
+                    ],
+                    onchange: move |v: String| {
+                        state
+                            .update_settings(|s| {
+                                s.video.camera_quality = match v.as_str() {
+                                    "720" => CameraQuality::P720_30,
+                                    "720-60" => CameraQuality::P720_60,
+                                    "1080-60" => CameraQuality::P1080_60,
+                                    _ => CameraQuality::P1080_30,
+                                };
+                            })
+                    },
+                }
+            }
+        }
+        div { class: "divider" }
+        h2 { class: "subsection", {t("video.screen")} }
+        div { class: "share-options settings-quality", super::call::QualityControls {} }
+        p { class: "hint", {t("share.profile_hint")} }
+        ToggleRow {
+            label: t("share.audio").to_string(),
+            hint: t("video.screen_audio_hint").to_string(),
+            on: video.screen_audio,
+            onchange: move |v| state.update_settings(|s| s.video.screen_audio = v),
+        }
+        div { class: "divider" }
+        h2 { class: "subsection", {t("video.playback")} }
+        if cfg!(windows) {
+            ToggleRow {
+                label: t("video.decode").to_string(),
+                hint: t("video.decode_hint").to_string(),
+                on: video.hardware_decode,
+                onchange: move |v| state.update_settings(|s| s.video.hardware_decode = v),
+            }
+        }
+        Field {
+            label: format!("{} · {}%", t("video.sharpness"), video.screen_sharpness),
+            hint: t("video.sharpness_hint").to_owned(),
+            Slider {
+                value: video.screen_sharpness as f32,
+                min: 0.,
+                max: 100.,
+                steps: 20,
+                onchange: move |v: f32| state.update_settings(|s| s.video.screen_sharpness = v as u8),
+            }
+        }
+        if cfg!(windows) {
+            ToggleRow {
+                label: t("pip.auto").to_owned(),
+                hint: t("pip.help").to_owned(),
+                on: video.auto_pip,
+                onchange: move |v| state.update_settings(|s| s.video.auto_pip = v),
+            }
+        }
+        ToggleRow {
+            label: t("video.overlay").to_owned(),
+            hint: t("video.overlay_hint").to_owned(),
+            on: video.stream_overlay,
+            onchange: move |v| state.update_settings(|s| s.video.stream_overlay = v),
+        }
+    }
 }
 
 /// Set while a keybind button records, so Escape clears the binding instead
@@ -671,6 +727,57 @@ fn KeybindsPage() -> Element {
     }
 }
 
+// The text colour is used for small controls on a tinted surface. Keep it
+// lighter in a dark theme and darker in a light one than the filled swatch.
+const ACCENTS: [(&str, &str, &str, &str); 6] = [
+    ("7c6cff", "look.violet", "bcb3ff", "5545d9"),
+    ("3179d5", "look.blue", "8fc5ff", "1659a9"),
+    ("07816b", "look.teal", "67dfbf", "01614e"),
+    ("b34d60", "look.rose", "ffadb9", "922f46"),
+    ("b95017", "look.orange", "ffb588", "903c0e"),
+    ("a93f8f", "look.pink", "f6a8e1", "872775"),
+];
+
+pub(super) fn accent_css(hex: &str) -> String {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    let mut css =
+        format!(".theme-dark, .theme-light {{--accent:#{hex};--accent-hover:#{hex};--accent-soft:#{hex}25;}}");
+    if let Some((_, _, dark, light)) = ACCENTS.iter().find(|(value, ..)| value.eq_ignore_ascii_case(hex)) {
+        css.push_str(&format!(".theme-dark {{--accent-text:#{dark};}} .theme-light {{--accent-text:#{light};}}"));
+    }
+    css
+}
+
+#[component]
+fn AppearanceSlider(
+    label: String,
+    value: u8,
+    min: u8,
+    max: u8,
+    #[props(default = 1)] step: u8,
+    #[props(default)] percent: bool,
+    onchange: EventHandler<u8>,
+) -> Element {
+    let unit = if percent { "%" } else { "px" };
+    rsx! {
+        div { class: "appearance-slider",
+            div { class: "range-label",
+                span { {label} }
+                span { class: "range-value", "{value} {unit}" }
+            }
+            Slider {
+                value: f32::from(value),
+                min: f32::from(min),
+                max: f32::from(max),
+                steps: u32::from((max - min) / step),
+                onchange: move |v: f32| onchange.call(v.round() as u8),
+            }
+        }
+    }
+}
+
 #[component]
 fn AppearancePage() -> Element {
     let state = use_context::<AppState>();
@@ -689,56 +796,121 @@ fn AppearancePage() -> Element {
         h1 { class: "section-title", {t("settings.appearance")} }
         Field { label: t("appearance.theme").to_string(),
             div { class: "theme-cards",
-                for (value, label) in [("dark", t("appearance.dark")), ("light", t("appearance.light")), ("system", t("appearance.system"))] {
+                for (value, label) in [
+                    ("dark", t("appearance.dark")),
+                    ("light", t("appearance.light")),
+                    ("system", t("appearance.system")),
+                ]
+                {
                     div {
                         key: "{value}",
                         class: if value == theme { "theme-card active" } else { "theme-card" },
-                        onclick: move |_| state.update_settings(|s| s.appearance.theme = match value {
-                            "dark" => Theme::Dark,
-                            "light" => Theme::Light,
-                            _ => Theme::System,
-                        }),
+                        onclick: move |_| {
+                            state
+                                .update_settings(|s| {
+                                    s.appearance.theme = match value {
+                                        "dark" => Theme::Dark,
+                                        "light" => Theme::Light,
+                                        _ => Theme::System,
+                                    };
+                                })
+                        },
                         div { class: "theme-preview {value}",
                             div { class: "tp-rail" }
                             div { class: "tp-side" }
-                            div { class: "tp-main", div { class: "tp-line" } div { class: "tp-line short" } }
+                            div { class: "tp-main",
+                                div { class: "tp-line" }
+                                div { class: "tp-line short" }
+                            }
                         }
                         span { "{label}" }
                     }
                 }
             }
         }
-        Field{label:t("look.palette").to_string(),Segmented{value:appearance.palette.clone(),options:vec![opt("","Standard"),opt("AMOLED","AMOLED"),opt("Midnight","Midnight"),opt("Nord","Nord")],onchange:move |v:String|state.update_settings(|s|{if !v.is_empty(){s.appearance.theme=Theme::Dark;}s.appearance.palette=v})}}
-        Field{label:t("look.accent").to_string(),div{class:"inbox-tabs",for color in ["7c6cff","3179d5","07816b","b34d60","b95017","a93f8f"]{button{class:"button",style:"background:#{color};color:white;",onclick:move |_|state.update_settings(|s|s.appearance.accent=color.into()),if appearance.accent==color{"✓"}else{" "}}}button{class:"button",onclick:move |_|state.update_settings(|s|s.appearance.accent.clear()),"Standard"}}}
-        Field{label:format!("{} · {} px",t("look.radius"),appearance.radius),Slider{value:appearance.radius as f32,min:0.,max:22.,steps:22,onchange:move|v:f32|state.update_settings(|s|s.appearance.radius=v.round() as u8)}}
-        Field{label:format!("{} · {} px",t("look.density"),appearance.density),Slider{value:appearance.density as f32,min:0.,max:14.,steps:14,onchange:move|v:f32|state.update_settings(|s|s.appearance.density=v.round() as u8)}}
-        Field{label:format!("{} · {}%",t("look.motion"),appearance.motion),Slider{value:appearance.motion as f32,min:0.,max:200.,steps:8,onchange:move|v:f32|state.update_settings(|s|s.appearance.motion=v.round() as u8)}}
-        ToggleRow{label:t("look.still").to_owned(),hint:t("look.still_hint").to_owned(),on:appearance.still,onchange:move |v|state.update_settings(|s|s.appearance.still=v)}
-        ToggleRow{label:t("look.overlay").to_owned(),hint:t("look.overlay_hint").to_owned(),on:appearance.overlay,onchange:move |v|state.update_settings(|s|s.appearance.overlay=v)}
-        if appearance.overlay{
-            ToggleRow{label:t("look.speakers").to_owned(),hint:String::new(),on:appearance.speaking_only,onchange:move |v|state.update_settings(|s|s.appearance.speaking_only=v)}
-            Field{label:t("look.corner").to_owned(),Segmented{value:appearance.overlay_corner.to_string(),options:vec![opt("0","↖"),opt("1","↗"),opt("2","↙"),opt("3","↘")],onchange:move |v:String|state.update_settings(|s|s.appearance.overlay_corner=v.parse().unwrap_or_default())}}
-            Field{label:format!("{} · {}%",t("look.scale"),appearance.overlay_scale),Slider{value:appearance.overlay_scale as f32,min:70.,max:175.,steps:21,onchange:move|v:f32|state.update_settings(|s|s.appearance.overlay_scale=v.round() as u8)}}
-            Field{label:format!("{} · {}%",t("look.alpha"),appearance.overlay_alpha),Slider{value:appearance.overlay_alpha as f32,min:20.,max:100.,steps:16,onchange:move|v:f32|state.update_settings(|s|s.appearance.overlay_alpha=v.round() as u8)}}
-        }
-        Field { label: t("appearance.language").to_string(),
+        Field { label: t("look.palette").to_string(),
             Segmented {
-                value: language.to_string(),
-                options: vec![opt("system", t("appearance.system")), opt("de", "Deutsch"), opt("en", "English")],
-                onchange: move |v: String| state.update_settings(|s| s.appearance.language = match v.as_str() {
-                    "de" => Language::German,
-                    "en" => Language::English,
-                    _ => Language::System,
-                }),
+                value: appearance.palette.clone(),
+                options: vec![
+                    opt("", t("look.default")),
+                    opt("AMOLED", "AMOLED"),
+                    opt("Midnight", "Midnight"),
+                    opt("Nord", "Nord"),
+                ],
+                onchange: move |v: String| {
+                    state
+                        .update_settings(|s| {
+                            if !v.is_empty() {
+                                s.appearance.theme = Theme::Dark;
+                            }
+                            s.appearance.palette = v;
+                        })
+                },
             }
         }
-        Field { label: format!("{} · {} px", t("appearance.font_size"), appearance.font_size),
-            Slider {
-                value: appearance.font_size as f32,
-                min: 13.0,
-                max: 18.0,
-                steps: 5,
-                onchange: move |v: f32| state.update_settings(|s| s.appearance.font_size = v.round() as u8),
+        Field { label: t("look.accent").to_string(),
+            div { class: "swatches",
+                for (color, label, _, _) in ACCENTS {
+                    {
+                        let selected = appearance.accent.eq_ignore_ascii_case(color);
+                        rsx! {
+                            button {
+                                class: if selected { "swatch selected" } else { "swatch" },
+                                "data-tooltip": t(label),
+                                aria_label: t(label),
+                                aria_pressed: selected,
+                                onclick: move |_| state.update_settings(|s| s.appearance.accent = color.into()),
+                                span { style: "background:#{color};",
+                                    if selected {
+                                        Svg { icon: Icon::Check, size: 18 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                button {
+                    class: if appearance.accent.is_empty() { "small-tab selected" } else { "small-tab" },
+                    onclick: move |_| state.update_settings(|s| s.appearance.accent.clear()),
+                    if appearance.accent.is_empty() {
+                        Svg { icon: Icon::Check, size: 14 }
+                    }
+                    {t("look.default")}
+                }
+            }
+        }
+        div { class: "divider" }
+        h2 { class: "subsection", {t("look.layout")} }
+        div { class: "range-grid",
+            AppearanceSlider {
+                label: t("appearance.font_size").to_owned(),
+                value: appearance.font_size,
+                min: 13,
+                max: 18,
+                onchange: move |v| state.update_settings(|s| s.appearance.font_size = v),
+            }
+            AppearanceSlider {
+                label: t("look.density").to_owned(),
+                value: appearance.density,
+                min: 0,
+                max: 14,
+                onchange: move |v| state.update_settings(|s| s.appearance.density = v),
+            }
+            AppearanceSlider {
+                label: t("look.radius").to_owned(),
+                value: appearance.radius,
+                min: 0,
+                max: 22,
+                onchange: move |v| state.update_settings(|s| s.appearance.radius = v),
+            }
+            AppearanceSlider {
+                label: t("look.motion").to_owned(),
+                value: appearance.motion,
+                min: 0,
+                max: 200,
+                step: 25,
+                percent: true,
+                onchange: move |v| state.update_settings(|s| s.appearance.motion = v),
             }
         }
         ToggleRow {
@@ -746,6 +918,86 @@ fn AppearancePage() -> Element {
             hint: t("appearance.compact_hint").to_string(),
             on: appearance.compact,
             onchange: move |v| state.update_settings(|s| s.appearance.compact = v),
+        }
+        ToggleRow {
+            label: t("look.still").to_owned(),
+            hint: t("look.still_hint").to_owned(),
+            on: appearance.still,
+            onchange: move |v| state.update_settings(|s| s.appearance.still = v),
+        }
+        div { class: "divider" }
+        ToggleRow {
+            label: t("look.overlay").to_owned(),
+            hint: t("look.overlay_hint").to_owned(),
+            on: appearance.overlay,
+            onchange: move |v| state.update_settings(|s| s.appearance.overlay = v),
+        }
+        if appearance.overlay {
+            div { class: "overlay-options",
+                ToggleRow {
+                    label: t("look.speakers").to_owned(),
+                    on: appearance.speaking_only,
+                    onchange: move |v| state.update_settings(|s| s.appearance.speaking_only = v),
+                }
+                Field { label: t("look.corner").to_owned(),
+                    Segmented {
+                        value: appearance.overlay_corner.to_string(),
+                        options: vec![
+                            opt("0", t("look.top_left")),
+                            opt("1", t("look.top_right")),
+                            opt("2", t("look.bottom_left")),
+                            opt("3", t("look.bottom_right")),
+                        ],
+                        onchange: move |v: String| {
+                            state
+                                .update_settings(|s| {
+                                    s.appearance.overlay_corner = v.parse().unwrap_or_default();
+                                })
+                        },
+                    }
+                }
+                div { class: "range-grid",
+                    AppearanceSlider {
+                        label: t("look.scale").to_owned(),
+                        value: appearance.overlay_scale,
+                        min: 70,
+                        max: 175,
+                        step: 5,
+                        percent: true,
+                        onchange: move |v| state.update_settings(|s| s.appearance.overlay_scale = v),
+                    }
+                    AppearanceSlider {
+                        label: t("look.alpha").to_owned(),
+                        value: appearance.overlay_alpha,
+                        min: 20,
+                        max: 100,
+                        step: 5,
+                        percent: true,
+                        onchange: move |v| state.update_settings(|s| s.appearance.overlay_alpha = v),
+                    }
+                }
+            }
+        }
+        div { class: "divider" }
+        Field { label: t("appearance.language").to_string(),
+            Segmented {
+                value: language.to_string(),
+                options: vec![
+                    opt("system", t("appearance.system")),
+                    opt("de", "Deutsch"),
+                    opt("en", "English"),
+                ],
+                onchange: move |v: String| {
+                    state
+                        .update_settings(|s| {
+                            s.appearance.language = match v.as_str() {
+                                "de" => Language::German,
+                                "en" => Language::English,
+                                _ => Language::System,
+                            };
+                        })
+                },
+            }
         }
     }
 }
@@ -764,7 +1016,10 @@ fn CacheControls() -> Element {
     let disk = disk.read().as_ref().copied().flatten().map(files::human_size).unwrap_or_else(|| "—".into());
     rsx! {
         Field{label:t("cache.title").to_string(),hint:t("cache.hint").to_string(),
-            div{class:"row",span{{t("cache.memory")} " · {files::human_size(memory as u64)}"}span{{t("cache.disk")} " · {disk}"}
+            div{class:"cache-row",
+                div{span{class:"muted small",{t("cache.memory")}} strong{"{files::human_size(memory as u64)}"}}
+                div{span{class:"muted small",{t("cache.disk")}} strong{"{disk}"}}
+                span{class:"topbar-spacer"}
                 button{class:"button ghost",disabled:*clearing.read(),onclick:move |_|{
                     clearing.set(true);
                     if let Some(s)=state.session.peek().as_ref(){files::clear_memory(s);}
@@ -817,6 +1072,8 @@ fn PrivacyPage() -> Element {
                 onchange: set_allow,
             }
         }
+        div{class:"divider"}
+        h2{class:"subsection",{t("privacy.external")}}
         ToggleRow {
             label: t("privacy.link_previews").to_string(),
             hint: t("privacy.link_previews_hint").to_string(),
@@ -829,9 +1086,12 @@ fn PrivacyPage() -> Element {
             on: settings.auto_load_klipy,
             onchange: move |v| state.update_settings(|s| s.auto_load_klipy = v),
         }
+        div{class:"divider"}
+        h2{class:"subsection",{t("privacy.storage")}}
         ToggleRow{label:t("format.compress").to_owned(),hint:t("format.compress_hint").to_owned(),on:settings.compress_images,onchange:move |v|state.update_settings(|s|s.compress_images=v)}
         ToggleRow{label:t("privacy.exif").to_owned(),hint:t("privacy.exif_hint").to_owned(),on:settings.remove_exif,onchange:move |v|state.update_settings(|s|s.remove_exif=v)}
         CacheControls{}
+        div{class:"divider"}
         Field { label: t("privacy.blocked").to_string(),
             if blocked.is_empty() {
                 div { class: "muted", {t("privacy.blocked_none")} }
@@ -966,16 +1226,30 @@ fn AboutPage() -> Element {
             div { class: "info-label", "Media Foundation" }
             div { {yes_no(media_foundation_available())} }
         }
-        div {class:"stat-row",
-            span{{t("video.decode")}}
-            span{if state.settings.read().video.hardware_decode{"Auto · D3D11"}else{"Software"}}
+        div { class: "stat-row",
+            span { {t("video.decode")} }
+            span {
+                if state.settings.read().video.hardware_decode {
+                    "Auto · D3D11"
+                } else {
+                    "Software"
+                }
+            }
         }
-        p{class:"hint",{t("video.decode_hint")}}
+        p { class: "hint", {t("video.decode_hint")} }
         p { class: "muted", {t("about.encrypted_codecs")} }
-        super::call_stats::Performance{} super::call_stats::Export{} super::call_stats::Preflight{}
+        super::call_stats::Performance {}
+        div { class: "diagnostic-actions",
+            super::call_stats::Export {}
+            super::call_stats::Preflight {}
+        }
         p { class: "muted", {t("about.links")} }
         p {
-            span { class: "link mono", onclick: move |_| crate::files::open_link("https://github.com/RTBGG/Sivryn"), "github.com/RTBGG/Sivryn" }
+            span {
+                class: "link mono",
+                onclick: move |_| crate::files::open_link("https://github.com/RTBGG/Sivryn"),
+                "github.com/RTBGG/Sivryn"
+            }
         }
     }
 }

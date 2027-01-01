@@ -3,6 +3,35 @@
 What changed in each release, newest first. The release workflow uses the section of a tag as
 the notes of its GitHub release and of its update.
 
+## v0.1.0-alpha.34
+
+This update focuses on the desktop interface. Servers running Alpha 33 need no
+upgrade. Chat and call media remain end-to-end encrypted.
+
+### Inbox and chat
+
+- Open the inbox from the top right of the chat or friends list. The unread count
+  stays visible there. Browse unread messages, mentions, replies, reactions and
+  saved messages in one row of tabs while keeping the conversation in view.
+- Filter by server, direct messages or the current chat. Marking messages read
+  applies only to the selected scope. Reaction previews show who reacted and when.
+- Switch between GIFs, emoji and server stickers in one panel above the message
+  box. It follows multiline drafts and stays aligned when the member list is open.
+  Press Escape to return to the draft.
+- Search local chat history with quick filters for images, videos, files and links.
+  Search, media, pinned messages and threads now open in a side panel.
+
+### Calls and settings
+
+- Check latency, jitter, packet loss and encryption at a glance. Expand individual
+  streams for technical details. The mixer groups volume controls and shows levels.
+- Review audio and notification options before sharing a screen. Expand quality
+  options to adjust the stream.
+- Find status and activity settings separately from devices and sessions. Preview
+  themes and adjust chat spacing, font size and animation speed under Appearance.
+- Text inputs now display placeholder hints. Buttons, tabs and empty views use
+  consistent spacing and contrast in light and dark themes.
+
 ## v0.1.0-alpha.33
 
 Update the server for session management, temporary activity and the connection test.
